@@ -466,29 +466,34 @@ def _tree_bytes(root_fd: int) -> int:
 
 
 def _check_storage(config: dict, additional_bytes: int = 0) -> None:
+    if config.get('require_mount'):
+        mount_device = config.get('_mount_device')
+        mounted = os.path.ismount(config['data_root'])
+        try:
+            current_device = os.stat(config['data_root'], follow_symlinks=False).st_dev
+        except OSError:
+            _fail('DATA_DISK_CHECK_FAILED')
+        if not mounted or (mount_device is not None and current_device != mount_device):
+            _fail('DATA_DISK_NOT_MOUNTED' if not mounted
+                  else 'DATA_DISK_UUID_MISMATCH')
     data_fd = _open_absolute_directory(config['data_root'])
     destination_fd = _open_absolute_directory(config['destination_root'])
     try:
         _private_directory(os.fstat(data_fd), uid=os.geteuid())
         _private_directory(os.fstat(destination_fd), uid=os.geteuid())
-        try:
-            incoming_fd = _open_absolute_directory(
-                os.path.join(config['data_root'], '.transfer-incoming'),
-            )
-        except FileNotFoundError:
-            os.mkdir('.transfer-incoming', 0o700, dir_fd=data_fd)
-            os.fsync(data_fd)
-            incoming_fd = os.open(
-                '.transfer-incoming', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                dir_fd=data_fd,
-            )
+        incoming_fd = _open_absolute_directory(
+            os.path.join(config['data_root'], '.transfer-incoming'),
+        )
         try:
             _private_directory(os.fstat(incoming_fd), uid=os.geteuid())
-            used = _tree_bytes(destination_fd) + _tree_bytes(incoming_fd)
         finally:
             os.close(incoming_fd)
         stats = os.fstatvfs(data_fd)
         free = stats.f_bavail * stats.f_frsize
+        used = config.get('_quota_used_bytes')
+        if type(used) is not int or used < 0:
+            _available, free, used = _storage_budget(config)
+            config['_quota_used_bytes'] = used
         if (used + additional_bytes > config['storage_limit_bytes']
                 or free - additional_bytes < config['min_free_bytes']):
             _fail('INSUFFICIENT_SHARED_STORAGE')
@@ -516,6 +521,13 @@ def _storage_budget(config: dict) -> tuple[int, int, int]:
     finally:
         os.close(data_fd)
         os.close(destination_fd)
+
+
+def _reconcile_storage(config: dict) -> tuple[int, int]:
+    """Refresh the per-process quota counter from disk at transfer boundaries."""
+    _available, free, used = _storage_budget(config)
+    config['_quota_used_bytes'] = used
+    return used, free
 
 
 def _copy_descriptor(root_fd: int, path_parts: list[str], fd: int, metadata: dict,
@@ -556,6 +568,7 @@ def _copy_descriptor(root_fd: int, path_parts: list[str], fd: int, metadata: dic
                 if exc.errno in {errno.ENOSPC, errno.EDQUOT}:
                     _fail('INSUFFICIENT_SHARED_STORAGE')
                 _fail('STORAGE_RESERVATION_FAILED')
+            config['_quota_used_bytes'] = config.get('_quota_used_bytes', 0) + size
         os.lseek(fd, 0, os.SEEK_SET)
         os.lseek(out, 0, os.SEEK_SET)
         while chunk := os.read(fd, 1024 * 1024):
@@ -632,7 +645,7 @@ def _publisher_handle(action: str, source_id: str, config_path: str) -> dict:
 
 
 @contextlib.contextmanager
-def _exclusive_service_lock(config: dict):
+def _exclusive_service_lock(config: dict, *, blocking: bool = True):
     parent_path, name = config['lock_path'].rsplit('/', 1)
     parent = _open_absolute_directory(parent_path or '/')
     try:
@@ -643,7 +656,10 @@ def _exclusive_service_lock(config: dict):
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                     or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
                 _fail('TRANSFER_LOCK_UNSAFE')
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError:
+                _fail('TRANSFER_BUSY')
             yield
         finally:
             os.close(fd)
@@ -674,6 +690,26 @@ def _source_service_lock(config: dict, source_id: str):
             os.close(fd)
     finally:
         os.close(parent)
+
+
+def _check_data_mount(config: dict) -> None:
+    if not config['require_mount']:
+        return
+    from kiber_analyst import telegram_publisher
+
+    try:
+        telegram_publisher._check_mount({
+            'require_mount': True, 'data_root': config['data_root'],
+            'expected_data_uuid': config['expected_data_uuid'],
+        })
+    except telegram_publisher.TransferError as exc:
+        _fail(exc.code)
+    try:
+        config['_mount_device'] = os.stat(
+            config['data_root'], follow_symlinks=False,
+        ).st_dev
+    except OSError:
+        _fail('DATA_DISK_CHECK_FAILED')
 
 
 def _new_request_dir(config: dict) -> tuple[int, int, str, Path]:
@@ -707,7 +743,7 @@ def _publisher_action(config: dict, action: str, source_id: str, project: str | 
             source_id, publisher_config,
         )
         if action == 'budget':
-            with _exclusive_service_lock(config):
+            with _exclusive_service_lock(config, blocking=False):
                 available, free, used = _storage_budget(config)
             from kiber_analyst.telegram_publisher import MAX_FILE_BYTES
 
@@ -732,6 +768,8 @@ def _receive_publish_register(connection: socket.socket, config: dict, uid: int,
     scope = telegram_scope_directory(topic)
     incoming_fd, request_fd, request_id, request_dir = _new_request_dir(config)
     try:
+        with _exclusive_service_lock(config):
+            _reconcile_storage(config)
         exports_fd = os.open('exports', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                              dir_fd=request_fd)
         try:
@@ -784,7 +822,6 @@ def _receive_publish_register(connection: socket.socket, config: dict, uid: int,
                         os.close(file_fd)
             if not CONTROL_FILES.issubset(received_names):
                 _fail('TRANSFER_PACKAGE_INCOMPLETE')
-            _check_storage(config)
         finally:
             os.close(topic_fd)
 
@@ -794,7 +831,7 @@ def _receive_publish_register(connection: socket.socket, config: dict, uid: int,
         # has finished. Their already-reserved bytes reduce this publisher's
         # effective storage ceiling.
         with _exclusive_service_lock(config):
-            _check_storage(config)
+            _reconcile_storage(config)
             incoming_used = _tree_bytes(incoming_fd)
             other_incoming = max(0, incoming_used - total_bytes)
             effective_limit = config['storage_limit_bytes'] - other_incoming
@@ -811,8 +848,12 @@ def _receive_publish_register(connection: socket.socket, config: dict, uid: int,
             result.update(registered=True, project=project)
             return result
     finally:
-        _remove_request_dir(incoming_fd, request_fd, request_id, request_dir)
-        os.close(incoming_fd)
+        try:
+            with _exclusive_service_lock(config):
+                _remove_request_dir(incoming_fd, request_fd, request_id, request_dir)
+                _reconcile_storage(config)
+        finally:
+            os.close(incoming_fd)
 
 
 def _handle_connection(connection: socket.socket, config: dict) -> None:
@@ -844,6 +885,7 @@ def _handle_connection(connection: socket.socket, config: dict) -> None:
             result.setdefault('source_id', source_id)
             _response(connection, ok=True, **result)
             return
+        _check_data_mount(config)
         # The streaming copy protocol needs an acknowledgement before the
         # exporter starts sending file descriptors. Read-only budget/status
         # requests have a single response; sending this acknowledgement for
@@ -883,6 +925,7 @@ def _handle_connection(connection: socket.socket, config: dict) -> None:
 def serve(config: dict) -> None:
     if os.geteuid() == 0:
         _fail('ROOT_EXECUTION_FORBIDDEN')
+    _check_data_mount(config)
     data_fd = _open_absolute_directory(config['data_root'])
     try:
         _private_directory(os.fstat(data_fd), uid=os.geteuid())

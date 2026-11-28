@@ -317,6 +317,7 @@ def test_transfer_path_allowlist_and_descriptor_hash_mismatch(tmp_path: Path):
     root = tmp_path / 'incoming'
     root.mkdir(mode=0o700)
     root.chmod(0o700)
+    (root / '.transfer-incoming').mkdir(mode=0o700)
     descriptor = root / 'payload'
     descriptor.write_bytes(b'actual package bytes')
     descriptor.chmod(0o600)

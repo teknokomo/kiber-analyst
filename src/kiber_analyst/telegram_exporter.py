@@ -73,6 +73,7 @@ _PUBLISHER_ERROR_CODES = frozenset({
 })
 _TRANSFER_SAFE_MESSAGES = {
     'INSUFFICIENT_SHARED_STORAGE': 'The shared storage budget or free-space reserve is insufficient.',
+    'TRANSFER_BUSY': 'The transfer service is busy; retry the request shortly.',
     'TRANSFER_HELPER_UNAVAILABLE': 'The configured publisher helper is unavailable.',
     'TRANSFER_HELPER_RESPONSE_TOO_LARGE': 'The publisher returned an oversized status response.',
     'TRANSFER_HELPER_INVALID_RESPONSE': 'The publisher returned an invalid status response.',
@@ -2197,6 +2198,7 @@ def transfer_helper_call(cfg, action, source_id, *, project=None, source_dir=Non
                 'INVALID_PROJECT', 'PROJECT_REQUIRED', 'PROJECT_NOT_ALLOWED',
                 'TRANSFER_CONFIG_INVALID', 'TRANSFER_REQUEST_INVALID',
                 'TRANSFER_REQUEST_TOO_LARGE', 'TRANSFER_SERVICE_UNAVAILABLE',
+                'TRANSFER_BUSY',
                 'TRANSFER_PROTOCOL_ERROR', 'TRANSFER_TOO_MANY_FILES',
                 'TRANSFER_PACKAGE_TOO_LARGE', 'TRANSFER_PACKAGE_INVALID',
                 'TRANSFER_PACKAGE_INCOMPLETE', 'MEDIA_HASH_MISMATCH',
@@ -2209,7 +2211,9 @@ def transfer_helper_call(cfg, action, source_id, *, project=None, source_dir=Non
             }
             if code not in safe_codes and code not in _PUBLISHER_ERROR_CODES:
                 code = 'TRANSFER_FAILED'
-            raise ExportError(code, error_code=code) from None
+            raise ExportError(
+                code, error_code=code, safe_message=_TRANSFER_SAFE_MESSAGES.get(code),
+            ) from None
     if project is not None:
         raise ExportError('TRANSFER_SERVICE_REQUIRED', error_code='TRANSFER_SERVICE_REQUIRED')
     try:

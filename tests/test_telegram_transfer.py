@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import array
+import fcntl
 import hashlib
 import os
 import socket
@@ -54,7 +55,7 @@ def test_receive_packet_closes_rights_on_truncation_and_accepts_next_packet():
             os.close(fd)
 
 
-def test_concurrent_file_reservations_do_not_overcommit_storage(tmp_path):
+def test_concurrent_file_reservations_do_not_overcommit_storage(tmp_path, monkeypatch):
     config = _transfer_config(tmp_path)
     config['storage_limit_bytes'] = 1024
     destination = Path(config['destination_root'])
@@ -66,6 +67,15 @@ def test_concurrent_file_reservations_do_not_overcommit_storage(tmp_path):
         path.chmod(0o600)
         inputs.append(os.open(path, os.O_RDONLY | os.O_NOFOLLOW))
     barrier = threading.Barrier(2)
+    budget_scans = 0
+    original_storage_budget = transfer._storage_budget
+
+    def count_storage_budgets(current_config):
+        nonlocal budget_scans
+        budget_scans += 1
+        return original_storage_budget(current_config)
+
+    monkeypatch.setattr(transfer, '_storage_budget', count_storage_budgets)
 
     def reserve(index):
         barrier.wait(timeout=5)
@@ -86,6 +96,7 @@ def test_concurrent_file_reservations_do_not_overcommit_storage(tmp_path):
         stored = [path for path in destination.rglob('file.bin') if path.is_file()]
         assert len(stored) == 1
         assert stored[0].stat().st_size == 600
+        assert budget_scans == 1
     finally:
         os.close(root_fd)
         for fd in inputs:
@@ -200,7 +211,8 @@ def test_hung_client_does_not_block_budget_status_or_other_source_transfer(
     budget, budget_thread, budget_ready = _start_handler(config, {
         'version': 1, 'action': 'budget', 'source_id': source_a, 'project': None,
     })
-    assert budget_ready['ok'] is True
+    assert (budget_ready.get('ok') is True
+            or budget_ready.get('error_code') == 'TRANSFER_BUSY')
     budget.close()
     budget_thread.join(2)
     assert not budget_thread.is_alive()
@@ -259,3 +271,76 @@ def test_hung_client_does_not_block_budget_status_or_other_source_transfer(
     resumed_thread.join(2)
     assert not resumed_thread.is_alive()
     assert list((Path(config['data_root']) / '.transfer-incoming').iterdir()) == []
+
+
+def test_read_only_budget_lock_is_bounded_and_status_remains_available(tmp_path, monkeypatch):
+    config = _transfer_config(tmp_path)
+    monkeypatch.setattr(transfer, '_require_project', lambda _config, _project: None)
+    monkeypatch.setattr(
+        transfer, '_publisher_handle',
+        lambda action, source_id, _config_path: {'status': action, 'source_id': source_id},
+    )
+    lock_fd = os.open(config['lock_path'], os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    try:
+        budget, budget_thread, busy = _start_handler(config, {
+            'version': 1, 'action': 'budget', 'source_id': 'telegram:-1009000:topic:1',
+            'project': None,
+        })
+        assert busy == {'ok': False, 'error_code': 'TRANSFER_BUSY'}
+        budget.close()
+        budget_thread.join(1)
+        assert not budget_thread.is_alive()
+
+        status, status_thread, available = _start_handler(config, {
+            'version': 1, 'action': 'status', 'source_id': 'telegram:-1009000:topic:1',
+            'project': 'sample-project',
+        })
+        assert available['ok'] is True
+        status.close()
+        status_thread.join(1)
+        assert not status_thread.is_alive()
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
+def test_missing_required_volume_is_rejected_before_transfer_storage_is_created(
+    tmp_path, monkeypatch,
+):
+    from kiber_analyst import telegram_publisher
+
+    config = _transfer_config(tmp_path)
+    config['require_mount'] = True
+    config['expected_data_uuid'] = '00000000-0000-4000-8000-000000000000'
+    monkeypatch.setattr(transfer, '_require_project', lambda _config, _project: None)
+
+    def missing_mount(_config):
+        raise telegram_publisher.TransferError('DATA_DISK_NOT_MOUNTED')
+
+    monkeypatch.setattr(telegram_publisher, '_check_mount', missing_mount)
+    client, thread, result = _start_handler(config, {
+        'version': 1, 'action': 'copy', 'source_id': 'telegram:-1009000:topic:1',
+        'project': 'sample-project',
+    })
+    assert result == {'ok': False, 'error_code': 'DATA_DISK_NOT_MOUNTED'}
+    assert list((Path(config['data_root']) / '.transfer-incoming').iterdir()) == []
+    client.close()
+    thread.join(1)
+    assert not thread.is_alive()
+
+
+def test_exporter_preserves_retryable_busy_code(monkeypatch):
+    from kiber_analyst import telegram_exporter
+
+    def busy(*_args, **_kwargs):
+        raise transfer.TransferError('TRANSFER_BUSY')
+
+    monkeypatch.setattr(transfer, 'client_call', busy)
+    with pytest.raises(telegram_exporter.ExportError) as error:
+        telegram_exporter.transfer_helper_call(
+            {'transfer_socket': '/run/kiber-transfer.sock'}, 'budget',
+            'telegram:-1009000:topic:1',
+        )
+    assert error.value.error_code == 'TRANSFER_BUSY'
+    assert error.value.safe_message == 'The transfer service is busy; retry the request shortly.'
