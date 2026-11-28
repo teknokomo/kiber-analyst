@@ -707,6 +707,97 @@ def test_concurrent_asr_retries_create_only_one_next_attempt(asr_setup):
     ).fetchone()[0] == 1
 
 
+def test_late_bound_cancel_reply_cannot_release_retry_attempt_slot(asr_setup):
+    app, _source, jobs, _argv_log, _overview, _original = asr_setup
+    first = app.handle('client', 'asr', SOURCE)
+    entered_cancel = threading.Event()
+    release_cancel = threading.Event()
+    status_calls = 0
+    original_worker = app.worker_api
+
+    def worker_api(action, **kwargs):
+        nonlocal status_calls
+        if action == 'status' and kwargs.get('job_id') == first['job_id']:
+            status_calls += 1
+            if status_calls == 1:
+                return {'state': 'queued', 'progress': {}}
+            return {
+                'state': 'failed', 'progress': {},
+                'last_provider_error': {'http_code': 429, 'category': 'rate_limited'},
+            }
+        if action == 'result' and kwargs.get('job_id') == first['job_id']:
+            return {'state': 'failed', 'error': {'category': 'rate_limited'}}
+        if action == 'cancel' and kwargs.get('job_id') == first['job_id']:
+            entered_cancel.set()
+            assert release_cancel.wait(10)
+            return {'state': 'failed', 'cancel_requested': True}
+        return original_worker(action, **kwargs)
+
+    app.worker_api = worker_api
+
+    def cancel_from_separate_broker():
+        canceler = broker.Broker(
+            app.root, app.sources, worker_api=worker_api, submit=app.submit,
+            authorized_projects={'sample-project'},
+        )
+        try:
+            return canceler.handle('client', 'cancel', first['request_id'])
+        finally:
+            canceler.db.close()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        cancel = pool.submit(cancel_from_separate_broker)
+        if not entered_cancel.wait(5):
+            cancel.result(timeout=1)
+            pytest.fail('cancel did not reach worker')
+        retried = app.handle('client', 'retry', first['request_id'])
+        assert retried['attempt'] == 2
+        jobs[retried['job_id']]['state'] = 'queued'
+        release_cancel.set()
+        with pytest.raises(broker.Refused, match='CANCEL_UNCONFIRMED'):
+            cancel.result(timeout=10)
+
+    current = app.row('client', first['request_id'])
+    assert current['attempt'] == 2
+    assert current['state'] == 'queued'
+    slot = app.db.execute(
+        'SELECT request_id FROM asr_operation_slots WHERE project=? AND source=?',
+        ('sample-project', SOURCE),
+    ).fetchone()
+    assert slot['request_id'] == first['request_id']
+    assert app.db.execute(
+        'SELECT job_id FROM attempts WHERE request_id=? AND attempt=2',
+        (first['request_id'],),
+    ).fetchone()['job_id'] == retried['job_id']
+
+
+def test_embed_asr_request_identity_changes_with_embedding_model(asr_setup, monkeypatch):
+    app, _source, jobs, argv_log, overview, _original = asr_setup
+    overview.update(
+        files_done=4, files_pending=0, files_failed=0,
+        completed_refs=[f'tg:-1009000:{message_id}' for message_id in range(1, 5)],
+        embedding_segments_total=4, embedding_segments_done=0,
+        embedding_segments_pending=4,
+    )
+    old = app.handle('client', 'embed-asr', SOURCE)
+    jobs[old['job_id']].update(
+        state='failed', error={'category': 'rate_limited'},
+        last_provider_error={'http_code': 429, 'category': 'rate_limited'},
+    )
+    assert app.handle('client', 'job-status', old['request_id'])['status'] == 'failed'
+
+    monkeypatch.setattr(broker, 'MODEL_KEY', 'gemini-embedding-next:1536')
+    new = app.handle('client', 'embed-asr', SOURCE)
+
+    assert new['request_id'] != old['request_id']
+    assert new['job_id'] != old['job_id']
+    assert len(argv_log) == 2
+    assert app.db.execute(
+        'SELECT count(*) FROM asr_operation_slots WHERE project=? AND source=?',
+        ('sample-project', SOURCE),
+    ).fetchone()[0] == 1
+
+
 def test_embed_asr_repeat_returns_active_job_and_rechecks_registration(asr_setup):
     app, _source, _jobs, argv_log, overview, _original = asr_setup
     _register_managed_telegram(app)
@@ -841,6 +932,121 @@ def test_unbound_asr_cancel_keeps_slot_when_tombstone_result_is_uncertain(asr_se
     ).fetchone()[0] == 1
     with pytest.raises(broker.Refused, match='CANCEL_PENDING'):
         app.handle('client', 'asr', SOURCE)
+
+
+def test_unbound_cancel_pending_blocks_dispatch_while_worker_confirmation_waits(asr_setup):
+    app, _source, _jobs, _argv_log, _overview, _original = asr_setup
+    submit_calls = []
+
+    def fail_submit(argv, *, idempotency_key):
+        submit_calls.append(idempotency_key)
+        raise JobsError('simulated submission outage')
+
+    app.submit = fail_submit
+    with pytest.raises(JobsError, match='simulated submission outage'):
+        app.handle('client', 'asr', SOURCE)
+    row = app.db.execute(
+        "SELECT * FROM requests WHERE source=? AND operation='asr_pilot'", (SOURCE,),
+    ).fetchone()
+    entered = threading.Event()
+    release = threading.Event()
+    original_worker = app.worker_api
+
+    def delayed_tombstone(action, **kwargs):
+        if action == 'cancel-idempotency':
+            entered.set()
+            assert release.wait(10)
+            return {'found': False, 'job_id': None, 'state': 'cancelled',
+                    'cancel_requested': False}
+        return original_worker(action, **kwargs)
+
+    app.worker_api = delayed_tombstone
+
+    def cancel_from_separate_broker():
+        canceler = broker.Broker(
+            app.root, app.sources, worker_api=delayed_tombstone, submit=app.submit,
+            authorized_projects={'sample-project'},
+        )
+        try:
+            return canceler.handle('client', 'cancel', row['id'])
+        finally:
+            canceler.db.close()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        cancel = pool.submit(cancel_from_separate_broker)
+        if not entered.wait(5):
+            cancel.result(timeout=1)
+            pytest.fail('cancel did not reach tombstone RPC')
+        with pytest.raises(broker.Refused, match='CANCEL_PENDING'):
+            app.handle('client', 'asr', SOURCE)
+        assert len(submit_calls) == 1
+        assert app.db.execute(
+            'SELECT count(*) FROM asr_operation_slots WHERE request_id=?', (row['id'],),
+        ).fetchone()[0] == 1
+        release.set()
+        assert cancel.result(timeout=10)['status'] == 'cancelled'
+
+
+def test_unbound_found_job_cancel_reply_is_attempt_guarded(asr_setup):
+    app, _source, _jobs, _argv_log, _overview, _original = asr_setup
+    app.submit = lambda *_args, **_kwargs: (_ for _ in ()).throw(JobsError('submit failed'))
+    with pytest.raises(JobsError, match='submit failed'):
+        app.handle('client', 'asr', SOURCE)
+    row = app.db.execute(
+        "SELECT * FROM requests WHERE source=? AND operation='asr_pilot'", (SOURCE,),
+    ).fetchone()
+
+    def worker_api(action, **kwargs):
+        if action == 'cancel-idempotency':
+            # Inject the interleaving a delayed RPC must not overwrite: a newer
+            # attempt and its slot now own this request identity.
+            app.db.execute('BEGIN IMMEDIATE')
+            try:
+                app.db.execute(
+                    "UPDATE requests SET attempt=2,state='submitting' WHERE id=?",
+                    (row['id'],),
+                )
+                app.db.execute(
+                    'INSERT INTO attempts(request_id,attempt,job_id,bound) VALUES(?,?,?,?)',
+                    (row['id'], 2, 'new-attempt-job', '2026-11-28T00:00:00+00:00'),
+                )
+                app.db.commit()
+            except BaseException:
+                app.db.rollback()
+                raise
+            return {'found': True, 'job_id': str(uuid.uuid4()), 'state': 'cancelled',
+                    'cancel_requested': False}
+        raise AssertionError(action)
+
+    app.worker_api = worker_api
+    with pytest.raises(broker.Refused, match='CANCEL_UNCONFIRMED'):
+        app.handle('client', 'cancel', row['id'])
+    current = app.row('client', row['id'])
+    assert current['attempt'] == 2
+    assert current['state'] == 'submitting'
+    assert app.db.execute(
+        'SELECT request_id FROM asr_operation_slots WHERE project=? AND source=?',
+        ('sample-project', SOURCE),
+    ).fetchone()['request_id'] == row['id']
+
+
+def test_bound_cancel_worker_error_keeps_asr_reservation(asr_setup):
+    app, _source, _jobs, _argv_log, _overview, _original = asr_setup
+    first = app.handle('client', 'asr', SOURCE)
+    original_worker = app.worker_api
+
+    def unavailable(action, **kwargs):
+        if action == 'cancel':
+            raise JobsError('worker unavailable')
+        return original_worker(action, **kwargs)
+
+    app.worker_api = unavailable
+    with pytest.raises(broker.Refused, match='CANCEL_UNCONFIRMED'):
+        app.handle('client', 'cancel', first['request_id'])
+    assert app.db.execute(
+        'SELECT count(*) FROM asr_operation_slots WHERE project=? AND source=?',
+        ('sample-project', SOURCE),
+    ).fetchone()[0] == 1
 
 
 def test_asr_retry_uses_enabled_static_source_when_managed_candidate_is_normalized(asr_setup):

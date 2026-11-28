@@ -34,6 +34,7 @@ MAX_CLI_STDERR_BYTES = 256 * 1024
 MAX_JSONL_LINE_BYTES = 4 * 1024**2
 MAX_EXPORT_BYTES = MAX_TELEGRAM_EXPORT_BYTES
 MAX_SKIPPED_MEDIA_SAMPLE = 100
+TRANSFER_COPY_TIMEOUT_SECONDS = 6 * 60 * 60
 
 
 class ExportError(ValueError):
@@ -83,6 +84,9 @@ _TRANSFER_SAFE_MESSAGES = {
     'MEDIA_EXPORT_NOT_READY': 'The export or its integrity metadata is not ready for transfer.',
     'STORAGE_POLICY_MISMATCH': 'Exporter and publisher storage limits do not match.',
     'TRANSFER_RECOVERY_REQUIRED': 'A previous transfer needs a safe recovery check.',
+    'TRANSFER_IDLE_TIMEOUT': 'The transfer stopped sending data before its idle deadline.',
+    'TRANSFER_SESSION_TIMEOUT': 'The transfer exceeded the maximum session duration.',
+    'TRANSFER_SERVICE_BUSY': 'The transfer service is busy; retry the request shortly.',
     'TRANSFER_CONFIG_INVALID': 'The publisher configuration is invalid or incompatible.',
     'EXPORT_CONFIG_INVALID': 'The shared storage policy configuration is invalid.',
     'EXPORT_CONFIG_UNSUPPORTED': 'The exporter configuration uses an unsupported legacy format.',
@@ -2198,7 +2202,8 @@ def transfer_helper_call(cfg, action, source_id, *, project=None, source_dir=Non
                 'INVALID_PROJECT', 'PROJECT_REQUIRED', 'PROJECT_NOT_ALLOWED',
                 'TRANSFER_CONFIG_INVALID', 'TRANSFER_REQUEST_INVALID',
                 'TRANSFER_REQUEST_TOO_LARGE', 'TRANSFER_SERVICE_UNAVAILABLE',
-                'TRANSFER_BUSY',
+                'TRANSFER_BUSY', 'TRANSFER_SERVICE_BUSY', 'TRANSFER_IDLE_TIMEOUT',
+                'TRANSFER_SESSION_TIMEOUT',
                 'TRANSFER_PROTOCOL_ERROR', 'TRANSFER_TOO_MANY_FILES',
                 'TRANSFER_PACKAGE_TOO_LARGE', 'TRANSFER_PACKAGE_INVALID',
                 'TRANSFER_PACKAGE_INCOMPLETE', 'MEDIA_HASH_MISMATCH',
@@ -2217,13 +2222,19 @@ def transfer_helper_call(cfg, action, source_id, *, project=None, source_dir=Non
     if project is not None:
         raise ExportError('TRANSFER_SERVICE_REQUIRED', error_code='TRANSFER_SERVICE_REQUIRED')
     try:
-        timeout = 12 * 60 * 60 if action == 'copy' else 30
+        timeout = TRANSFER_COPY_TIMEOUT_SECONDS if action == 'copy' else 30
         result = subprocess.run(
             [cfg['publisher_executable'], '--config', cfg['publisher_config']],
             input=f'{action}\n{source_id}\n'.encode(), capture_output=True,
             env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}, timeout=timeout,
             check=False,
         )
+    except subprocess.TimeoutExpired:
+        raise ExportError(
+            'Transfer helper exceeded its maximum duration',
+            error_code='TRANSFER_SESSION_TIMEOUT',
+            safe_message=_TRANSFER_SAFE_MESSAGES['TRANSFER_SESSION_TIMEOUT'],
+        ) from None
     except (OSError, subprocess.SubprocessError):
         raise ExportError('TRANSFER_HELPER_UNAVAILABLE', error_code='TRANSFER_HELPER_UNAVAILABLE') from None
     if len(result.stdout) > 16 * 1024:

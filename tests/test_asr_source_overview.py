@@ -85,6 +85,11 @@ def test_asr_source_overview_is_read_only_and_counts_done_failed_and_skipped(mon
     }
     assert result['completed_refs'] == ['tg:-1001:1']
     assert result['failed_refs'] == ['tg:-1001:2']
+    assert [query for query, _ in conn.statements][:3] == [
+        'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ',
+        'SET TRANSACTION READ ONLY',
+        "SET LOCAL statement_timeout = '10s'",
+    ]
     assert 'SET TRANSACTION READ ONLY' in [query for query, _ in conn.statements]
     assert 'SET LOCAL statement_timeout = \'10s\'' in [query for query, _ in conn.statements]
     assert all(

@@ -69,6 +69,40 @@ import tree, broker or worker socket, queue, shell, or credentials. Run the
 transfer service as the same unprivileged UID authorized to connect to the
 broker socket; never run it as root.
 
+The service does not hold its shared quota lock while waiting for a client
+packet or copying a received descriptor. A same-source publication is
+serialized separately; other sources and status requests remain serviceable.
+An idle socket read is limited to 60 seconds. Heartbeats do not count as package
+progress: after 120 seconds without a complete file, the request ends with
+`TRANSFER_IDLE_TIMEOUT`. A receiving session also has a six-hour absolute
+ceiling (`TRANSFER_SESSION_TIMEOUT`). Status and budget return `TRANSFER_BUSY`
+quickly during a quota reservation or atomic publish section instead of waiting
+behind it.
+
+At startup, the service removes only abandoned incoming request trees with a
+valid service-bound marker and an unlocked per-request lock. Unmarked or
+unreadable trees remain in place and count toward `recovery_required`. If an
+operation cannot clean its marked request tree because the quota lock is busy,
+the tree is retained and reported; a later service startup performs the verified
+cleanup. Unknown trees and files are never removed as part of recovery.
+
+The service does not hold its shared quota lock while waiting for a client
+packet or copying a received descriptor. A same-source publication is
+serialized separately; other sources and status requests remain serviceable.
+An idle socket read is limited to 60 seconds. Heartbeats do not count as package
+progress: after 120 seconds without a complete file, the request ends with
+`TRANSFER_IDLE_TIMEOUT`. A receiving session also has a six-hour absolute
+ceiling (`TRANSFER_SESSION_TIMEOUT`). Status and budget return `TRANSFER_BUSY`
+quickly during a quota reservation or atomic publish section instead of waiting
+behind it.
+
+At startup, the service removes only abandoned incoming request trees with a
+valid service-bound marker and an unlocked per-request lock. Unmarked or
+unreadable trees remain in place and count toward `recovery_required`. If an
+operation cannot clean its marked request tree because the quota lock is busy,
+the tree is retained and reported; a later service startup performs the verified
+cleanup. Unknown trees and files are never removed as part of recovery.
+
 The older `publisher_executable`/`publisher_config` exporter
 configuration remains accepted for installations that already use the
 single-UID publisher flow. It does not provide cross-UID isolation. Preserve

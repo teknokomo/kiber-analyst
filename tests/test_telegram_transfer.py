@@ -3,10 +3,13 @@ from __future__ import annotations
 import array
 import fcntl
 import hashlib
+import json
 import os
 import socket
 import tempfile
 import threading
+import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -114,6 +117,7 @@ def _transfer_config(tmp_path: Path) -> dict:
     return {
         'data_root': str(data_root), 'destination_root': str(destination_root),
         'lock_path': str(lock_root / 'transfer.lock'),
+        'socket_path': str(lock_root / 'transfer.sock'), 'socket_gid': os.getgid(),
         'storage_limit_bytes': 128 * 1024**2, 'min_free_bytes': 0,
         'expected_data_uuid': None, 'require_mount': False,
         'allowed_export_uids': [os.getuid()],
@@ -147,22 +151,31 @@ def _send_package(client: socket.socket, *, count: int = 4) -> dict:
         fd, path = tempfile.mkstemp(prefix='kiber-transfer-test-')
         os.write(fd, payload)
         os.fchmod(fd, 0o600)
-        transfer._send_packet(client, {
-            'type': 'file', 'path': name, 'size_bytes': len(payload),
-            'sha256': hashlib.sha256(payload).hexdigest(),
-        }, fd=fd)
-        os.close(fd)
+        try:
+            transfer._send_packet(client, {
+                'type': 'file', 'path': name, 'size_bytes': len(payload),
+                'sha256': hashlib.sha256(payload).hexdigest(),
+            }, fd=fd)
+            while True:
+                reply, received = transfer._receive_packet(client)
+                if received is not None:
+                    os.close(received)
+                if reply.get('progress') is True:
+                    continue
+                if reply.get('ok') is not True or reply.get('received') is not True:
+                    return reply
+                break
+        finally:
+            os.close(fd)
+            os.unlink(path)
+    transfer._send_packet(client, {'type': 'end', 'file_count': min(count, 4)})
+    while True:
         reply, received = transfer._receive_packet(client)
-        os.unlink(path)
         if received is not None:
             os.close(received)
-        if reply.get('ok') is not True:
-            return reply
-    transfer._send_packet(client, {'type': 'end', 'file_count': min(count, 4)})
-    reply, received = transfer._receive_packet(client)
-    if received is not None:
-        os.close(received)
-    return reply
+        if reply.get('progress') is True:
+            continue
+        return reply
 
 
 def test_hung_client_does_not_block_budget_status_or_other_source_transfer(
@@ -170,6 +183,7 @@ def test_hung_client_does_not_block_budget_status_or_other_source_transfer(
 ):
     config = _transfer_config(tmp_path)
     monkeypatch.setattr(transfer, 'TRANSFER_IDLE_TIMEOUT_SECONDS', 0.25)
+    monkeypatch.setattr(transfer, 'TRANSFER_PROGRESS_TIMEOUT_SECONDS', 0.25)
     monkeypatch.setattr(transfer, 'TRANSFER_HEARTBEAT_INTERVAL_SECONDS', 0.05)
     monkeypatch.setattr(transfer, '_require_project', lambda _config, _project: None)
     monkeypatch.setattr(
@@ -181,11 +195,19 @@ def test_hung_client_does_not_block_budget_status_or_other_source_transfer(
         lambda _config, _command, *_args: {'registered': True},
     )
     entered_receive = threading.Event()
+    receive_errors = []
     real_receive = transfer._receive_publish_register
 
-    def mark_receive(connection, current_config, uid, source_id, project, parsed):
+    def mark_receive(connection, current_config, uid, source_id, project, parsed, *, send_lock=None):
         entered_receive.set()
-        return real_receive(connection, current_config, uid, source_id, project, parsed)
+        try:
+            return real_receive(
+                connection, current_config, uid, source_id, project, parsed,
+                send_lock=send_lock,
+            )
+        except BaseException as exc:
+            receive_errors.append(exc)
+            raise
 
     monkeypatch.setattr(transfer, '_receive_publish_register', mark_receive)
     source_a = 'telegram:-1009000:topic:1'
@@ -231,7 +253,11 @@ def test_hung_client_does_not_block_budget_status_or_other_source_transfer(
         'project': 'sample-project',
     })
     assert other_ready == {'ok': True, 'ready': True}
-    assert _send_package(other)['ok'] is True
+    try:
+        other_result = _send_package(other)
+    except transfer.TransferError as exc:
+        pytest.fail(f'{exc.code}; server-side receive errors: {receive_errors}')
+    assert other_result['ok'] is True, other_result
     other.close()
     other_thread.join(2)
     assert not other_thread.is_alive()
@@ -256,7 +282,7 @@ def test_hung_client_does_not_block_budget_status_or_other_source_transfer(
             os.close(received)
         if not hung_error.get('progress'):
             break
-    assert hung_error == {'ok': False, 'error_code': 'TRANSFER_IDLE_TIMEOUT'}
+    assert hung_error == {'ok': False, 'error_code': 'TRANSFER_IDLE_TIMEOUT'}, receive_errors
     hung.close()
     hung_thread.join(2)
     assert not hung_thread.is_alive()
@@ -270,10 +296,194 @@ def test_hung_client_does_not_block_budget_status_or_other_source_transfer(
     resumed.close()
     resumed_thread.join(2)
     assert not resumed_thread.is_alive()
+    # The failed request may be retained if another source is in the short
+    # publish critical section. Verified startup recovery removes that marked
+    # stale request once all active transfers have released their locks.
+    _recovered, unresolved = transfer._recover_abandoned_requests(config)
+    assert unresolved == 0
     assert list((Path(config['data_root']) / '.transfer-incoming').iterdir()) == []
 
 
-def test_read_only_budget_lock_is_bounded_and_status_remains_available(tmp_path, monkeypatch):
+def test_heartbeats_cannot_keep_an_incomplete_transfer_open_past_session_deadline(
+    tmp_path, monkeypatch,
+):
+    config = _transfer_config(tmp_path)
+    monkeypatch.setattr(transfer, 'TRANSFER_IDLE_TIMEOUT_SECONDS', 1.0)
+    monkeypatch.setattr(transfer, 'TRANSFER_MAX_SESSION_SECONDS', 0.8)
+    monkeypatch.setattr(transfer, 'TRANSFER_HEARTBEAT_INTERVAL_SECONDS', 0.05)
+    monkeypatch.setattr(transfer, '_require_project', lambda _config, _project: None)
+    receive_errors = []
+    server_failed = threading.Event()
+    real_receive = transfer._receive_publish_register
+
+    def capture_receive_error(connection, current_config, uid, source_id, project,
+                              parsed, *, send_lock=None):
+        try:
+            return real_receive(
+                connection, current_config, uid, source_id, project, parsed,
+                send_lock=send_lock,
+            )
+        except BaseException as exc:
+            receive_errors.append(exc)
+            server_failed.set()
+            raise
+
+    monkeypatch.setattr(transfer, '_receive_publish_register', capture_receive_error)
+    client, handler, ready = _start_handler(config, {
+        'version': 1, 'action': 'copy', 'source_id': 'telegram:-1009000:topic:1',
+        'project': 'sample-project',
+    })
+    assert ready == {'ok': True, 'ready': True}
+    stop = threading.Event()
+    heartbeat_until = time.monotonic() + 0.45
+
+    def keep_session_alive():
+        while (not stop.wait(0.02) and not server_failed.is_set()
+               and time.monotonic() < heartbeat_until):
+            try:
+                transfer._send_packet(client, {'type': 'heartbeat'})
+            except transfer.TransferError:
+                return
+
+    pinger = threading.Thread(target=keep_session_alive, daemon=True)
+    pinger.start()
+    deadline = time.monotonic() + 2
+    try:
+        while time.monotonic() < deadline:
+            try:
+                response, received = transfer._receive_packet(client)
+            except transfer.TransferError as exc:
+                pytest.fail(f'{exc.code}; server receive errors: {receive_errors}')
+            if received is not None:
+                os.close(received)
+            if response.get('progress') is not True:
+                break
+        else:
+            pytest.fail('session did not terminate at its absolute deadline')
+        assert response == {'ok': False, 'error_code': 'TRANSFER_SESSION_TIMEOUT'}, receive_errors
+    finally:
+        stop.set()
+        pinger.join(1)
+        client.close()
+        handler.join(2)
+    assert not pinger.is_alive()
+    assert not handler.is_alive()
+    assert list((Path(config['data_root']) / '.transfer-incoming').iterdir()) == []
+
+
+def test_heartbeats_do_not_extend_transfer_progress_deadline(tmp_path, monkeypatch):
+    config = _transfer_config(tmp_path)
+    monkeypatch.setattr(transfer, 'TRANSFER_IDLE_TIMEOUT_SECONDS', 1.0)
+    monkeypatch.setattr(transfer, 'TRANSFER_PROGRESS_TIMEOUT_SECONDS', 0.8)
+    monkeypatch.setattr(transfer, 'TRANSFER_MAX_SESSION_SECONDS', 3.0)
+    monkeypatch.setattr(transfer, 'TRANSFER_HEARTBEAT_INTERVAL_SECONDS', 0.05)
+    monkeypatch.setattr(transfer, '_require_project', lambda _config, _project: None)
+    client, handler, ready = _start_handler(config, {
+        'version': 1, 'action': 'copy', 'source_id': 'telegram:-1009000:topic:1',
+        'project': 'sample-project',
+    })
+    assert ready == {'ok': True, 'ready': True}
+    stop = threading.Event()
+    heartbeat_until = time.monotonic() + 0.55
+
+    def keep_session_alive():
+        while not stop.wait(0.02) and time.monotonic() < heartbeat_until:
+            try:
+                transfer._send_packet(client, {'type': 'heartbeat'})
+            except transfer.TransferError:
+                return
+
+    pinger = threading.Thread(target=keep_session_alive, daemon=True)
+    pinger.start()
+    deadline = time.monotonic() + 2
+    try:
+        while time.monotonic() < deadline:
+            response, received = transfer._receive_packet(client)
+            if received is not None:
+                os.close(received)
+            if response.get('progress') is not True:
+                break
+        else:
+            pytest.fail('heartbeats kept an unproductive transfer open')
+        assert response == {'ok': False, 'error_code': 'TRANSFER_IDLE_TIMEOUT'}
+    finally:
+        stop.set()
+        pinger.join(1)
+        client.close()
+        handler.join(2)
+    assert not pinger.is_alive()
+    assert not handler.is_alive()
+    assert list((Path(config['data_root']) / '.transfer-incoming').iterdir()) == []
+
+
+def test_recovery_removes_only_proven_abandoned_request_directories(tmp_path):
+    config = _transfer_config(tmp_path)
+    incoming_path = Path(config['data_root']) / '.transfer-incoming'
+    incoming_fd = transfer._open_incoming_directory(config)
+    request_ids = [uuid.uuid4().hex for _ in range(3)]
+    active_lock_fd = None
+
+    def create_request(request_id, *, marked):
+        request_fd = transfer._mkdir_open(incoming_fd, request_id, uid=os.geteuid())
+        lock_fd = os.open(
+            transfer.REQUEST_LOCK,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600, dir_fd=request_fd,
+        )
+        if marked:
+            marker = json.dumps({
+                'version': 1, 'request_id': request_id,
+                'service_id': transfer._request_service_id(config),
+            }, sort_keys=True, separators=(',', ':')).encode()
+            marker_fd = os.open(
+                transfer.REQUEST_MARKER,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600, dir_fd=request_fd,
+            )
+            os.write(marker_fd, marker)
+            os.fsync(marker_fd)
+            os.close(marker_fd)
+        exports_fd = transfer._mkdir_open(request_fd, 'exports', uid=os.geteuid())
+        if request_id == request_ids[0]:
+            payload_fd = os.open(
+                'abandoned.bin', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600, dir_fd=exports_fd,
+            )
+            os.write(payload_fd, b'x' * 257)
+            os.close(payload_fd)
+        os.fsync(exports_fd)
+        os.close(exports_fd)
+        os.fsync(request_fd)
+        if request_id == request_ids[1]:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return request_fd, lock_fd
+        os.close(lock_fd)
+        os.close(request_fd)
+        return None
+
+    create_request(request_ids[0], marked=True)
+    active_fds = create_request(request_ids[1], marked=True)
+    create_request(request_ids[2], marked=False)
+    os.close(incoming_fd)
+    active_request_fd, active_lock_fd = active_fds
+    try:
+        recovered, unresolved = transfer._recover_abandoned_requests(config)
+        assert recovered == 1
+        assert unresolved == 1
+        assert not (incoming_path / request_ids[0]).exists()
+        assert (incoming_path / request_ids[1]).is_dir()
+        assert (incoming_path / request_ids[2]).is_dir()
+        _available, _free, used = transfer._storage_budget(config)
+        assert used < 257 + 100
+    finally:
+        fcntl.flock(active_lock_fd, fcntl.LOCK_UN)
+        os.close(active_lock_fd)
+        os.close(active_request_fd)
+
+
+def test_budget_fails_fast_but_status_remains_available_during_storage_critical_section(
+    tmp_path, monkeypatch,
+):
     config = _transfer_config(tmp_path)
     monkeypatch.setattr(transfer, '_require_project', lambda _config, _project: None)
     monkeypatch.setattr(
@@ -303,6 +513,49 @@ def test_read_only_budget_lock_is_bounded_and_status_remains_available(tmp_path,
     finally:
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
+
+
+def test_effective_storage_limit_is_shared_by_exporter_and_publisher_configs(tmp_path):
+    config = _transfer_config(tmp_path)
+    request_dir = tmp_path / 'temporary-request'
+    request_dir.mkdir(mode=0o700)
+    effective_limit = 17 * 1024**2
+
+    path = transfer._publisher_config(
+        config, request_dir, storage_limit_bytes=effective_limit,
+    )
+
+    publisher = json.loads(Path(path).read_text(encoding='utf-8'))
+    exporter = json.loads(Path(publisher['export_config']).read_text(encoding='utf-8'))
+    assert publisher['storage_limit_bytes'] == effective_limit
+    assert exporter['storage_limit_bytes'] == effective_limit
+
+
+def test_bound_socket_cleanup_only_unlinks_the_inode_created_by_listener(tmp_path):
+    path = tmp_path / 'transfer.sock'
+    replacement_path = tmp_path / 'replacement.sock'
+    parent_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    original = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    replacement = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        original.bind(str(path))
+        original_info = path.lstat()
+        original_identity = (original_info.st_dev, original_info.st_ino)
+        replacement.bind(str(replacement_path))
+        replacement_info = replacement_path.lstat()
+        replacement_identity = (replacement_info.st_dev, replacement_info.st_ino)
+        assert replacement_identity != original_identity
+        os.replace(replacement_path, path)
+        assert transfer._unlink_bound_socket(parent_fd, path.name, original_identity) is False
+        assert path.exists()
+        assert transfer._unlink_bound_socket(parent_fd, path.name, replacement_identity) is True
+        assert not path.exists()
+    finally:
+        original.close()
+        replacement.close()
+        path.unlink(missing_ok=True)
+        replacement_path.unlink(missing_ok=True)
+        os.close(parent_fd)
 
 
 def test_missing_required_volume_is_rejected_before_transfer_storage_is_created(

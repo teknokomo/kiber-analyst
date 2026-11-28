@@ -132,6 +132,7 @@ def asr_source_overview(source_id: Any, project: Any) -> dict[str, Any]:
 
     try:
         with _connect(_required_env(ENV_PATH)) as conn, conn.transaction():
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             conn.execute("SET TRANSACTION READ ONLY")
             conn.execute("SET LOCAL statement_timeout = '10s'")
             documents = conn.execute(

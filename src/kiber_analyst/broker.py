@@ -22,6 +22,7 @@ from typing import BinaryIO, Iterator
 from kiber_analyst import __version__ as KIBER_ANALYST_VERSION
 from kiber_analyst.config_paths import config_path, data_path, runtime_path
 from kiber_analyst.connectors.source_ids import parse_source_id
+from kiber_analyst.embedding_contract import MODEL_KEY
 from kiber_analyst.errors import LoadError
 from kiber_analyst.jobapi import api_call, submit_command
 from kiber_analyst.jobqueue import JobsError
@@ -1663,6 +1664,7 @@ class Broker:
         fingerprint_payload = {
             'source_id': source_id, 'source_fingerprint': fingerprint,
             'asr_revision': overview.get('revision'), 'project': entry['project'],
+            'embedding_model': MODEL_KEY,
         }
         if scope == 'managed':
             fingerprint_payload['scope'] = 'managed'
@@ -1921,13 +1923,12 @@ class Broker:
             return report
         argv = json.loads(row['argv'])
         project = self._argv_project(argv)
-        report.update({'request_id': row['id'], 'job_id': self.db.execute(
+        binding = self.db.execute(
             'SELECT job_id FROM attempts WHERE request_id=? AND attempt=?',
-            (row['id'], row['attempt']),
-        ).fetchone()[0] if self.db.execute(
-            'SELECT 1 FROM attempts WHERE request_id=? AND attempt=?',
-            (row['id'], row['attempt']),
-        ).fetchone() else None})
+            (row['id'], report['attempt']),
+        ).fetchone()
+        report.update({'request_id': row['id'],
+                       'job_id': binding['job_id'] if binding is not None else None})
         if project is not None:
             report['project'] = project
         if row['operation'] == 'ingest' and report['status'] in TERMINAL:
@@ -3014,6 +3015,14 @@ class Broker:
         row = self.db.execute('SELECT * FROM requests WHERE id=?', (row['id'],)).fetchone()
         if row is None:
             raise Refused('REQUEST_NOT_FOUND')
+        if status.get('attempt') != row['attempt']:
+            status = self.status(row)
+            row = self.db.execute(
+                'SELECT * FROM requests WHERE id=?', (row['id'],),
+            ).fetchone()
+            if row is None or status.get('attempt') != row['attempt']:
+                raise Refused('CANCEL_UNCONFIRMED' if command == 'cancel'
+                              else 'REQUEST_STATE_CHANGED')
         self._require_request_project(owner, row)
         if row['operation'] in ASR_STATIC_OPERATIONS:
             self._require_static_asr_enabled(row)
@@ -3126,36 +3135,57 @@ class Broker:
                         or type(cancel_requested) is not bool):
                     raise Refused('CANCEL_UNCONFIRMED')
                 job_id = identifier(job_id)
-                with self.db:
+                self.db.execute('BEGIN IMMEDIATE')
+                try:
+                    current = self.db.execute(
+                        'SELECT * FROM requests WHERE id=? AND owner=?',
+                        (row['id'], owner),
+                    ).fetchone()
                     bound = self.db.execute(
                         'SELECT job_id FROM attempts WHERE request_id=? AND attempt=?',
                         (row['id'], row['attempt']),
                     ).fetchone()
+                    if (current is None or current['attempt'] != row['attempt']
+                            or current['state'] != 'cancel_pending'):
+                        raise Refused('CANCEL_UNCONFIRMED')
                     if bound is not None and bound['job_id'] != job_id:
                         raise Refused('CANCEL_UNCONFIRMED')
                     self.db.execute(
                         'INSERT OR IGNORE INTO attempts(request_id,attempt,job_id,bound) VALUES(?,?,?,?)',
                         (row['id'], row['attempt'], job_id, timestamp()),
                     )
-                    self.db.execute(
-                        'UPDATE requests SET state=?,updated=? WHERE id=? AND owner=?',
-                        (state, timestamp(), row['id'], owner),
-                    )
+                    fingerprint = current['fingerprint']
                     if state == 'cancelled' and row['operation'] in ASR_REQUEST_OPERATIONS:
-                        cancelled_fingerprint = hashlib.sha256(
-                            f"cancelled:{row['fingerprint']}:{row['id']}".encode(),
+                        fingerprint = hashlib.sha256(
+                            f"cancelled:{fingerprint}:{row['id']}".encode(),
                         ).hexdigest()
-                        self.db.execute(
-                            'UPDATE requests SET fingerprint=? WHERE id=? AND owner=?',
-                            (cancelled_fingerprint, row['id'], owner),
-                        )
+                    self.db.execute(
+                        'UPDATE requests SET state=?,fingerprint=?,updated=? '
+                        'WHERE id=? AND owner=? AND attempt=? AND state=\'cancel_pending\'',
+                        (state, fingerprint, timestamp(), row['id'], owner, row['attempt']),
+                    )
+                    self.db.execute(
+                        'UPDATE attempts SET state=?,checked=? '
+                        'WHERE request_id=? AND attempt=? AND job_id=?',
+                        (state, timestamp(), row['id'], row['attempt'], job_id),
+                    )
                     if state in TERMINAL:
                         self.db.execute(
-                            'DELETE FROM asr_operation_slots WHERE request_id=?', (row['id'],),
+                            'DELETE FROM asr_operation_slots WHERE request_id=? AND EXISTS '
+                            '(SELECT 1 FROM requests WHERE id=? AND owner=? AND attempt=?)',
+                            (row['id'], row['id'], owner, row['attempt']),
                         )
+                    self.db.commit()
+                except BaseException:
+                    if self.db.in_transaction:
+                        self.db.rollback()
+                    raise
                 return {'request_id': row['id'], 'job_id': job_id, 'status': state,
                         'cancel_requested': cancel_requested}
-            cancelled = self.worker_api('cancel', job_id=attempt['job_id'])
+            try:
+                cancelled = self.worker_api('cancel', job_id=attempt['job_id'])
+            except JobsError:
+                raise Refused('CANCEL_UNCONFIRMED') from None
             if (not isinstance(cancelled, dict)
                     or cancelled.get('state') not in {
                         'queued', 'running', 'waiting_quota', 'waiting_retry',
@@ -3163,30 +3193,54 @@ class Broker:
                     }
                     or type(cancelled.get('cancel_requested')) is not bool):
                 raise Refused('CANCEL_UNCONFIRMED')
-            with self.db:
-                self.db.execute(
-                    'UPDATE requests SET state=?,updated=? WHERE id=? AND owner=? AND attempt=?',
-                    (cancelled['state'], timestamp(), row['id'], owner, row['attempt']),
-                )
-                self.db.execute(
-                    'UPDATE attempts SET state=?,checked=? WHERE request_id=? AND attempt=?',
-                    (cancelled['state'], timestamp(), row['id'], row['attempt']),
-                )
-                if (cancelled['state'] == 'cancelled'
+            self.db.execute('BEGIN IMMEDIATE')
+            try:
+                current = self.db.execute(
+                    'SELECT * FROM requests WHERE id=? AND owner=?',
+                    (row['id'], owner),
+                ).fetchone()
+                current_attempt = self.db.execute(
+                    'SELECT job_id FROM attempts WHERE request_id=? AND attempt=?',
+                    (row['id'], row['attempt']),
+                ).fetchone()
+                if (current is None or current['attempt'] != row['attempt']
+                        or current_attempt is None
+                        or current_attempt['job_id'] != attempt['job_id']):
+                    raise Refused('CANCEL_UNCONFIRMED')
+                state = cancelled['state']
+                # A concurrent status poll may already have observed a
+                # terminal outcome. Never regress it using a late cancel reply.
+                if current['state'] in TERMINAL and state != current['state']:
+                    state = current['state']
+                fingerprint = current['fingerprint']
+                if (state == 'cancelled' and current['state'] != 'cancelled'
                         and row['operation'] in ASR_REQUEST_OPERATIONS):
-                    cancelled_fingerprint = hashlib.sha256(
-                        f"cancelled:{row['fingerprint']}:{row['id']}".encode(),
+                    fingerprint = hashlib.sha256(
+                        f"cancelled:{fingerprint}:{row['id']}".encode(),
                     ).hexdigest()
+                self.db.execute(
+                    'UPDATE requests SET state=?,fingerprint=?,updated=? '
+                    'WHERE id=? AND owner=? AND attempt=?',
+                    (state, fingerprint, timestamp(), row['id'], owner, row['attempt']),
+                )
+                self.db.execute(
+                    'UPDATE attempts SET state=?,checked=? '
+                    'WHERE request_id=? AND attempt=? AND job_id=?',
+                    (state, timestamp(), row['id'], row['attempt'], attempt['job_id']),
+                )
+                if state in TERMINAL:
                     self.db.execute(
-                        'UPDATE requests SET fingerprint=? WHERE id=? AND owner=?',
-                        (cancelled_fingerprint, row['id'], owner),
+                        'DELETE FROM asr_operation_slots WHERE request_id=? AND EXISTS '
+                        '(SELECT 1 FROM requests WHERE id=? AND owner=? AND attempt=?)',
+                        (row['id'], row['id'], owner, row['attempt']),
                     )
-                if cancelled['state'] in TERMINAL:
-                    self.db.execute(
-                        'DELETE FROM asr_operation_slots WHERE request_id=?', (row['id'],),
-                    )
+                self.db.commit()
+            except BaseException:
+                if self.db.in_transaction:
+                    self.db.rollback()
+                raise
             return {'request_id': row['id'], 'job_id': attempt['job_id'],
-                    'status': cancelled['state'],
+                    'status': state,
                     'cancel_requested': cancelled['cancel_requested'] is True}
         if status['status'] in ACTIVE:
             if row['operation'] == 'embed':
@@ -3297,7 +3351,7 @@ class Broker:
                 fingerprint_payload = {
                     'source_id': row['source'], 'source_fingerprint': candidate[1],
                     'asr_revision': overview.get('revision'),
-                    'project': candidate[0]['project'],
+                    'project': candidate[0]['project'], 'embedding_model': MODEL_KEY,
                 }
                 if operation == 'managed_asr_embed':
                     fingerprint_payload['scope'] = 'managed'

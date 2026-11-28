@@ -152,6 +152,119 @@ def test_asr_overview_counts_current_model_vectors_read_only(
         ).fetchone()[0] == 1
 
 
+def test_asr_overview_uses_one_repeatable_read_snapshot(
+    disposable_postgres_credentials: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from kiber_analyst import load
+    from kiber_analyst.asr_source_overview import asr_source_overview
+    from kiber_analyst.embedding_contract import MODEL_KEY
+
+    assert TEST_ENV is not None
+    monkeypatch.setattr(load, 'ENV_PATH', Path(TEST_ENV))
+    project = f'asr-overview-snapshot-{uuid.uuid4().hex[:12]}'
+    chat_id = f'-100{uuid.uuid4().int % 10**12 + 1}'
+    source_id = f'telegram:{chat_id}:topic:29'
+    external_ref = f'tg:{chat_id}:702'
+
+    with _connect(disposable_postgres_credentials) as conn, conn.transaction():
+        project_id = conn.execute(
+            'INSERT INTO projects(slug,title) VALUES(%s,%s) RETURNING id',
+            (project, 'Synthetic repeatable read snapshot'),
+        ).fetchone()[0]
+        source_db_id = conn.execute(
+            "INSERT INTO sources(project_id,kind,external_id) "
+            "VALUES(%s,'telegram',%s) RETURNING id",
+            (project_id, chat_id),
+        ).fetchone()[0]
+        document_id = conn.execute(
+            "INSERT INTO documents(source_id,doc_type,meta) "
+            "VALUES(%s,'export',%s::jsonb) RETURNING id",
+            (source_db_id, json.dumps({'export_scope': 'topic', 'topic_id': 29})),
+        ).fetchone()[0]
+        conn.execute(
+            'INSERT INTO segments(document_id,seq,text,external_ref,meta) '
+            'VALUES(%s,1,%s,%s,%s::jsonb)',
+            (document_id, 'synthetic pending voice message', external_ref,
+             json.dumps({'topic_id': 29, 'media_type': 'voice_message',
+                         'media_path': 'media/702/audio.ogg',
+                         'media_export': {'size': 4096}})),
+        )
+
+    completion_written = False
+
+    def write_completion_after_snapshot() -> None:
+        nonlocal completion_written
+        if completion_written:
+            return
+        completion_written = True
+        with _connect(disposable_postgres_credentials) as conn, conn.transaction():
+            run_id = conn.execute(
+                "INSERT INTO asr_runs(project_id,run_key,provider,model,language,status,finished_at) "
+                "VALUES(%s,%s,'groq','whisper-large-v3-turbo','ru','done',now()) RETURNING id",
+                (project_id, f'snapshot-run-{uuid.uuid4().hex}'),
+            ).fetchone()[0]
+            segment_id = conn.execute(
+                "INSERT INTO asr_segments(run_id,external_ref,segment_no,start_ms,end_ms,text) "
+                'VALUES(%s,%s,0,0,100,%s) RETURNING id',
+                (run_id, external_ref, 'transcribed after overview snapshot'),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT INTO asr_results(run_id,external_ref,audio_sha256,status,text) "
+                "VALUES(%s,%s,%s,'complete','transcribed after overview snapshot')",
+                (run_id, external_ref, 'c' * 64),
+            )
+            vector = '[' + ','.join(['0'] * 1536) + ']'
+            conn.execute(
+                'INSERT INTO embeddings(project_id,owner_table,owner_id,model,embedding) '
+                "VALUES(%s,'asr_segments',%s,%s,%s::vector)",
+                (project_id, str(segment_id), MODEL_KEY, vector),
+            )
+
+    real_connect = load._connect
+
+    class SnapshotRaceConnection:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def __enter__(self):
+            self.connection.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            return self.connection.__exit__(exc_type, exc, traceback)
+
+        def transaction(self):
+            return self.connection.transaction()
+
+        def execute(self, query, params=None):
+            cursor = self.connection.execute(query, params)
+            if query.lstrip().startswith('SELECT count(*) FROM documents d'):
+                write_completion_after_snapshot()
+            return cursor
+
+    monkeypatch.setattr(load, '_connect', lambda path: SnapshotRaceConnection(real_connect(path)))
+    result = asr_source_overview(source_id, project)
+
+    assert completion_written is True
+    assert result['files_total'] == 1
+    assert result['files_done'] == 0
+    assert result['files_pending'] == 1
+    assert result['segments'] == 0
+    assert result['embedding_segments_total'] == 0
+    with _connect(disposable_postgres_credentials) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM asr_results r JOIN asr_runs ar ON ar.id=r.run_id "
+            "WHERE ar.project_id=%s AND r.external_ref=%s AND r.status='complete'",
+            (project_id, external_ref),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT count(*) FROM embeddings WHERE project_id=%s "
+            "AND owner_table='asr_segments' AND model=%s",
+            (project_id, MODEL_KEY),
+        ).fetchone()[0] == 1
+
+
 def test_asr_embedding_scope_separates_chats_with_same_topic_id(
     disposable_postgres_credentials: dict[str, str],
 ):

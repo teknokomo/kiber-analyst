@@ -30,6 +30,7 @@ _SAFE_RESULT_FIELDS = {
     'copied_bytes', 'shared_free_bytes', 'shared_used_bytes', 'revision',
     'revisions', 'recovery_cleanup', 'restored', 'reclaimed_bytes',
     'removed_artifacts', 'preserved_candidates', 'preserved_reasons',
+    'recovery_required',
 }
 _SAFE_CODE_LIST_FIELDS = {'partial_reasons', 'unsupported_ranges'}
 _SAFE_NESTED_FIELDS = {
@@ -46,6 +47,9 @@ _SAFE_MESSAGES = {
     'INVALID_LIMIT': 'The per-file limit must be from 1 byte through 4,000,000,000 bytes.',
     'EXPORT_CONFIG_UNSUPPORTED': 'The server has a legacy exporter configuration that needs migration.',
     'TRANSFER_RECOVERY_REQUIRED': 'A previous transfer needs a safe recovery check.',
+    'TRANSFER_IDLE_TIMEOUT': 'The transfer stopped sending data before its idle deadline.',
+    'TRANSFER_SESSION_TIMEOUT': 'The transfer exceeded the maximum session duration.',
+    'TRANSFER_SERVICE_BUSY': 'The transfer service is busy; retry the request shortly.',
     'TRANSFER_HELPER_UNAVAILABLE': 'The configured publisher helper is unavailable.',
     'TRANSFER_HELPER_FAILED': 'The publisher rejected the transfer; inspect its safe error code.',
     'EXPORT_CONFIG_REQUIRED': 'The Telegram exporter configuration is missing.',
