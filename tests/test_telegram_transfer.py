@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import array
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -122,6 +123,274 @@ def _transfer_config(tmp_path: Path) -> dict:
         'expected_data_uuid': None, 'require_mount': False,
         'allowed_export_uids': [os.getuid()],
     }
+
+
+def test_open_incoming_directory_closes_descriptor_when_validation_fails(tmp_path):
+    config = _transfer_config(tmp_path)
+    incoming = Path(config['data_root']) / '.transfer-incoming'
+    incoming.chmod(0o750)
+    baseline = _open_fd_count()
+
+    for _ in range(50):
+        with pytest.raises(transfer.TransferError, match='UNSAFE_DIRECTORY'):
+            transfer._open_incoming_directory(config)
+
+    assert _open_fd_count() == baseline
+
+
+def test_open_incoming_directory_rejects_symlink_without_leaking_descriptors(tmp_path):
+    config = _transfer_config(tmp_path)
+    incoming = Path(config['data_root']) / '.transfer-incoming'
+    target = tmp_path / 'incoming-target'
+    target.mkdir(mode=0o700)
+    incoming.rmdir()
+    incoming.symlink_to(target, target_is_directory=True)
+    baseline = _open_fd_count()
+
+    for _ in range(50):
+        with pytest.raises(transfer.TransferError, match='TRANSFER_STORAGE_UNAVAILABLE'):
+            transfer._open_incoming_directory(config)
+
+    assert _open_fd_count() == baseline
+
+
+def test_open_absolute_directory_closes_child_when_parent_close_fails(
+    tmp_path, monkeypatch,
+):
+    baseline = _open_fd_count()
+    original_close = os.close
+    injected = False
+
+    def fail_after_closing_once(fd):
+        nonlocal injected
+        original_close(fd)
+        if not injected:
+            injected = True
+            raise OSError('simulated close failure')
+
+    monkeypatch.setattr(transfer.os, 'close', fail_after_closing_once)
+    with pytest.raises(OSError, match='simulated close failure'):
+        transfer._open_absolute_directory(str(tmp_path))
+    assert injected
+    assert _open_fd_count() == baseline
+
+
+def test_mkdir_open_closes_descriptor_if_validation_stat_fails(tmp_path, monkeypatch):
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    baseline = _open_fd_count()
+    original_fstat = os.fstat
+    injected = False
+
+    def fail_once(fd):
+        nonlocal injected
+        if not injected:
+            injected = True
+            raise OSError('simulated fstat failure')
+        return original_fstat(fd)
+
+    monkeypatch.setattr(transfer.os, 'fstat', fail_once)
+    try:
+        with pytest.raises(OSError, match='simulated fstat failure'):
+            transfer._mkdir_open(parent, 'private-child', uid=os.geteuid())
+        assert injected
+        assert _open_fd_count() == baseline
+    finally:
+        os.close(parent)
+
+
+def test_remove_request_dir_closes_request_descriptor_once(tmp_path, monkeypatch):
+    config = _transfer_config(tmp_path)
+    incoming_fd, request_fd, request_id, request_dir, active_fd = (
+        transfer._new_request_dir(config)
+    )
+    request_fd_number = request_fd
+    original_rmtree = transfer.shutil.rmtree
+    reused_fds = []
+
+    def reuse_request_fd(path, *args, **kwargs):
+        reused = os.open('/dev/null', os.O_RDONLY | os.O_CLOEXEC)
+        reused_fds.append(reused)
+        assert reused == request_fd_number
+        original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(transfer.shutil, 'rmtree', reuse_request_fd)
+    try:
+        transfer._remove_request_dir(
+            incoming_fd, request_fd, request_id, request_dir, active_fd, config,
+        )
+        assert len(reused_fds) == 1
+        assert os.fstat(reused_fds[0]).st_mode
+        assert os.read(reused_fds[0], 0) == b''
+        assert not request_dir.exists()
+    finally:
+        for fd in reused_fds:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        os.close(incoming_fd)
+
+
+def test_remove_request_dir_closes_owned_descriptors_when_marker_check_fails(
+    tmp_path, monkeypatch,
+):
+    config = _transfer_config(tmp_path)
+    incoming_fd, request_fd, request_id, request_dir, active_fd = (
+        transfer._new_request_dir(config)
+    )
+
+    def fail_marker(*_args):
+        raise OSError('simulated marker read failure')
+
+    monkeypatch.setattr(transfer, '_request_marker', fail_marker)
+    try:
+        with pytest.raises(OSError, match='simulated marker read failure'):
+            transfer._remove_request_dir(
+                incoming_fd, request_fd, request_id, request_dir, active_fd, config,
+            )
+        for fd in (request_fd, active_fd):
+            with pytest.raises(OSError):
+                os.fstat(fd)
+        assert request_dir.is_dir()
+    finally:
+        os.close(incoming_fd)
+
+
+def test_remove_request_dir_does_not_close_reused_fd_when_removal_fails(
+    tmp_path, monkeypatch,
+):
+    config = _transfer_config(tmp_path)
+    incoming_fd, request_fd, request_id, request_dir, active_fd = (
+        transfer._new_request_dir(config)
+    )
+    sentinel_fds = []
+
+    def fail_after_reusing_request_fd(path, *args, **kwargs):
+        sentinel = os.open('/dev/null', os.O_RDONLY | os.O_CLOEXEC)
+        sentinel_fds.append(sentinel)
+        assert sentinel == request_fd
+        raise OSError('simulated removal failure')
+
+    monkeypatch.setattr(transfer.shutil, 'rmtree', fail_after_reusing_request_fd)
+    try:
+        with pytest.raises(OSError, match='simulated removal failure'):
+            transfer._remove_request_dir(
+                incoming_fd, request_fd, request_id, request_dir, active_fd, config,
+            )
+        assert os.fstat(sentinel_fds[0]).st_mode
+        with pytest.raises(OSError):
+            os.fstat(active_fd)
+        assert request_dir.is_dir()
+    finally:
+        for fd in sentinel_fds:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        os.close(incoming_fd)
+
+
+def test_remove_request_dir_does_not_close_reused_fd_when_fsync_fails(
+    tmp_path, monkeypatch,
+):
+    config = _transfer_config(tmp_path)
+    incoming_fd, request_fd, request_id, request_dir, active_fd = (
+        transfer._new_request_dir(config)
+    )
+    original_fsync = os.fsync
+    sentinel_fds = []
+
+    def fail_after_reusing_request_fd(fd):
+        if fd == incoming_fd:
+            sentinel = os.open('/dev/null', os.O_RDONLY | os.O_CLOEXEC)
+            sentinel_fds.append(sentinel)
+            assert sentinel == request_fd
+            raise OSError('simulated directory fsync failure')
+        return original_fsync(fd)
+
+    monkeypatch.setattr(transfer.os, 'fsync', fail_after_reusing_request_fd)
+    try:
+        with pytest.raises(OSError, match='simulated directory fsync failure'):
+            transfer._remove_request_dir(
+                incoming_fd, request_fd, request_id, request_dir, active_fd, config,
+            )
+        assert not request_dir.exists()
+        assert os.fstat(sentinel_fds[0]).st_mode
+        with pytest.raises(OSError):
+            os.fstat(active_fd)
+    finally:
+        for fd in sentinel_fds:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        os.close(incoming_fd)
+
+
+def test_concurrent_request_cleanup_keeps_other_transfer_socket_open(
+    tmp_path, monkeypatch,
+):
+    config = _transfer_config(tmp_path)
+    first = transfer._new_request_dir(config)
+    second = transfer._new_request_dir(config)
+    first_incoming, first_request_fd, first_id, first_dir, first_active = first
+    second_incoming, second_request_fd, second_id, second_dir, second_active = second
+    request_fd_number = first_request_fd
+    rmtree_entered = threading.Event()
+    socket_ready = threading.Event()
+    cleanup_finished = threading.Event()
+    original_rmtree = transfer.shutil.rmtree
+    sockets = []
+    second_cleaned = False
+
+    def pause_first_rmtree(path, *args, **kwargs):
+        if Path(path) == first_dir:
+            rmtree_entered.set()
+            assert socket_ready.wait(5)
+        original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(transfer.shutil, 'rmtree', pause_first_rmtree)
+
+    def cleanup_first():
+        try:
+            transfer._remove_request_dir(
+                first_incoming, first_request_fd, first_id, first_dir,
+                first_active, config,
+            )
+        finally:
+            cleanup_finished.set()
+
+    def use_second_transfer_socket():
+        assert rmtree_entered.wait(5)
+        left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        sockets.extend((left, right))
+        assert left.fileno() == request_fd_number
+        socket_ready.set()
+        assert cleanup_finished.wait(5)
+        os.fstat(left.fileno())
+        os.fstat(right.fileno())
+        left.sendall(b'live')
+        assert right.recv(4) == b'live'
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cleanup = pool.submit(cleanup_first)
+            concurrent_transfer = pool.submit(use_second_transfer_socket)
+            cleanup.result(timeout=10)
+            concurrent_transfer.result(timeout=10)
+        transfer._remove_request_dir(
+            second_incoming, second_request_fd, second_id, second_dir,
+            second_active, config,
+        )
+        second_cleaned = True
+    finally:
+        cleanup_finished.set()
+        socket_ready.set()
+        if not second_cleaned:
+            with contextlib.suppress(BaseException):
+                transfer._remove_request_dir(
+                    second_incoming, second_request_fd, second_id, second_dir,
+                    second_active, config,
+                )
+        for item in sockets:
+            with contextlib.suppress(OSError):
+                item.close()
+        os.close(first_incoming)
+        os.close(second_incoming)
 
 
 def _start_handler(config: dict, request: dict):

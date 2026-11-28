@@ -99,11 +99,19 @@ def _open_absolute_directory(path: str) -> int:
                 _component(name), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                 dir_fd=fd,
             )
-            os.close(fd)
+            previous, fd = fd, None
+            try:
+                os.close(previous)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(child)
+                raise
             fd = child
         return fd
     except BaseException:
-        os.close(fd)
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         raise
 
 
@@ -122,10 +130,16 @@ def _mkdir_open(parent: int, name: str, *, uid: int) -> int:
         pass
     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                  dir_fd=parent)
-    info = os.fstat(fd)
+    try:
+        info = os.fstat(fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
     if stat.S_ISDIR(info.st_mode) and info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700:
         return fd
-    os.close(fd)
+    with contextlib.suppress(OSError):
+        os.close(fd)
     _fail('UNSAFE_DIRECTORY')
 
 
@@ -511,7 +525,12 @@ def _open_incoming_directory(config: dict) -> int:
             )
         except OSError:
             _fail('TRANSFER_STORAGE_UNAVAILABLE')
-        _private_directory(os.fstat(incoming_fd), uid=os.geteuid())
+        try:
+            _private_directory(os.fstat(incoming_fd), uid=os.geteuid())
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(incoming_fd)
+            raise
         return incoming_fd
     finally:
         os.close(data_fd)
@@ -836,13 +855,17 @@ def _new_request_dir(config: dict) -> tuple[int, int, str, Path, int]:
         return incoming_fd, request_fd, request_id, request_dir, active_fd
     except BaseException:
         if active_fd is not None:
-            os.close(active_fd)
+            with contextlib.suppress(OSError):
+                os.close(active_fd)
         if request_fd is not None:
-            os.close(request_fd)
+            request_fd_to_close, request_fd = request_fd, None
+            with contextlib.suppress(OSError):
+                os.close(request_fd_to_close)
             with contextlib.suppress(OSError):
                 shutil.rmtree(Path(incoming_path) / request_id)
                 os.fsync(incoming_fd)
-        os.close(incoming_fd)
+        with contextlib.suppress(OSError):
+            os.close(incoming_fd)
         raise
 
 
@@ -869,18 +892,22 @@ def _finish_request_dir(incoming_fd: int, request_fd: int, request_id: str,
 
 def _remove_request_dir(incoming_fd: int, request_fd: int, request_id: str,
                        request_dir: Path, active_fd: int, config: dict) -> None:
+    request_fd_owned = request_fd
+    active_fd_owned = active_fd
     try:
         info = os.stat(request_id, dir_fd=incoming_fd, follow_symlinks=False)
         _private_directory(info, uid=os.geteuid())
-        if not _request_marker(request_fd, request_id, config):
+        if not _request_marker(request_fd_owned, request_id, config):
             _fail('TRANSFER_RECOVERY_REQUIRED')
-        os.close(request_fd)
+        request_fd_to_close, request_fd_owned = request_fd_owned, None
+        os.close(request_fd_to_close)
         shutil.rmtree(request_dir)
         os.fsync(incoming_fd)
     finally:
-        with contextlib.suppress(OSError):
-            os.close(request_fd)
-        os.close(active_fd)
+        for fd in (request_fd_owned, active_fd_owned):
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
 
 def _recover_abandoned_requests(config: dict, *, blocking: bool = True) -> tuple[int, int]:

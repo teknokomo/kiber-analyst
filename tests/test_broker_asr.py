@@ -1051,6 +1051,185 @@ def test_legacy_asr_embed_retry_fails_closed_if_historical_model_is_not_current(
     assert len(argv_log) == 1
 
 
+def _create_unbound_asr_embed_request(app, overview, *, managed):
+    overview.update(
+        files_done=4, files_pending=0, files_failed=0,
+        completed_refs=[f'tg:-1009000:{message_id}' for message_id in range(1, 5)],
+        embedding_segments_total=4, embedding_segments_done=0,
+        embedding_segments_pending=4,
+    )
+    if managed:
+        _register_managed_telegram(app)
+    operation = 'managed_asr_embed' if managed else 'asr_embed'
+    failed_calls = []
+
+    def fail_submit(argv, *, idempotency_key):
+        failed_calls.append((list(argv), idempotency_key))
+        raise JobsError('simulated initial worker dispatch failure')
+
+    app.submit = fail_submit
+    with pytest.raises(JobsError, match='simulated initial worker dispatch failure'):
+        if managed:
+            app.handle('client', 'embed-asr', SOURCE, 'sample-project')
+        else:
+            app.handle('client', 'embed-asr', SOURCE)
+    row = app.db.execute(
+        'SELECT * FROM requests WHERE owner=? AND source=? AND operation=?',
+        ('client', SOURCE, operation),
+    ).fetchone()
+    assert row is not None
+    assert app.db.execute(
+        'SELECT 1 FROM attempts WHERE request_id=? AND attempt=?',
+        (row['id'], row['attempt']),
+    ).fetchone() is None
+    return row, failed_calls
+
+
+@pytest.mark.parametrize(('managed', 'legacy'), [
+    (False, False), (False, True), (True, False), (True, True),
+])
+def test_unbound_asr_embed_retry_validates_source_and_preserves_fingerprint_scope(
+    asr_setup, managed, legacy,
+):
+    app, _source, jobs, argv_log, _overview, _original = asr_setup
+    row, failed_calls = _create_unbound_asr_embed_request(
+        app, _overview, managed=managed,
+    )
+    if legacy:
+        legacy_fingerprint = _asr_embed_fingerprint(app, managed=managed, legacy=True)
+        with app.db:
+            app.db.execute(
+                'UPDATE requests SET fingerprint=? WHERE id=?',
+                (legacy_fingerprint, row['id']),
+            )
+            app.db.execute(
+                'UPDATE asr_operation_slots SET fingerprint=? WHERE request_id=?',
+                (legacy_fingerprint, row['id']),
+            )
+
+    original_argv = json.loads(row['argv'])
+    retry_calls = []
+
+    def accept_retry(argv, *, idempotency_key):
+        retry_calls.append((list(argv), idempotency_key))
+        job_id = str(uuid.uuid5(uuid.NAMESPACE_OID, idempotency_key))
+        jobs.setdefault(job_id, {'state': 'queued', 'progress': {}})
+        argv_log.append(list(argv))
+        return {'job_id': job_id}
+
+    app.submit = accept_retry
+    retried = app.handle('client', 'retry', row['id'])
+
+    assert retried['request_id'] == row['id']
+    assert retried['attempt'] == row['attempt']
+    assert len(retry_calls) == 1
+    assert failed_calls[0][0] == original_argv
+    assert retry_calls[0][0] == original_argv
+    assert retry_calls[0][1] == failed_calls[0][1]
+    assert app.db.execute(
+        'SELECT count(*) FROM attempts WHERE request_id=?', (row['id'],),
+    ).fetchone()[0] == 1
+    assert app.db.execute(
+        'SELECT request_id FROM asr_operation_slots WHERE project=? AND source=?',
+        ('sample-project', SOURCE),
+    ).fetchone()['request_id'] == row['id']
+    repeated = app.handle('client', 'retry', row['id'])
+    assert repeated['job_id'] == retried['job_id']
+    assert repeated['attempt'] == retried['attempt']
+    assert len(retry_calls) == 1
+
+
+@pytest.mark.parametrize(('managed', 'change', 'legacy'), [
+    (False, 'source', False), (True, 'source', False),
+    (False, 'source', True), (True, 'source', True),
+    (False, 'model', False), (True, 'model', False),
+    (False, 'model', True), (True, 'model', True),
+])
+def test_unbound_asr_embed_retry_rejects_changed_source_or_model(
+    asr_setup, monkeypatch, managed, change, legacy,
+):
+    app, _source, _jobs, argv_log, _overview, _original = asr_setup
+    row, _failed_calls = _create_unbound_asr_embed_request(
+        app, _overview, managed=managed,
+    )
+    if legacy:
+        legacy_fingerprint = _asr_embed_fingerprint(app, managed=managed, legacy=True)
+        with app.db:
+            app.db.execute(
+                'UPDATE requests SET fingerprint=? WHERE id=?',
+                (legacy_fingerprint, row['id']),
+            )
+            app.db.execute(
+                'UPDATE asr_operation_slots SET fingerprint=? WHERE request_id=?',
+                (legacy_fingerprint, row['id']),
+            )
+    if change == 'source':
+        if managed:
+            with app.db:
+                app.db.execute(
+                    'UPDATE managed_sources SET metadata=? WHERE owner=? AND source=? AND project=?',
+                    (json.dumps({'hashes': {'messages.jsonl': 'b' * 64,
+                                            'services.jsonl': 'c' * 64,
+                                            'manifest.json': 'd' * 64}}),
+                     'client', SOURCE, 'sample-project'),
+                )
+        else:
+            app.sources[SOURCE]['hashes']['messages.jsonl'] = 'b' * 64
+    else:
+        monkeypatch.setattr(broker, 'MODEL_KEY', 'gemini-embedding-next:1536')
+
+    retry_calls = []
+
+    def record_retry(argv, *, idempotency_key):
+        retry_calls.append((list(argv), idempotency_key))
+        return {'job_id': str(uuid.uuid5(uuid.NAMESPACE_OID, idempotency_key))}
+
+    app.submit = record_retry
+    with pytest.raises(broker.Refused, match='SOURCE_REVISION_CHANGED'):
+        app.handle('client', 'retry', row['id'])
+    assert retry_calls == []
+    assert argv_log == []
+    assert app.db.execute(
+        'SELECT 1 FROM attempts WHERE request_id=?', (row['id'],),
+    ).fetchone() is None
+
+
+@pytest.mark.parametrize(('revocation', 'expected_error'), [
+    ('project', 'PROJECT_NOT_ALLOWED'),
+    ('source', 'SOURCE_NOT_REGISTERED'),
+])
+def test_unbound_managed_asr_embed_retry_rechecks_revoked_access(
+    asr_setup, revocation, expected_error,
+):
+    app, _source, _jobs, argv_log, _overview, _original = asr_setup
+    row, _failed_calls = _create_unbound_asr_embed_request(
+        app, _overview, managed=True,
+    )
+    if revocation == 'project':
+        app.authorized_projects.remove('sample-project')
+    else:
+        with app.db:
+            app.db.execute(
+                'DELETE FROM managed_sources WHERE owner=? AND source=? AND project=?',
+                ('client', SOURCE, 'sample-project'),
+            )
+
+    retry_calls = []
+
+    def record_retry(argv, *, idempotency_key):
+        retry_calls.append((list(argv), idempotency_key))
+        return {'job_id': str(uuid.uuid5(uuid.NAMESPACE_OID, idempotency_key))}
+
+    app.submit = record_retry
+    with pytest.raises(broker.Refused, match=expected_error):
+        app.handle('client', 'retry', row['id'])
+    assert retry_calls == []
+    assert argv_log == []
+    assert app.db.execute(
+        'SELECT 1 FROM attempts WHERE request_id=?', (row['id'],),
+    ).fetchone() is None
+
+
 def test_embed_asr_repeat_returns_active_job_and_rechecks_registration(asr_setup):
     app, _source, _jobs, argv_log, overview, _original = asr_setup
     _register_managed_telegram(app)

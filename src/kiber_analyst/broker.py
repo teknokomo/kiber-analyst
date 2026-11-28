@@ -818,6 +818,45 @@ class Broker:
                 return candidate
         raise Refused('SOURCE_REVISION_CHANGED')
 
+    def _asr_embed_source_for_request(self, owner, row, expected_fingerprint):
+        """Revalidate scope, source identity, and model before dispatching ASR embeddings."""
+        project = self._require_request_project(owner, row)
+        operation = row['operation']
+        if operation not in {'asr_embed', 'managed_asr_embed'}:
+            raise Refused('RETRY_NOT_ALLOWED')
+        argv = json.loads(row['argv'])
+        expected_argv = [
+            'asr', 'embed', '--all-runs', '--project', project,
+            '--source-id', row['source'],
+        ]
+        if argv != expected_argv:
+            raise Refused('SOURCE_REVISION_CHANGED')
+        if operation == 'asr_embed':
+            self._require_static_asr_enabled(row)
+
+        candidates = self._retry_source_candidates(owner, row['source'], project)
+        if not candidates:
+            raise Refused('SOURCE_REVISION_CHANGED')
+        overview = self.asr_overview(row['source'], project)
+        scope = 'managed' if operation == 'managed_asr_embed' else 'static'
+        for candidate in candidates:
+            current_fingerprint = asr_embed_fingerprint(
+                row['source'], candidate[1], overview.get('revision'),
+                candidate[0]['project'], scope=scope,
+            )
+            fingerprints = {current_fingerprint}
+            # Legacy requests omitted the model field while the worker used
+            # this fixed model contract. They remain retryable only while it
+            # is still the active model.
+            if MODEL_KEY == LEGACY_ASR_EMBED_MODEL_KEY:
+                fingerprints.add(asr_embed_fingerprint(
+                    row['source'], candidate[1], overview.get('revision'),
+                    candidate[0]['project'], scope=scope, legacy=True,
+                ))
+            if expected_fingerprint in fingerprints:
+                return candidate
+        raise Refused('SOURCE_REVISION_CHANGED')
+
     def _embed_row_matches_revision(self, row, revision_fingerprint):
         """Match renewal requests to the original ingest-bound embed revision."""
         if row['source_fingerprint'] == revision_fingerprint:
@@ -3297,6 +3336,8 @@ class Broker:
                 ).fetchone()
                 expected_fingerprint = renewal[0] if renewal else row['fingerprint']
                 self._embed_source_for_request(owner, row, expected_fingerprint)
+            elif row['operation'] in {'asr_embed', 'managed_asr_embed'}:
+                self._asr_embed_source_for_request(owner, row, row['fingerprint'])
             return self.dispatch(row)
         if row['attempt'] >= MAX_ATTEMPTS:
             raise Refused('RETRY_LIMIT')
@@ -3392,30 +3433,9 @@ class Broker:
                 raise Refused('SOURCE_REVISION_CHANGED')
             entry, fingerprint, chat, topic = selected
         elif operation in {'asr_embed', 'managed_asr_embed'}:
-            overview = self.asr_overview(row['source'], project)
-            selected = None
-            scope = 'managed' if operation == 'managed_asr_embed' else 'static'
-            for candidate in candidates:
-                current_fingerprint = asr_embed_fingerprint(
-                    row['source'], candidate[1], overview.get('revision'),
-                    candidate[0]['project'], scope=scope,
-                )
-                fingerprints = {current_fingerprint}
-                # Before model identity was added to the request fingerprint,
-                # every supported worker enforced the fixed historical model
-                # contract. Accept that old fingerprint shape only while that
-                # same model remains active; otherwise its model is ambiguous.
-                if MODEL_KEY == LEGACY_ASR_EMBED_MODEL_KEY:
-                    fingerprints.add(asr_embed_fingerprint(
-                        row['source'], candidate[1], overview.get('revision'),
-                        candidate[0]['project'], scope=scope, legacy=True,
-                    ))
-                if expected_fingerprint in fingerprints:
-                    selected = candidate
-                    break
-            if selected is None:
-                raise Refused('SOURCE_REVISION_CHANGED')
-            entry, fingerprint, chat, topic = selected
+            entry, fingerprint, chat, topic = self._asr_embed_source_for_request(
+                owner, row, expected_fingerprint,
+            )
         elif operation == 'project-search':
             self._validate_project_search_retry(row, saved_argv, project)
         elif operation == 'search':
