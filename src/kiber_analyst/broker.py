@@ -22,7 +22,10 @@ from typing import BinaryIO, Iterator
 from kiber_analyst import __version__ as KIBER_ANALYST_VERSION
 from kiber_analyst.config_paths import config_path, data_path, runtime_path
 from kiber_analyst.connectors.source_ids import parse_source_id
-from kiber_analyst.embedding_contract import MODEL_KEY
+from kiber_analyst.embedding_contract import (
+    LEGACY_ASR_EMBED_MODEL_KEY,
+    MODEL_KEY,
+)
 from kiber_analyst.errors import LoadError
 from kiber_analyst.jobapi import api_call, submit_command
 from kiber_analyst.jobqueue import JobsError
@@ -184,6 +187,23 @@ def search_fingerprint(source_id, project, query, limit):
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
     return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def asr_embed_fingerprint(source_id, source_fingerprint, asr_revision, project,
+                          *, scope, legacy=False):
+    payload = {
+        'source_id': source_id,
+        'source_fingerprint': source_fingerprint,
+        'asr_revision': asr_revision,
+        'project': project,
+    }
+    if not legacy:
+        payload['embedding_model'] = MODEL_KEY
+    if scope == 'managed':
+        payload['scope'] = 'managed'
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(',', ':'),
+    ).encode()).hexdigest()
 
 
 def telegram_topic_source(source_id):
@@ -1661,16 +1681,10 @@ class Broker:
         if active is not None and active['operation'] in ASR_TRANSCRIPTION_OPERATIONS:
             raise Refused('ASR_ACTIVE')
         overview = self.asr_overview(source_id, entry['project'])
-        fingerprint_payload = {
-            'source_id': source_id, 'source_fingerprint': fingerprint,
-            'asr_revision': overview.get('revision'), 'project': entry['project'],
-            'embedding_model': MODEL_KEY,
-        }
-        if scope == 'managed':
-            fingerprint_payload['scope'] = 'managed'
-        request_fingerprint = hashlib.sha256(json.dumps(
-            fingerprint_payload, sort_keys=True, separators=(',', ':'),
-        ).encode()).hexdigest()
+        request_fingerprint = asr_embed_fingerprint(
+            source_id, fingerprint, overview.get('revision'), entry['project'],
+            scope=scope,
+        )
         operation = 'managed_asr_embed' if scope == 'managed' else 'asr_embed'
         row = self.db.execute(
             'SELECT * FROM requests WHERE owner=? AND source=? AND fingerprint=? AND operation=?',
@@ -1840,8 +1854,17 @@ class Broker:
             if latest is None:
                 raise Refused('REQUEST_NOT_FOUND')
             if latest['attempt'] != row['attempt']:
-                # Preserve the completed historical attempt for progress
-                # accounting without touching the current request or its slot.
+                historical = self.db.execute(
+                    'SELECT state FROM attempts WHERE request_id=? AND attempt=?',
+                    (row['id'], row['attempt']),
+                ).fetchone()
+                if historical is not None and historical['state'] in TERMINAL:
+                    # Retrying requires a terminal snapshot. A delayed status
+                    # from that old attempt must not rewrite its history.
+                    self.db.commit()
+                    return self.status(latest)
+                # Preserve a still-active historical attempt without touching
+                # the current request or its slot.
                 self.db.execute(
                     'UPDATE attempts SET state=?,counts=?,error_code=?,checked=? '
                     'WHERE request_id=? AND attempt=?',
@@ -1849,25 +1872,49 @@ class Broker:
                 )
                 self.db.commit()
                 return self.status(latest)
-            self.db.execute(
-                'UPDATE requests SET state=?,counts=?,error_code=?,updated=? '
-                'WHERE id=? AND attempt=?',
-                (state, encoded, code, now, row['id'], row['attempt']),
+            preserve_authoritative_state = (
+                (latest['state'] in TERMINAL and latest['state'] != state)
+                or (latest['state'] == 'cancel_pending' and state != 'cancelled')
             )
-            self.db.execute(
-                'UPDATE attempts SET state=?,counts=?,error_code=?,checked=? '
-                'WHERE request_id=? AND attempt=?',
-                (state, encoded, code, now, row['id'], row['attempt']),
-            )
-            if (state == 'cancelled' and latest['state'] != 'cancelled'
-                    and row['operation'] in ASR_REQUEST_OPERATIONS):
-                cancelled_fingerprint = hashlib.sha256(
-                    f"cancelled:{latest['fingerprint']}:{row['id']}".encode(),
-                ).hexdigest()
-                self.db.execute(
-                    'UPDATE requests SET fingerprint=? WHERE id=? AND attempt=?',
-                    (cancelled_fingerprint, row['id'], row['attempt']),
+            if preserve_authoritative_state:
+                # A worker response started before a concurrent cancellation
+                # must not undo the durable cancellation intent/tombstone.
+                state = latest['state']
+                counts = json.loads(latest['counts'])
+                encoded = json.dumps(counts, sort_keys=True)
+                code = latest['error_code']
+                category = None
+                payload = {}
+                combined = {}
+                completed_batches = inherited_batches + counts.get('completed_batches', 0) + sum(
+                    json.loads(previous['counts']).get('completed_batches', 0)
+                    for previous in history
                 )
+                changed = False
+                status = {
+                    **status, 'state': state, 'updated_at': latest['updated'],
+                    'next_run_at': None, 'last_provider_error': {},
+                }
+            else:
+                self.db.execute(
+                    'UPDATE requests SET state=?,counts=?,error_code=?,updated=? '
+                    'WHERE id=? AND attempt=?',
+                    (state, encoded, code, now, row['id'], row['attempt']),
+                )
+                self.db.execute(
+                    'UPDATE attempts SET state=?,counts=?,error_code=?,checked=? '
+                    'WHERE request_id=? AND attempt=?',
+                    (state, encoded, code, now, row['id'], row['attempt']),
+                )
+                if (state == 'cancelled' and latest['state'] != 'cancelled'
+                        and row['operation'] in ASR_REQUEST_OPERATIONS):
+                    cancelled_fingerprint = hashlib.sha256(
+                        f"cancelled:{latest['fingerprint']}:{row['id']}".encode(),
+                    ).hexdigest()
+                    self.db.execute(
+                        'UPDATE requests SET fingerprint=? WHERE id=? AND attempt=?',
+                        (cancelled_fingerprint, row['id'], row['attempt']),
+                    )
             if state in TERMINAL:
                 self.db.execute(
                     'DELETE FROM asr_operation_slots WHERE request_id=?', (row['id'],),
@@ -3347,18 +3394,23 @@ class Broker:
         elif operation in {'asr_embed', 'managed_asr_embed'}:
             overview = self.asr_overview(row['source'], project)
             selected = None
+            scope = 'managed' if operation == 'managed_asr_embed' else 'static'
             for candidate in candidates:
-                fingerprint_payload = {
-                    'source_id': row['source'], 'source_fingerprint': candidate[1],
-                    'asr_revision': overview.get('revision'),
-                    'project': candidate[0]['project'], 'embedding_model': MODEL_KEY,
-                }
-                if operation == 'managed_asr_embed':
-                    fingerprint_payload['scope'] = 'managed'
-                current = hashlib.sha256(json.dumps(
-                    fingerprint_payload, sort_keys=True, separators=(',', ':'),
-                ).encode()).hexdigest()
-                if current == expected_fingerprint:
+                current_fingerprint = asr_embed_fingerprint(
+                    row['source'], candidate[1], overview.get('revision'),
+                    candidate[0]['project'], scope=scope,
+                )
+                fingerprints = {current_fingerprint}
+                # Before model identity was added to the request fingerprint,
+                # every supported worker enforced the fixed historical model
+                # contract. Accept that old fingerprint shape only while that
+                # same model remains active; otherwise its model is ambiguous.
+                if MODEL_KEY == LEGACY_ASR_EMBED_MODEL_KEY:
+                    fingerprints.add(asr_embed_fingerprint(
+                        row['source'], candidate[1], overview.get('revision'),
+                        candidate[0]['project'], scope=scope, legacy=True,
+                    ))
+                if expected_fingerprint in fingerprints:
                     selected = candidate
                     break
             if selected is None:

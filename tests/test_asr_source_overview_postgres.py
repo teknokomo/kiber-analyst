@@ -152,6 +152,115 @@ def test_asr_overview_counts_current_model_vectors_read_only(
         ).fetchone()[0] == 1
 
 
+def test_asr_embed_retry_reuses_model_scoped_checkpoint_without_resending_vectors(
+    disposable_postgres_credentials: dict[str, str],
+):
+    from kiber_analyst.asr_embed import _scope_key, embed_asr
+    from kiber_analyst.embedding_contract import DIMENSIONS, MODEL_KEY
+
+    assert TEST_ENV is not None
+    project = f'asr-embed-retry-{uuid.uuid4().hex[:12]}'
+    chat_id = f'-100{uuid.uuid4().int % 10**12 + 1}'
+    source_id = f'telegram:{chat_id}:topic:17'
+    external_ref = f'tg:{chat_id}:901'
+    run_key = f'asr-run-{uuid.uuid4().hex}'
+    with _connect(disposable_postgres_credentials) as conn, conn.transaction():
+        project_id = conn.execute(
+            'INSERT INTO projects(slug,title) VALUES(%s,%s) RETURNING id',
+            (project, 'Synthetic ASR embedding retry'),
+        ).fetchone()[0]
+        source_db_id = conn.execute(
+            "INSERT INTO sources(project_id,kind,external_id) "
+            "VALUES(%s,'telegram',%s) RETURNING id",
+            (project_id, chat_id),
+        ).fetchone()[0]
+        document_id = conn.execute(
+            "INSERT INTO documents(source_id,doc_type,meta) "
+            "VALUES(%s,'export',%s::jsonb) RETURNING id",
+            (source_db_id, json.dumps({'export_scope': 'topic', 'topic_id': 17})),
+        ).fetchone()[0]
+        conn.execute(
+            'INSERT INTO segments(document_id,seq,text,external_ref,meta) '
+            'VALUES(%s,1,%s,%s,%s::jsonb)',
+            (document_id, 'synthetic source message', external_ref,
+             json.dumps({'topic_id': 17})),
+        )
+        asr_run_id = conn.execute(
+            "INSERT INTO asr_runs(project_id,run_key,provider,model,language,status,finished_at) "
+            "VALUES(%s,%s,'groq','whisper-large-v3-turbo','ru','done',now()) RETURNING id",
+            (project_id, run_key),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO asr_results(run_id,external_ref,audio_sha256,status,text) "
+            "VALUES(%s,%s,%s,'complete','synthetic transcript')",
+            (asr_run_id, external_ref, 'c' * 64),
+        )
+        segment_ids = [
+            conn.execute(
+                'INSERT INTO asr_segments(run_id,external_ref,segment_no,start_ms,end_ms,text) '
+                'VALUES(%s,%s,%s,%s,%s,%s) RETURNING id',
+                (asr_run_id, external_ref, number, number * 100, number * 100 + 100, text),
+            ).fetchone()[0]
+            for number, text in enumerate(('already embedded transcript', 'pending transcript'))
+        ]
+        vector = '[' + ','.join(['1'] + ['0'] * (DIMENSIONS - 1)) + ']'
+        conn.execute(
+            'INSERT INTO embeddings(project_id,owner_table,owner_id,model,embedding) '
+            'VALUES(%s,\'asr_segments\',%s,%s,%s::vector)',
+            (project_id, str(segment_ids[0]), MODEL_KEY, vector),
+        )
+        checkpoint = {
+            'scope_key': _scope_key(project, None, source_id),
+            'model': MODEL_KEY,
+            'last_asr_segment_id': segment_ids[0],
+            'inserted': 1,
+            'skipped_existing': 0,
+            'skipped_empty': 0,
+        }
+        embed_run_id = conn.execute(
+            "INSERT INTO runs(project_id,kind,status,checkpoint,error) "
+            "VALUES(%s,'asr_embed','failed',%s::jsonb,'synthetic retryable interruption') "
+            'RETURNING id',
+            (project_id, json.dumps(checkpoint)),
+        ).fetchone()[0]
+
+    provider_inputs: list[list[str]] = []
+
+    def fake_embedding(texts: list[str]):
+        provider_inputs.append(list(texts))
+        return [[0.0] * DIMENSIONS for _ in texts], len(texts)
+
+    result = embed_asr(
+        project=project, all_runs=True, source_id=source_id,
+        env_path=Path(TEST_ENV), embedding_call=fake_embedding,
+    )
+
+    assert result['runs_id'] == str(embed_run_id)
+    assert result['selected'] == 1
+    assert result['inserted'] == 2  # prior checkpoint count plus this retry
+    assert result['skipped_existing'] == 1
+    assert provider_inputs == [['pending transcript']]
+    with _connect(disposable_postgres_credentials) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM runs WHERE project_id=%s AND kind='asr_embed'",
+            (project_id,),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            'SELECT count(*) FROM embeddings '
+            "WHERE project_id=%s AND owner_table='asr_segments' AND model=%s",
+            (project_id, MODEL_KEY),
+        ).fetchone()[0] == 2
+        assert conn.execute(
+            'SELECT count(*) FROM embeddings WHERE owner_table=%s AND owner_id=%s AND model=%s',
+            ('asr_segments', str(segment_ids[0]), MODEL_KEY),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            'SELECT embedding::text FROM embeddings '
+            'WHERE owner_table=%s AND owner_id=%s AND model=%s',
+            ('asr_segments', str(segment_ids[0]), MODEL_KEY),
+        ).fetchone()[0].startswith('[1,0')
+
+
 def test_asr_overview_uses_one_repeatable_read_snapshot(
     disposable_postgres_credentials: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,

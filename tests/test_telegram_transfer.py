@@ -481,6 +481,31 @@ def test_recovery_removes_only_proven_abandoned_request_directories(tmp_path):
         os.close(active_request_fd)
 
 
+def test_request_cleanup_contention_retains_marked_tree_until_verified_recovery(tmp_path):
+    config = _transfer_config(tmp_path)
+    incoming_fd, request_fd, request_id, request_dir, active_fd = transfer._new_request_dir(config)
+    payload = request_dir / 'exports' / 'retained.bin'
+    payload.write_bytes(b'known request payload')
+    payload.chmod(0o600)
+    before_used = transfer._storage_budget(config)[2]
+    try:
+        with transfer._exclusive_service_lock(config):
+            transfer._finish_request_dir(
+                incoming_fd, request_fd, request_id, request_dir, active_fd, config,
+            )
+            assert request_dir.is_dir()
+            assert (request_dir / transfer.REQUEST_MARKER).is_file()
+            assert config['_recovery_required'] == 1
+            assert transfer._storage_budget(config)[2] >= before_used
+    finally:
+        os.close(incoming_fd)
+
+    recovered, unresolved = transfer._recover_abandoned_requests(config)
+    assert (recovered, unresolved) == (1, 0)
+    assert not request_dir.exists()
+    assert transfer._storage_budget(config)[2] < before_used
+
+
 def test_budget_fails_fast_but_status_remains_available_during_storage_critical_section(
     tmp_path, monkeypatch,
 ):

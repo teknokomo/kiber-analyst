@@ -619,6 +619,7 @@ def test_late_old_asr_status_does_not_release_retry_slot(asr_setup):
         if action == 'status' and kwargs.get('job_id') == first['job_id']:
             entered.set()
             assert release.wait(10)
+            return {'state': 'running', 'progress': {}}
         return result
 
     def poll_old_attempt():
@@ -644,6 +645,10 @@ def test_late_old_asr_status_does_not_release_retry_slot(asr_setup):
 
     assert result['attempt'] == 2
     assert result['status'] == 'queued'
+    assert app.db.execute(
+        'SELECT state FROM attempts WHERE request_id=? AND attempt=1',
+        (first['request_id'],),
+    ).fetchone()['state'] == 'failed'
     slot = app.db.execute(
         'SELECT request_id FROM asr_operation_slots WHERE project=? AND source=?',
         ('sample-project', SOURCE),
@@ -661,6 +666,68 @@ def test_late_old_asr_status_does_not_release_retry_slot(asr_setup):
     with pytest.raises(broker.Refused, match='ASR_ACTIVE'):
         app.handle('second-owner', 'asr-pilot', SOURCE, 'sample-project', '1')
     assert len(argv_log) == 2
+
+
+def test_late_running_status_cannot_overwrite_confirmed_asr_cancellation(asr_setup):
+    app, _source, jobs, argv_log, _overview, _original = asr_setup
+    first = app.handle('client', 'asr', SOURCE)
+    original_fingerprint = app.row('client', first['request_id'])['fingerprint']
+    poll_entered = threading.Event()
+    release_poll = threading.Event()
+
+    def worker_api(action, **kwargs):
+        job = jobs[kwargs['job_id']]
+        if action == 'status':
+            return {'state': 'running', 'progress': {}}
+        if action == 'result':
+            return job
+        if action == 'cancel':
+            job['state'] = 'cancelled'
+            return {'state': 'cancelled', 'cancel_requested': True}
+        raise AssertionError(action)
+
+    def delayed_worker(action, **kwargs):
+        if action == 'status' and kwargs.get('job_id') == first['job_id']:
+            poll_entered.set()
+            assert release_poll.wait(10)
+            # This is the status response already in flight when cancellation
+            # was confirmed by the other broker connection.
+            return {'state': 'running', 'progress': {}}
+        return worker_api(action, **kwargs)
+
+    def poll_cancelled_request():
+        poller = broker.Broker(
+            app.root, app.sources, worker_api=delayed_worker, submit=app.submit,
+            authorized_projects={'sample-project'},
+        )
+        try:
+            return poller.handle('client', 'job-status', first['request_id'])
+        finally:
+            poller.db.close()
+
+    app.worker_api = worker_api
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        late_poll = pool.submit(poll_cancelled_request)
+        assert poll_entered.wait(5), 'running status poll did not reach the worker'
+        cancelled = app.handle('client', 'cancel', first['request_id'])
+        assert cancelled['status'] == 'cancelled'
+        release_poll.set()
+        late_result = late_poll.result(timeout=10)
+
+    request = app.row('client', first['request_id'])
+    attempt = app.db.execute(
+        'SELECT state FROM attempts WHERE request_id=? AND attempt=1',
+        (first['request_id'],),
+    ).fetchone()
+    assert late_result['status'] == request['state'] == attempt['state'] == 'cancelled'
+    assert request['fingerprint'] != original_fingerprint  # cancellation tombstone
+    assert app.db.execute(
+        'SELECT 1 FROM asr_operation_slots WHERE project=? AND source=?',
+        ('sample-project', SOURCE),
+    ).fetchone() is None
+    with pytest.raises(broker.Refused, match='RETRY_NOT_ALLOWED'):
+        app.handle('client', 'retry', first['request_id'])
+    assert len(argv_log) == 1
 
 
 def test_concurrent_asr_retries_create_only_one_next_attempt(asr_setup):
@@ -796,6 +863,192 @@ def test_embed_asr_request_identity_changes_with_embedding_model(asr_setup, monk
         'SELECT count(*) FROM asr_operation_slots WHERE project=? AND source=?',
         ('sample-project', SOURCE),
     ).fetchone()[0] == 1
+
+
+def _asr_embed_fingerprint(app, *, managed: bool, legacy: bool) -> str:
+    project = 'sample-project' if managed else None
+    entry, source_fingerprint, *_scope = app._asr_source_scope('client', SOURCE, project)
+    payload = {
+        'source_id': SOURCE,
+        'source_fingerprint': source_fingerprint,
+        'asr_revision': app.asr_overview(SOURCE, entry['project']).get('revision'),
+        'project': entry['project'],
+    }
+    if not legacy:
+        payload['embedding_model'] = broker.MODEL_KEY
+    if managed:
+        payload['scope'] = 'managed'
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, separators=(',', ':'),
+    ).encode()).hexdigest()
+
+
+@pytest.mark.parametrize(('managed', 'legacy'), [
+    (False, False), (False, True), (True, False), (True, True),
+])
+def test_asr_embed_retry_accepts_current_and_legacy_fingerprints(
+    asr_setup, managed, legacy,
+):
+    app, _source, jobs, argv_log, overview, _original = asr_setup
+    if managed:
+        _register_managed_telegram(app)
+    overview.update(
+        files_done=4, files_pending=0, files_failed=0,
+        completed_refs=[f'tg:-1009000:{message_id}' for message_id in range(1, 5)],
+        embedding_segments_total=4, embedding_segments_done=0,
+        embedding_segments_pending=4,
+    )
+    first = (app.handle('client', 'embed-asr', SOURCE, 'sample-project') if managed
+             else app.handle('client', 'embed-asr', SOURCE))
+    if not legacy:
+        assert app.row('client', first['request_id'])['fingerprint'] == (
+            _asr_embed_fingerprint(app, managed=managed, legacy=False)
+        )
+    if legacy:
+        legacy_fingerprint = _asr_embed_fingerprint(app, managed=managed, legacy=True)
+        with app.db:
+            app.db.execute(
+                'UPDATE requests SET fingerprint=? WHERE id=?',
+                (legacy_fingerprint, first['request_id']),
+            )
+            app.db.execute(
+                'UPDATE asr_operation_slots SET fingerprint=? WHERE request_id=?',
+                (legacy_fingerprint, first['request_id']),
+            )
+    jobs[first['job_id']].update(
+        state='failed', error={'category': 'rate_limited'},
+        last_provider_error={'http_code': 429, 'category': 'rate_limited'},
+    )
+    assert app.handle('client', 'job-status', first['request_id'])['retryable'] is True
+
+    retried = app.handle('client', 'retry', first['request_id'])
+
+    assert retried['request_id'] == first['request_id']
+    assert retried['attempt'] == 2
+    assert retried['job_id'] != first['job_id']
+    assert len(argv_log) == 2
+    assert argv_log[1] == argv_log[0]
+    bound = app.db.execute(
+        'SELECT job_id FROM attempts WHERE request_id=? AND attempt=2',
+        (first['request_id'],),
+    ).fetchone()
+    assert bound['job_id'] == retried['job_id']
+    assert app.db.execute(
+        'SELECT count(*) FROM asr_operation_slots WHERE project=? AND source=?',
+        ('sample-project', SOURCE),
+    ).fetchone()[0] == 1
+
+
+def test_legacy_static_asr_embed_retry_keeps_static_scope_after_managed_registration(asr_setup):
+    app, _source, jobs, argv_log, overview, _original = asr_setup
+    overview.update(
+        files_done=4, files_pending=0, files_failed=0,
+        completed_refs=[f'tg:-1009000:{message_id}' for message_id in range(1, 5)],
+        embedding_segments_total=4, embedding_segments_done=0,
+        embedding_segments_pending=4,
+    )
+    first = app.handle('client', 'embed-asr', SOURCE)
+    old_fingerprint = _asr_embed_fingerprint(app, managed=False, legacy=True)
+    with app.db:
+        app.db.execute(
+            'UPDATE requests SET fingerprint=? WHERE id=?',
+            (old_fingerprint, first['request_id']),
+        )
+        app.db.execute(
+            'UPDATE asr_operation_slots SET fingerprint=? WHERE request_id=?',
+            (old_fingerprint, first['request_id']),
+        )
+    jobs[first['job_id']].update(
+        state='failed', error={'category': 'rate_limited'},
+        last_provider_error={'http_code': 429, 'category': 'rate_limited'},
+    )
+    app.handle('client', 'job-status', first['request_id'])
+    _register_managed_telegram(app)
+
+    retried = app.handle('client', 'retry', first['request_id'])
+
+    assert retried['attempt'] == 2
+    assert app.row('client', first['request_id'])['operation'] == 'asr_embed'
+    assert argv_log[0] == argv_log[1]
+    assert len(argv_log) == 2
+
+
+def test_legacy_asr_embed_retry_rejects_changed_source_and_revoked_registration(asr_setup):
+    app, _source, jobs, argv_log, overview, _original = asr_setup
+    overview.update(
+        files_done=4, files_pending=0, files_failed=0,
+        completed_refs=[f'tg:-1009000:{message_id}' for message_id in range(1, 5)],
+        embedding_segments_total=4, embedding_segments_done=0,
+        embedding_segments_pending=4,
+    )
+    legacy = app.handle('client', 'embed-asr', SOURCE)
+    old_fingerprint = _asr_embed_fingerprint(app, managed=False, legacy=True)
+    with app.db:
+        app.db.execute(
+            'UPDATE requests SET fingerprint=? WHERE id=?',
+            (old_fingerprint, legacy['request_id']),
+        )
+    jobs[legacy['job_id']].update(
+        state='failed', error={'category': 'rate_limited'},
+        last_provider_error={'http_code': 429, 'category': 'rate_limited'},
+    )
+    app.handle('client', 'job-status', legacy['request_id'])
+    app.sources[SOURCE]['hashes']['messages.jsonl'] = 'b' * 64
+
+    with pytest.raises(broker.Refused, match='SOURCE_REVISION_CHANGED'):
+        app.handle('client', 'retry', legacy['request_id'])
+    assert len(argv_log) == 1
+
+    # Managed requests are checked against both the current grant and source
+    # registration each time retry is attempted.
+    _register_managed_telegram(app)
+    managed = app.handle('client', 'embed-asr', SOURCE, 'sample-project')
+    jobs[managed['job_id']].update(
+        state='failed', error={'category': 'rate_limited'},
+        last_provider_error={'http_code': 429, 'category': 'rate_limited'},
+    )
+    app.handle('client', 'job-status', managed['request_id'])
+    app.authorized_projects.remove('sample-project')
+    with pytest.raises(broker.Refused, match='PROJECT_NOT_ALLOWED'):
+        app.handle('client', 'retry', managed['request_id'])
+    assert len(argv_log) == 2
+    app.authorized_projects.add('sample-project')
+    with app.db:
+        app.db.execute(
+            'DELETE FROM managed_sources WHERE owner=? AND source=? AND project=?',
+            ('client', SOURCE, 'sample-project'),
+        )
+    with pytest.raises(broker.Refused, match='SOURCE_NOT_REGISTERED'):
+        app.handle('client', 'retry', managed['request_id'])
+    assert len(argv_log) == 2
+
+
+def test_legacy_asr_embed_retry_fails_closed_if_historical_model_is_not_current(
+    asr_setup, monkeypatch,
+):
+    app, _source, jobs, argv_log, overview, _original = asr_setup
+    overview.update(
+        files_done=4, files_pending=0, files_failed=0,
+        completed_refs=[f'tg:-1009000:{message_id}' for message_id in range(1, 5)],
+        embedding_segments_total=4, embedding_segments_done=0,
+        embedding_segments_pending=4,
+    )
+    old = app.handle('client', 'embed-asr', SOURCE)
+    with app.db:
+        app.db.execute(
+            'UPDATE requests SET fingerprint=? WHERE id=?',
+            (_asr_embed_fingerprint(app, managed=False, legacy=True), old['request_id']),
+        )
+    jobs[old['job_id']].update(
+        state='failed', error={'category': 'rate_limited'},
+        last_provider_error={'http_code': 429, 'category': 'rate_limited'},
+    )
+    app.handle('client', 'job-status', old['request_id'])
+    monkeypatch.setattr(broker, 'MODEL_KEY', 'gemini-embedding-next:1536')
+
+    with pytest.raises(broker.Refused, match='SOURCE_REVISION_CHANGED'):
+        app.handle('client', 'retry', old['request_id'])
+    assert len(argv_log) == 1
 
 
 def test_embed_asr_repeat_returns_active_job_and_rechecks_registration(asr_setup):
