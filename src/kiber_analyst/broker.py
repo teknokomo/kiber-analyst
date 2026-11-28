@@ -87,6 +87,10 @@ ASR_MANAGED_OPERATIONS = {
 }
 ASR_STATIC_OPERATIONS = {'asr_pilot', 'asr_full', 'asr_embed'}
 ASR_REQUEST_OPERATIONS = ASR_MANAGED_OPERATIONS | ASR_STATIC_OPERATIONS
+ASR_TRANSCRIPTION_OPERATIONS = {
+    'asr_pilot', 'asr_full', 'managed_asr_pilot', 'managed_asr_full',
+}
+ASR_EMBEDDING_OPERATIONS = {'asr_embed', 'managed_asr_embed'}
 ASR_STATUS_FIELDS = (
     'files_total', 'files_eligible', 'files_done', 'files_failed', 'files_skipped',
     'files_pending', 'segments', 'empty', 'embedding_segments_total',
@@ -610,6 +614,14 @@ class Broker:
                 phase TEXT NOT NULL,
                 selected_refs_json TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS asr_operation_slots (
+                project TEXT NOT NULL, source TEXT NOT NULL,
+                family TEXT NOT NULL CHECK (family IN ('transcription','embedding')),
+                request_id TEXT NOT NULL UNIQUE REFERENCES requests(id) ON DELETE CASCADE,
+                owner TEXT NOT NULL, operation TEXT NOT NULL,
+                fingerprint TEXT NOT NULL, created TEXT NOT NULL,
+                PRIMARY KEY(project,source,family)
+            );
             CREATE TABLE IF NOT EXISTS project_grants (
                 owner TEXT NOT NULL, project TEXT NOT NULL, title TEXT NOT NULL,
                 request_key TEXT NOT NULL, created TEXT NOT NULL,
@@ -730,6 +742,14 @@ class Broker:
         if project is not None and not self._project_granted(owner, project) and not legacy_source_scope:
             raise Refused('PROJECT_NOT_ALLOWED')
         return project
+
+    def _require_static_asr_enabled(self, row):
+        project = self._argv_project(json.loads(row['argv']))
+        static_entry = self.sources.get(row['source'])
+        if (not isinstance(static_entry, dict)
+                or static_entry.get('asr_enabled') is not True
+                or static_entry.get('project') != project):
+            raise Refused('ASR_NOT_ENABLED')
 
     def _retry_source_candidates(self, owner, source_id, project):
         """Return current source identities without changing the request's saved scope."""
@@ -1419,6 +1439,92 @@ class Broker:
             for key in ASR_STATUS_FIELDS
         }
 
+    @staticmethod
+    def _asr_family(operation):
+        if operation in ASR_TRANSCRIPTION_OPERATIONS:
+            return 'transcription'
+        if operation in ASR_EMBEDDING_OPERATIONS:
+            return 'embedding'
+        return None
+
+    def _active_asr_request(self, source, project, _family, *, exclude_request_id=None):
+        """Find or lazily reserve the single active ASR slot across request owners."""
+        operations = ASR_REQUEST_OPERATIONS
+        placeholders = ','.join('?' for _ in operations)
+        for _ in range(3):
+            slots = self.db.execute(
+                'SELECT request_id FROM asr_operation_slots WHERE project=? AND source=?',
+                (project, source),
+            ).fetchall()
+            candidates = []
+            for slot in slots:
+                slotted = self.db.execute(
+                    'SELECT * FROM requests WHERE id=?', (slot['request_id'],),
+                ).fetchone()
+                if slotted is not None:
+                    candidates.append(slotted)
+            candidates.extend(self.db.execute(
+                f'SELECT * FROM requests WHERE source=? AND operation IN ({placeholders}) '
+                'ORDER BY created,id', (source, *sorted(operations)),
+            ).fetchall())
+            seen = set()
+            for row in candidates:
+                if row['id'] in seen or row['id'] == exclude_request_id:
+                    continue
+                seen.add(row['id'])
+                if self._argv_project(json.loads(row['argv'])) != project:
+                    continue
+                if self.status(row)['status'] in TERMINAL:
+                    continue
+                with self.db:
+                    current_slots = self.db.execute(
+                        'SELECT request_id FROM asr_operation_slots WHERE project=? AND source=?',
+                        (project, source),
+                    ).fetchall()
+                    active_slot = next((item for item in current_slots
+                                        if item['request_id'] == row['id']), None)
+                    if not current_slots:
+                        operation_family = self._asr_family(row['operation'])
+                        self.db.execute(
+                            'INSERT OR IGNORE INTO asr_operation_slots '
+                            '(project,source,family,request_id,owner,operation,fingerprint,created) '
+                            'VALUES(?,?,?,?,?,?,?,?)',
+                            (project, source, operation_family, row['id'], row['owner'],
+                             row['operation'], row['fingerprint'], timestamp()),
+                        )
+                        active_slot = self.db.execute(
+                            'SELECT request_id FROM asr_operation_slots '
+                            'WHERE project=? AND source=? AND request_id=?',
+                            (project, source, row['id']),
+                        ).fetchone()
+                if active_slot is not None:
+                    return row
+                break
+            else:
+                return None
+        # A concurrent broker won the slot while we were reconciling a legacy
+        # active request. Return only the active record; callers expose no IDs
+        # unless it is their own exact repeat.
+        slots = self.db.execute(
+            'SELECT request_id FROM asr_operation_slots WHERE project=? AND source=?',
+            (project, source),
+        ).fetchall()
+        if not slots or all(slot['request_id'] == exclude_request_id for slot in slots):
+            return None
+        for slot in slots:
+            row = self.db.execute(
+                'SELECT * FROM requests WHERE id=?', (slot['request_id'],),
+            ).fetchone()
+            if (row is not None and row['id'] != exclude_request_id
+                    and self.status(row)['status'] not in TERMINAL):
+                return row
+        return None
+
+    @staticmethod
+    def _same_asr_request(row, owner, operation, fingerprint):
+        return (row['owner'] == owner and row['operation'] == operation
+                and row['fingerprint'] == fingerprint)
+
     def source_asr(self, owner, source_id, project=None, *, mode='auto', pilot_limit=9):
         entry, fingerprint, chat, topic, scope = self._asr_source_scope(
             owner, source_id, project,
@@ -1472,23 +1578,6 @@ class Broker:
             }
 
         operation = f'managed_{phase}' if scope == 'managed' else phase
-        placeholders = ','.join('?' for _ in ASR_REQUEST_OPERATIONS)
-        for row in self.db.execute(
-            f'SELECT * FROM requests WHERE owner=? AND source=? AND operation IN ({placeholders})',
-            (owner, source_id, *sorted(ASR_REQUEST_OPERATIONS)),
-        ).fetchall():
-            if self._argv_project(json.loads(row['argv'])) != entry['project']:
-                continue
-            if self.status(row)['status'] not in TERMINAL:
-                if row['operation'] == operation:
-                    meta = self.db.execute(
-                        'SELECT selected_refs_json FROM asr_request_meta WHERE request_id=?',
-                        (row['id'],),
-                    ).fetchone()
-                    if meta and json.loads(meta[0]) == selected:
-                        return submit_result(row)
-                raise Refused('ASR_ACTIVE')
-
         payload = {
             'source_id': source_id,
             'input_fingerprint': plan['input_fingerprint'],
@@ -1505,6 +1594,11 @@ class Broker:
             (owner, source_id, request_fingerprint, operation),
         ).fetchone()
         if row:
+            active = self._active_asr_request(
+                source_id, entry['project'], 'transcription',
+            )
+            if active is not None and active['id'] != row['id']:
+                raise Refused('ASR_ACTIVE')
             return submit_result(row)
         argv = ['telegram', 'asr', '--job', str(workspace), '--project', entry['project'],
                 '--load-results', '--run-id', plan['run_id']]
@@ -1512,7 +1606,28 @@ class Broker:
             argv.extend(['--external-ref', ref])
         now = timestamp()
         request_id = str(uuid.uuid4())
-        with self.db:
+        active = self._active_asr_request(
+            source_id, entry['project'], 'transcription',
+        )
+        if active is not None:
+            if self._same_asr_request(active, owner, operation, request_fingerprint):
+                return submit_result(active)
+            raise Refused('ASR_ACTIVE')
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            slot = self.db.execute(
+                'SELECT request_id FROM asr_operation_slots WHERE project=? AND source=?',
+                (entry['project'], source_id),
+            ).fetchone()
+            if slot is not None:
+                active_row = self.db.execute(
+                    'SELECT * FROM requests WHERE id=?', (slot['request_id'],),
+                ).fetchone()
+                if (active_row is not None and self._same_asr_request(
+                        active_row, owner, operation, request_fingerprint)):
+                    self.db.rollback()
+                    return submit_result(active_row)
+                raise Refused('ASR_ACTIVE')
             self.db.execute(
                 'INSERT INTO requests(id,owner,source,fingerprint,operation,argv,created,updated) VALUES(?,?,?,?,?,?,?,?)',
                 (request_id, owner, source_id, request_fingerprint, operation,
@@ -1523,23 +1638,27 @@ class Broker:
                 (request_id, plan['input_fingerprint'], plan['run_id'], phase,
                  json.dumps(selected, separators=(',', ':'))),
             )
+            self.db.execute(
+                'INSERT INTO asr_operation_slots '
+                '(project,source,family,request_id,owner,operation,fingerprint,created) '
+                'VALUES(?,?,?,?,?,?,?,?)',
+                (entry['project'], source_id, 'transcription', request_id, owner,
+                 operation, request_fingerprint, now),
+            )
+            self.db.commit()
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.rollback()
+            raise
         return submit_result(self.row(owner, request_id))
 
     def source_embed_asr(self, owner, source_id, project=None):
         entry, fingerprint, _chat, _topic, scope = self._asr_source_scope(
             owner, source_id, project,
         )
+        if self._active_asr_request(source_id, entry['project'], 'transcription') is not None:
+            raise Refused('ASR_ACTIVE')
         overview = self.asr_overview(source_id, entry['project'])
-        asr_operations = ASR_REQUEST_OPERATIONS - {'asr_embed', 'managed_asr_embed'}
-        placeholders = ','.join('?' for _ in asr_operations)
-        for row in self.db.execute(
-            f'SELECT * FROM requests WHERE owner=? AND source=? AND operation IN ({placeholders})',
-            (owner, source_id, *sorted(asr_operations)),
-        ).fetchall():
-            if self._argv_project(json.loads(row['argv'])) != entry['project']:
-                continue
-            if self.status(row)['status'] not in TERMINAL:
-                raise Refused('ASR_ACTIVE')
         if (overview.get('files_done', 0) < 1 or overview.get('files_pending', 0) != 0
                 or overview.get('files_failed', 0) != 0):
             raise Refused('ASR_INCOMPLETE')
@@ -1567,18 +1686,51 @@ class Broker:
             'SELECT * FROM requests WHERE owner=? AND source=? AND fingerprint=? AND operation=?',
             (owner, source_id, request_fingerprint, operation),
         ).fetchone()
+        active = self._active_asr_request(source_id, entry['project'], 'embedding')
+        if active is not None:
+            if row is not None and active['id'] == row['id']:
+                return self.dispatch(active)
+            if self._same_asr_request(active, owner, operation, request_fingerprint):
+                return self.dispatch(active)
+            raise Refused('ASR_ACTIVE')
         if row:
             return self.dispatch(row)
         argv = ['asr', 'embed', '--all-runs', '--project', entry['project'],
                 '--source-id', source_id]
         now = timestamp()
         request_id = str(uuid.uuid4())
-        with self.db:
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            slot = self.db.execute(
+                'SELECT request_id FROM asr_operation_slots WHERE project=? AND source=?',
+                (entry['project'], source_id),
+            ).fetchone()
+            if slot is not None:
+                active_row = self.db.execute(
+                    'SELECT * FROM requests WHERE id=?', (slot['request_id'],),
+                ).fetchone()
+                if (active_row is not None and self._same_asr_request(
+                        active_row, owner, operation, request_fingerprint)):
+                    self.db.rollback()
+                    return self.dispatch(active_row)
+                raise Refused('ASR_ACTIVE')
             self.db.execute(
                 'INSERT INTO requests(id,owner,source,fingerprint,operation,argv,created,updated) VALUES(?,?,?,?,?,?,?,?)',
                 (request_id, owner, source_id, request_fingerprint, operation,
                  json.dumps(argv), now, now),
             )
+            self.db.execute(
+                'INSERT INTO asr_operation_slots '
+                '(project,source,family,request_id,owner,operation,fingerprint,created) '
+                'VALUES(?,?,?,?,?,?,?,?)',
+                (entry['project'], source_id, 'embedding', request_id, owner,
+                 operation, request_fingerprint, now),
+            )
+            self.db.commit()
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.rollback()
+            raise
         return self.dispatch(self.row(owner, request_id))
 
     def row(self, owner, request_id):
@@ -1589,18 +1741,36 @@ class Broker:
         return row
 
     def dispatch(self, row):
-        attempt = self.db.execute('SELECT job_id FROM attempts WHERE request_id=? AND attempt=?',
-                                  (row['id'], row['attempt'])).fetchone()
-        if attempt:
-            job_id = attempt['job_id']
-        else:
-            key = f"broker:{row['id']}:{row['attempt']}"
-            job_id = identifier(self.submit(json.loads(row['argv']), idempotency_key=key)['job_id'])
-            with self.db:
-                self.db.execute('INSERT INTO attempts(request_id,attempt,job_id,bound) VALUES(?,?,?,?)',
-                                (row['id'], row['attempt'], job_id, timestamp()))
-                self.db.execute('UPDATE requests SET state=?,updated=? WHERE id=?',
-                                ('queued', timestamp(), row['id']))
+        # Serialize the check-submit-bind sequence across broker processes.
+        # The stable idempotency key protects the worker queue after a broker
+        # crash; the SQLite write lock also prevents two live callers from
+        # submitting the same active request concurrently.
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            attempt = self.db.execute(
+                'SELECT job_id FROM attempts WHERE request_id=? AND attempt=?',
+                (row['id'], row['attempt']),
+            ).fetchone()
+            if attempt:
+                job_id = attempt['job_id']
+            else:
+                key = f"broker:{row['id']}:{row['attempt']}"
+                submitted = self.submit(json.loads(row['argv']), idempotency_key=key)
+                job_id = identifier(submitted['job_id'])
+                now = timestamp()
+                self.db.execute(
+                    'INSERT INTO attempts(request_id,attempt,job_id,bound) VALUES(?,?,?,?)',
+                    (row['id'], row['attempt'], job_id, now),
+                )
+                self.db.execute(
+                    'UPDATE requests SET state=?,updated=? WHERE id=?',
+                    ('queued', now, row['id']),
+                )
+            self.db.commit()
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.rollback()
+            raise
         return {'request_id': row['id'], 'job_id': job_id, 'attempt': row['attempt']}
 
     def status(self, row):
@@ -1650,6 +1820,11 @@ class Broker:
                                 (state, encoded, code, now, row['id']))
                 self.db.execute('UPDATE attempts SET state=?,counts=?,error_code=?,checked=? WHERE request_id=? AND attempt=?',
                                 (state, encoded, code, now, row['id'], row['attempt']))
+        if state in TERMINAL:
+            with self.db:
+                self.db.execute(
+                    'DELETE FROM asr_operation_slots WHERE request_id=?', (row['id'],),
+                )
         provider_error = status.get('last_provider_error') or {}
         http_code = provider_error.get('http_code')
         provider_category = provider_error.get('category')
@@ -2783,6 +2958,8 @@ class Broker:
             raise Refused('COMMAND_NOT_ALLOWED')
         row = self.row(owner, identifier(value))
         self._require_request_project(owner, row)
+        if command in {'retry', 'cancel'} and row['operation'] in ASR_STATIC_OPERATIONS:
+            self._require_static_asr_enabled(row)
         status = self.status(row)
         if command == 'cancel':
             attempt = self.db.execute(
@@ -2850,12 +3027,6 @@ class Broker:
                     'status': cancelled['state'],
                     'cancel_requested': cancelled['cancel_requested'] is True}
         if status['status'] in ACTIVE:
-            if row['operation'] in ASR_STATIC_OPERATIONS:
-                static_entry = self.sources.get(row['source'])
-                if (not isinstance(static_entry, dict)
-                        or static_entry.get('asr_enabled') is not True
-                        or static_entry.get('project') != self._argv_project(json.loads(row['argv']))):
-                    raise Refused('ASR_NOT_ENABLED')
             if row['operation'] == 'embed':
                 renewal = self.db.execute(
                     'SELECT base_fingerprint FROM embed_renewals WHERE request_id=?',
@@ -3032,9 +3203,38 @@ class Broker:
                 continue
             if self.status(active)['status'] not in TERMINAL:
                 raise Refused('SOURCE_BUSY')
-        with self.db:
+        if operation in ASR_REQUEST_OPERATIONS:
+            family = self._asr_family(operation)
+            active_asr = self._active_asr_request(
+                row['source'], project, family, exclude_request_id=row['id'],
+            )
+            if active_asr is not None:
+                raise Refused('ASR_ACTIVE')
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            if operation in ASR_REQUEST_OPERATIONS:
+                slot = self.db.execute(
+                    'SELECT request_id FROM asr_operation_slots '
+                    'WHERE project=? AND source=?',
+                    (project, row['source']),
+                ).fetchone()
+                if slot is not None and slot['request_id'] != row['id']:
+                    raise Refused('ASR_ACTIVE')
+                if slot is None:
+                    self.db.execute(
+                        'INSERT INTO asr_operation_slots '
+                        '(project,source,family,request_id,owner,operation,fingerprint,created) '
+                        'VALUES(?,?,?,?,?,?,?,?)',
+                        (project, row['source'], self._asr_family(operation), row['id'],
+                         owner, operation, row['fingerprint'], timestamp()),
+                    )
             self.db.execute("UPDATE requests SET attempt=attempt+1,state='submitting',counts='{}',error_code=NULL,updated=? WHERE id=?",
                             (timestamp(), row['id']))
+            self.db.commit()
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.rollback()
+            raise
         return self.dispatch(self.row(owner, row['id']))
 
 

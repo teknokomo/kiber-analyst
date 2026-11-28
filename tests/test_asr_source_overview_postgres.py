@@ -83,7 +83,7 @@ def test_asr_overview_counts_current_model_vectors_read_only(
             (run_id, external_ref, 'a' * 64),
         )
         asr_segment_ids = []
-        for number, text in enumerate(('first nonempty', 'second nonempty', '   ')):
+        for number, text in enumerate(('first nonempty', 'second nonempty', '   ', '\t \n\r')):
             asr_segment_ids.append(conn.execute(
                 'INSERT INTO asr_segments(run_id,external_ref,segment_no,start_ms,end_ms,text) '
                 'VALUES(%s,%s,%s,%s,%s,%s) RETURNING id',
@@ -124,8 +124,8 @@ def test_asr_overview_counts_current_model_vectors_read_only(
     assert result['files_total'] == 1
     assert result['files_done'] == 1
     assert result['files_pending'] == 0
-    assert result['segments'] == 3
-    assert result['empty'] == 1
+    assert result['segments'] == 4
+    assert result['empty'] == 2
     assert result['embedding_segments_total'] == 2
     assert result['embedding_segments_done'] == 1
     assert result['embedding_segments_pending'] == 1
@@ -147,3 +147,79 @@ def test_asr_overview_counts_current_model_vectors_read_only(
             'SELECT count(*) FROM embeddings WHERE owner_table=%s AND owner_id=%s AND model=%s',
             ('asr_segments', str(asr_segment_ids[0]), MODEL_KEY),
         ).fetchone()[0] == 1
+
+
+def test_asr_embedding_scope_separates_chats_with_same_topic_id(
+    disposable_postgres_credentials: dict[str, str],
+):
+    from kiber_analyst.asr_embed import embed_asr
+
+    assert TEST_ENV is not None
+    project = f'asr-chat-scope-{uuid.uuid4().hex[:12]}'
+    chats = ['-100' + str(uuid.uuid4().int % 10**12 + 1),
+             '-200' + str(uuid.uuid4().int % 10**12 + 1)]
+    sources: dict[tuple[str, str], str] = {}
+    with _connect(disposable_postgres_credentials) as conn, conn.transaction():
+        project_id = conn.execute(
+            'INSERT INTO projects(slug,title) VALUES(%s,%s) RETURNING id',
+            (project, 'Synthetic ASR chat isolation'),
+        ).fetchone()[0]
+        for chat_index, chat_id in enumerate(chats):
+            source_db_id = conn.execute(
+                "INSERT INTO sources(project_id,kind,external_id) "
+                "VALUES(%s,'telegram',%s) RETURNING id",
+                (project_id, chat_id),
+            ).fetchone()[0]
+            for scope_name, metadata in (
+                ('topic', {'export_scope': 'topic', 'topic_id': 17}),
+                ('group', {'export_scope': 'chat', 'topic_id': None}),
+            ):
+                source_id = (f'telegram:{chat_id}:topic:17' if scope_name == 'topic'
+                             else f'telegram:{chat_id}:group')
+                sources[(chat_id, scope_name)] = source_id
+                document_id = conn.execute(
+                    "INSERT INTO documents(source_id,doc_type,meta) "
+                    "VALUES(%s,'export',%s::jsonb) RETURNING id",
+                    (source_db_id, json.dumps(metadata)),
+                ).fetchone()[0]
+                external_ref = f'tg:{chat_id}:{100 + chat_index * 10 + int(scope_name == "group")}'
+                conn.execute(
+                    'INSERT INTO segments(document_id,seq,text,external_ref,meta) '
+                    'VALUES(%s,1,%s,%s,%s::jsonb)',
+                    (document_id, f'{scope_name} transcript from chat {chat_index}', external_ref,
+                     json.dumps({'topic_id': 17 if scope_name == 'topic' else None,
+                                 'media_type': 'voice_message', 'media_path': 'media/1/audio.ogg',
+                                 'media_export': {'size': 4096}})),
+                )
+                run_id = conn.execute(
+                    "INSERT INTO asr_runs(project_id,run_key,provider,model,language,status,finished_at) "
+                    "VALUES(%s,%s,'groq','whisper-large-v3-turbo','ru','done',now()) RETURNING id",
+                    (project_id, f'{scope_name}-{chat_index}-{uuid.uuid4().hex}'),
+                ).fetchone()[0]
+                conn.execute(
+                    "INSERT INTO asr_results(run_id,external_ref,audio_sha256,status,text) "
+                    "VALUES(%s,%s,%s,'complete','synthetic transcript')",
+                    (run_id, external_ref, (hex(chat_index + 1)[-1] * 64)),
+                )
+                conn.execute(
+                    'INSERT INTO asr_segments(run_id,external_ref,segment_no,start_ms,end_ms,text) '
+                    'VALUES(%s,%s,0,0,100,%s)',
+                    (run_id, external_ref, f'{scope_name} transcript from chat {chat_index}'),
+                )
+
+    calls: list[str] = []
+
+    def fake_embedding(texts: list[str]):
+        calls.extend(texts)
+        return [[0.0] * 1536 for _ in texts], len(texts)
+
+    for chat_index, chat_id in enumerate(chats):
+        for scope_name in ('topic', 'group'):
+            before = len(calls)
+            result = embed_asr(
+                project=project, all_runs=True,
+                source_id=sources[(chat_id, scope_name)],
+                env_path=Path(TEST_ENV), embedding_call=fake_embedding,
+            )
+            assert result['inserted'] == 1
+            assert calls[before:] == [f'{scope_name} transcript from chat {chat_index}']

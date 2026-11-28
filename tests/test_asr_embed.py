@@ -23,6 +23,7 @@ def test_asr_embed_skips_empty_and_uses_asr_owner_table_contract() -> None:
     assert "then 'group'" in normalized
     assert "then ('topic:' || (d.meta->>'topic_id'))" in normalized
     assert "%s::text is null or exists" in normalized
+    assert "so.external_id = %s::text" in normalized
     assert "gemini-embedding-2:1536" in asr_embed.MODEL_KEY
 
 
@@ -46,6 +47,8 @@ def test_asr_embed_source_scope_accepts_groups_without_crossing_topic_scope():
     assert asr_embed._scope_key('sample-project', None, topic_scope) != (
         asr_embed._scope_key('sample-project', None, group_scope)
     )
+    assert asr_embed._telegram_chat_id('telegram:-1001:topic:1') == '-1001'
+    assert asr_embed._telegram_chat_id('telegram:-2002:topic:1') == '-2002'
 
 
 def test_asr_embed_retry_and_split_match_existing_batch_policy(

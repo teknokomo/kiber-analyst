@@ -14,17 +14,21 @@ resume SOURCE_ID [MAX_FILE_SIZE]
 services SOURCE_ID
 status SOURCE_ID
 budget SOURCE_ID
-transfer SOURCE_ID
-transfer-status SOURCE_ID
+transfer SOURCE_ID PROJECT
+transfer-status SOURCE_ID PROJECT
 ```
 
 `SOURCE_ID` must be `telegram:<chat_id>:group` or
 `telegram:<chat_id>:topic:<topic_id>`. The exporter account must have Telegram
 membership and history access for that scope. `MAX_FILE_SIZE` accepts `100MiB`,
-`4000MB`, or `4000000000B`; the default is `100MiB` (`104857600` bytes), and
-the ceiling is `4000000000` bytes (decimal MB). The `resume` command rejects a
-lowered limit that conflicts with already downloaded files before changing the
-checkpoint. It retains completed media and reports unresolved media by reason.
+`4000MB`, or `4000000000B`; a new `export` defaults to `100MiB`
+(`104857600` bytes), and the ceiling is `4000000000` bytes (decimal MB). If
+`resume` omits the limit, it retains the validated limit saved in the existing
+resume checkpoint (or the original export manifest when no checkpoint has a
+saved limit). Pass a value explicitly to request a limit change. The `resume`
+command rejects a lowered limit that conflicts with already downloaded files
+before changing the checkpoint. It retains completed media and reports
+unresolved media by reason.
 
 The wrapper returns filtered status fields and stable error codes. It omits
 source paths, raw publisher output, stdout/stderr, Telegram text, credentials,
@@ -49,12 +53,33 @@ restrict,command="<absolute-path-to-kiber-analyst-telegram-control>" ssh-ed25519
 ```
 
 Do not grant a shell, PTY, forwarding, a worker socket, database access, or the
-import tree to the export account. The destination publisher must remain a
-fixed, integrity-checking helper configured by the operator. The current
-package runs exporter and publisher under one unprivileged Unix identity; it
-does not support using separate Unix UIDs for those two processes. A site that
-requires that split needs a separately reviewed transfer service rather than
-root execution or relaxed `0700`/`0600` permissions.
+import tree to the export account. For separate Unix identities, install the
+restricted transfer service from
+`config/telegram-transfer-service.example.json` and
+`deploy/systemd/kiber-analyst-telegram-transfer.service`. Configure the
+exporter with `transfer_socket`; set `allowed_export_uids` to the
+exporter's numeric UID and expose the socket only to its dedicated group.
+
+The service receives open file descriptors, recomputes sizes and SHA-256 while
+copying into a private incoming directory, invokes the existing atomic
+publisher, and registers the source through the broker. It verifies the
+requested project against the broker's current project list before transfer
+and registration checks the grant again. The exporter cannot access the
+import tree, broker or worker socket, queue, shell, or credentials. Run the
+transfer service as the same unprivileged UID authorized to connect to the
+broker socket; never run it as root.
+
+The older `publisher_executable`/`publisher_config` exporter
+configuration remains accepted for installations that already use the
+single-UID publisher flow. It does not provide cross-UID isolation. Preserve
+the export directory when migrating to the socket-based service.
+
+Transfer commands name the destination project explicitly:
+
+```text
+transfer telegram:-10012345:topic:17 sample-project
+transfer-status telegram:-10012345:topic:17 sample-project
+```
 
 The export endpoint verifies Telegram-side access by using the logged-in CLI
 identity. Project grants are enforced later by the broker for source

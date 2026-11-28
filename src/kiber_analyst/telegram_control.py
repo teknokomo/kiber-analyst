@@ -17,7 +17,9 @@ from kiber_analyst.telegram_source import parse_telegram_source
 
 _MAX_COMMAND_BYTES = 1024
 _SAFE_RESULT_FIELDS = {
-    'source_id', 'status', 'complete', 'message_count', 'service_event_count',
+    'source_id', 'status', 'complete', 'range_complete', 'scope', 'topic_id',
+    'project', 'registered',
+    'event_count', 'message_count', 'downloaded_media', 'service_event_count',
     'services_complete', 'messages_integrity', 'messages_sha256',
     'services_sha256', 'manifest_sha256', 'max_file_bytes',
     'max_file_bytes_ceiling', 'max_file_size_unit', 'requested_max_file_bytes',
@@ -29,6 +31,7 @@ _SAFE_RESULT_FIELDS = {
     'revisions', 'recovery_cleanup', 'restored', 'reclaimed_bytes',
     'removed_artifacts', 'preserved_candidates', 'preserved_reasons',
 }
+_SAFE_CODE_LIST_FIELDS = {'partial_reasons', 'unsupported_ranges'}
 _SAFE_NESTED_FIELDS = {
     'skipped_by_reason': None,
     'recovery_cleanup': {
@@ -48,6 +51,14 @@ _SAFE_MESSAGES = {
     'EXPORT_CONFIG_REQUIRED': 'The Telegram exporter configuration is missing.',
     'EXPORT_CONFIG_INVALID': 'The Telegram exporter configuration is invalid.',
     'TRANSFER_CONFIG_INVALID': 'The publisher configuration is invalid or incompatible.',
+    'TRANSFER_SERVICE_REQUIRED': 'Configure the restricted transfer socket before using a project transfer.',
+    'PROJECT_REQUIRED': 'Choose a destination project for this transfer.',
+    'PROJECT_NOT_ALLOWED': 'The destination project is outside the current project grants.',
+    'TRANSFER_PACKAGE_INCOMPLETE': 'The export package is missing an integrity manifest.',
+    'TRANSFER_PACKAGE_INVALID': 'The transferred package failed its size or integrity checks.',
+    'SOURCE_FILE_CHANGED': 'An export file changed during transfer; repeat from the verified export.',
+    'SOURCE_NOT_REGISTERED': 'The source could not be registered in the destination project.',
+    'BROKER_UNAVAILABLE': 'The importer broker is unavailable; the source was not registered.',
     'INSUFFICIENT_SHARED_STORAGE': 'The shared storage budget or free-space reserve is insufficient.',
     'STORAGE_POLICY_MISMATCH': 'Exporter and publisher storage limits do not match.',
     'MEDIA_EXPORT_INCOMPLETE': 'The export still has media that is missing or unresolved.',
@@ -113,7 +124,11 @@ def _parse(command: str) -> list[str]:
             except ExportError:
                 raise ValueError('INVALID_LIMIT') from None
     else:
-        if rest:
+        if operation in {'transfer', 'transfer-status'}:
+            if len(rest) > 1 or (
+                    rest and not re.fullmatch(r'[a-z0-9](?:[a-z0-9_-]{0,62})', rest[0])):
+                raise ValueError('INVALID_REQUEST')
+        elif rest:
             raise ValueError('INVALID_REQUEST')
         result = {
             'services': ['export-services', chat, scope],
@@ -122,6 +137,8 @@ def _parse(command: str) -> list[str]:
             'transfer-status': ['export-transfer-status', chat, scope],
             'budget': ['export-budget', chat, scope],
         }[operation]
+        if rest:
+            result.append(rest[0])
     return result
 
 
@@ -142,15 +159,24 @@ def _safe_result(value: Any) -> dict[str, Any]:
             }
         elif type(item) in (str, int, bool, type(None)):
             safe[key] = item
-    if 'source_id' not in safe or 'status' not in safe:
+    for key in _SAFE_CODE_LIST_FIELDS.intersection(value):
+        item = value[key]
+        if (isinstance(item, list) and len(item) <= 1000
+                and all(isinstance(code, str)
+                        and re.fullmatch(r'[a-z][a-z0-9_]{0,63}', code)
+                        for code in item)):
+            safe[key] = item
+    # Exporter operations have distinct response contracts. Some return a
+    # manifest (complete/range_complete) without a synthetic `status` field.
+    if 'source_id' not in safe:
         raise ValueError('EXPORT_RESPONSE_INVALID')
     return safe
 
 
 def execute(command: str) -> dict[str, Any]:
-    args = _parse(command)
-    config = _trusted_environment()
     try:
+        args = _parse(command)
+        config = _trusted_environment()
         result = handle(args, config_path=str(config))
         return {'ok': True, 'result': _safe_result(result)}
     except ExportError as exc:

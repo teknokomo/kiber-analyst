@@ -170,6 +170,49 @@ def test_legacy_topic_allowlist_config_fails_with_migration_reason(tmp_path):
     )
 
 
+def test_legacy_single_uid_publisher_config_remains_supported(tmp_path, monkeypatch):
+    from kiber_analyst.telegram_exporter import config
+
+    export_root = tmp_path / 'existing-exports'
+    export_root.mkdir(mode=0o700)
+    existing_export = export_root / 'previous-export.jsonl'
+    existing_export.write_bytes(b'preserve existing export\n')
+    path = tmp_path / 'legacy-publisher.json'
+    _write_config(path, {
+        'export_root': str(export_root),
+        'storage_root': str(tmp_path / 'storage'),
+        'telegram_cli': '/usr/bin/telegram-cli-compatible',
+        'telegram_home': str(tmp_path / 'telegram-home'),
+        'storage_limit_bytes': 10 * 1024**3,
+        'min_free_bytes': 1_000_000,
+        'expected_mount_uuid': None,
+        'publisher_executable': '/usr/local/libexec/kiber-telegram-publisher',
+        'publisher_config': '/etc/kiber-analyst/telegram-publisher.json',
+    }, 0o600)
+    loaded = config(str(path))
+    assert loaded['export_root'] == str(export_root)
+    assert 'publisher_executable' in loaded
+    assert 'transfer_socket' not in loaded
+
+    def fake_run(argv, **kwargs):
+        assert argv == [
+            '/usr/local/libexec/kiber-telegram-publisher', '--config',
+            '/etc/kiber-analyst/telegram-publisher.json',
+        ]
+        assert kwargs['input'] == b'copy\n' + SOURCE.encode() + b'\n'
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(json.dumps({'source_id': SOURCE, 'status': 'complete'}) + '\n').encode(),
+            stderr=b'',
+        )
+
+    monkeypatch.setattr('kiber_analyst.telegram_exporter.subprocess.run', fake_run)
+    result = transfer_helper_call(loaded, 'copy', SOURCE)
+
+    assert result['status'] == 'complete'
+    assert existing_export.read_bytes() == b'preserve existing export\n'
+
+
 @pytest.mark.parametrize(
     ('code', 'message'),
     [

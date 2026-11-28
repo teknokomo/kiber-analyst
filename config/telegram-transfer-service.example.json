@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "socket_path": "/run/kiber-analyst/telegram-transfer.sock",
+  "socket_gid": 2001,
+  "allowed_export_uids": [],
+  "data_root": "/var/lib/kiber-analyst",
+  "destination_root": "/var/lib/kiber-analyst/imports",
+  "broker_socket": "/run/kiber-analyst/broker.sock",
+  "storage_limit_bytes": 53687091200,
+  "min_free_bytes": 1073741824,
+  "expected_data_uuid": null,
+  "require_mount": false,
+  "lock_path": "/run/lock/kiber-analyst-telegram-transfer.lock"
+}

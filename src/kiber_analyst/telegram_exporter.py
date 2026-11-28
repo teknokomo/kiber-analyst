@@ -135,7 +135,9 @@ def parse(args):
     chat_arg(chat)
     topic = None if topic.upper() == 'GROUP' else numeric(topic)
     if cmd in {'export-transfer', 'export-transfer-status', 'export-budget'}:
-        if rest or not re.fullmatch(r'-?[1-9][0-9]{0,18}', chat):
+        allowed_rest = 0 if cmd == 'export-budget' else 1
+        if (len(rest) > allowed_rest or not re.fullmatch(r'-?[1-9][0-9]{0,18}', chat)
+                or (rest and not re.fullmatch(r'[a-z0-9](?:[a-z0-9_-]{0,62})', rest[0]))):
             raise ExportError('Transfer requires a numeric chat ID and topic or GROUP')
         return cmd, chat, topic, False, 0, None, MAX_FILE
     if cmd == 'export-resume':
@@ -415,12 +417,13 @@ def config(path=None):
         raise
     except (OSError, ValueError, UnicodeError):
         raise ExportError('Telegram exporter config is unavailable or invalid') from None
-    required = {
+    common = {
         'export_root', 'storage_root', 'telegram_cli', 'telegram_home',
-        'publisher_executable', 'publisher_config', 'storage_limit_bytes',
-        'min_free_bytes', 'expected_mount_uuid',
+        'storage_limit_bytes', 'min_free_bytes', 'expected_mount_uuid',
     }
-    if not isinstance(c, dict) or set(c) != required:
+    separated = common | {'transfer_socket'}
+    legacy = common | {'publisher_executable', 'publisher_config'}
+    if not isinstance(c, dict) or frozenset(c) not in {frozenset(separated), frozenset(legacy)}:
         legacy_fields = {'allowed_topic_ids', 'min_free_bytes', 'storage_limit_bytes'}
         legacy_shape = isinstance(c, dict) and set(c) == legacy_fields
         code = 'EXPORT_CONFIG_UNSUPPORTED' if legacy_shape else 'EXPORT_CONFIG_INVALID'
@@ -430,8 +433,12 @@ def config(path=None):
         )
         safe_message = _TRANSFER_SAFE_MESSAGES.get(code)
         raise ExportError(message, error_code=code, safe_message=safe_message)
-    for key in ('export_root', 'storage_root', 'telegram_cli', 'telegram_home',
-                'publisher_executable', 'publisher_config'):
+    path_keys = ('export_root', 'storage_root', 'telegram_cli', 'telegram_home')
+    if 'transfer_socket' in c:
+        path_keys += ('transfer_socket',)
+    else:
+        path_keys += ('publisher_executable', 'publisher_config')
+    for key in path_keys:
         if (not isinstance(c[key], str) or not Path(c[key]).is_absolute()
                 or '..' in Path(c[key]).parts or '\x00' in c[key]):
             raise ExportError('Telegram exporter config contains an invalid path')
@@ -2173,11 +2180,38 @@ def _count_jsonl_media(directory, name, expected_sha256):
             os.close(fd)
 
 
-def transfer_helper_call(cfg, action, source_id):
+def transfer_helper_call(cfg, action, source_id, *, project=None, source_dir=None):
     from kiber_analyst.telegram_source import parse_telegram_source
 
     if action not in {'budget', 'copy', 'status'} or parse_telegram_source(source_id) is None:
         raise ExportError('Invalid transfer helper request')
+    if 'transfer_socket' in cfg:
+        from kiber_analyst.telegram_transfer import TransferError, client_call
+        try:
+            return client_call(
+                cfg, action, source_id, project=project, source_dir=source_dir,
+            )
+        except TransferError as exc:
+            code = exc.code
+            safe_codes = {
+                'INVALID_PROJECT', 'PROJECT_REQUIRED', 'PROJECT_NOT_ALLOWED',
+                'TRANSFER_CONFIG_INVALID', 'TRANSFER_REQUEST_INVALID',
+                'TRANSFER_REQUEST_TOO_LARGE', 'TRANSFER_SERVICE_UNAVAILABLE',
+                'TRANSFER_PROTOCOL_ERROR', 'TRANSFER_TOO_MANY_FILES',
+                'TRANSFER_PACKAGE_TOO_LARGE', 'TRANSFER_PACKAGE_INVALID',
+                'TRANSFER_PACKAGE_INCOMPLETE', 'MEDIA_HASH_MISMATCH',
+                'SOURCE_FILE_CHANGED', 'UNSAFE_FILE', 'UNSAFE_PATH',
+                'INSUFFICIENT_SHARED_STORAGE', 'UNSAFE_DIRECTORY',
+                'TRANSFER_RESPONSE_TOO_LARGE', 'PEER_NOT_ALLOWED',
+                'BROKER_UNAVAILABLE', 'BROKER_RESPONSE_INVALID',
+                'BROKER_OPERATION_FAILED', 'SOURCE_REGISTRATION_FAILED',
+                'SOURCE_NOT_REGISTERED', 'TRANSFER_FAILED',
+            }
+            if code not in safe_codes and code not in _PUBLISHER_ERROR_CODES:
+                code = 'TRANSFER_FAILED'
+            raise ExportError(code, error_code=code) from None
+    if project is not None:
+        raise ExportError('TRANSFER_SERVICE_REQUIRED', error_code='TRANSFER_SERVICE_REQUIRED')
     try:
         timeout = 12 * 60 * 60 if action == 'copy' else 30
         result = subprocess.run(
@@ -2570,12 +2604,30 @@ def export(root, cfg, args, client=None):
     command, supplied_chat, topic, media, limit, before, max_file_bytes = parse(args)
     if command in {'export-transfer', 'export-transfer-status', 'export-budget'}:
         source_id = format_telegram_source(supplied_chat, topic)
-        return transfer_helper_call(
-            cfg,
-            'copy' if command == 'export-transfer' else
-            'budget' if command == 'export-budget' else 'status',
-            source_id,
-        )
+        action = ('copy' if command == 'export-transfer' else
+                  'budget' if command == 'export-budget' else 'status')
+        project = args[3] if len(args) > 3 else None
+        if action == 'copy' and 'transfer_socket' in cfg:
+            export_root = Dir.root(cfg['export_root'])
+            try:
+                info = os.fstat(export_root.fd)
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                        or stat.S_IMODE(info.st_mode) != 0o700):
+                    raise ExportError('Telegram export root must be private mode 0700')
+                chat_dir = export_root.child(supplied_chat)
+                try:
+                    source_dir = chat_dir.child(telegram_scope_directory(topic))
+                finally:
+                    chat_dir.close()
+                try:
+                    return transfer_helper_call(
+                        cfg, action, source_id, project=project, source_dir=source_dir,
+                    )
+                finally:
+                    source_dir.close()
+            finally:
+                export_root.close()
+        return transfer_helper_call(cfg, action, source_id, project=project)
     client = client or Client(cfg)
     if command == 'export-resume':
         try:

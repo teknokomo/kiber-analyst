@@ -56,6 +56,8 @@ WHERE ar.project_id = %s::uuid
       JOIN sources so ON so.id = d.source_id
       WHERE s.external_ref = a.external_ref
         AND so.project_id = ar.project_id
+        AND so.kind = 'telegram'
+        AND so.external_id = %s::text
         AND CASE
               WHEN d.meta->>'export_scope' = 'chat'
                 OR (d.meta->>'export_scope' IS NULL AND d.meta->>'topic_id' IS NULL)
@@ -148,6 +150,15 @@ def _telegram_scope_key(source_id: str | None) -> str | None:
     return "group" if parsed[1] is None else f"topic:{parsed[1]}"
 
 
+def _telegram_chat_id(source_id: str | None) -> str | None:
+    if source_id is None:
+        return None
+    parsed = parse_telegram_source(source_id)
+    if parsed is None or not parsed[0].startswith("-"):
+        raise ASREmbedError("Invalid Telegram source ID")
+    return parsed[0]
+
+
 def _get_run(
     cursor: Any, project_id: str, scope_key: str
 ) -> tuple[str, dict[str, Any]]:
@@ -222,6 +233,7 @@ def embed_asr(
     if (run_key is None) == (not all_runs):
         raise ASREmbedError("Specify exactly one of run_key or all_runs")
     source_scope = _telegram_scope_key(source_id)
+    source_chat = _telegram_chat_id(source_id)
     if limit is not None and limit < 1:
         raise ASREmbedError("--limit must be at least 1")
 
@@ -266,7 +278,8 @@ def embed_asr(
                 project_id = str(project_row[0])
                 cursor.execute(
                     ASR_EMBED_SELECT_SQL,
-                    (MODEL_KEY, project_id, run_key, run_key, source_scope, source_scope),
+                    (MODEL_KEY, project_id, run_key, run_key, source_scope,
+                     source_chat, source_scope),
                 )
                 records = [
                     {

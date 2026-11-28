@@ -68,7 +68,7 @@ FROM expected e
 LEFT JOIN ranked r ON r.external_ref = e.external_ref
 LEFT JOIN LATERAL (
     SELECT count(*) AS total,
-           count(*) FILTER (WHERE btrim(a.text) = '') AS empty
+           count(*) FILTER (WHERE a.text ~ '^[[:space:]]*$') AS empty
     FROM asr_segments a
     WHERE a.run_id = r.run_id AND a.external_ref = e.external_ref
 ) seg ON true
@@ -96,8 +96,8 @@ WITH source AS (
           END = %s
       AND g.meta->>'media_type' = ANY(%s)
 )
-SELECT count(*) FILTER (WHERE btrim(a.text) <> '') AS nonempty_segments,
-       count(*) FILTER (WHERE btrim(a.text) <> '' AND e.id IS NOT NULL) AS embedded_segments
+SELECT count(*) FILTER (WHERE a.text !~ '^[[:space:]]*$') AS nonempty_segments,
+       count(*) FILTER (WHERE a.text !~ '^[[:space:]]*$' AND e.id IS NOT NULL) AS embedded_segments
 FROM source s
 JOIN asr_runs ar ON ar.project_id = s.project_id
                  AND ar.model = 'whisper-large-v3-turbo'

@@ -51,6 +51,7 @@ kiber-analyst-migrate = "kiber_analyst.migrate:main"
 kiber-analyst-telegram-export = "kiber_analyst.telegram_exporter:main"
 kiber-analyst-telegram-control = "kiber_analyst.telegram_control:main"
 kiber-analyst-telegram-publish = "kiber_analyst.telegram_publisher:main"
+kiber-analyst-telegram-transfer-service = "kiber_analyst.telegram_transfer:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

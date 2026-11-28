@@ -4,8 +4,10 @@ import hashlib
 import json
 import os
 import stat
+import threading
 import tracemalloc
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -258,9 +260,199 @@ def test_static_and_managed_asr_share_one_active_source_slot(asr_setup):
 
     with pytest.raises(broker.Refused, match='ASR_ACTIVE'):
         app.handle('client', 'asr-pilot', SOURCE, 'sample-project')
-
     assert len(argv_log) == 1
     assert static['job_id']
+
+
+def test_concurrent_static_and_managed_owners_submit_one_asr_job(asr_setup, monkeypatch):
+    app, _source, _jobs, argv_log, _overview, _original = asr_setup
+    _register_managed_telegram(app, project='sample-project')
+    with app.db:
+        app.db.execute(
+            'INSERT INTO managed_sources(owner,source,project,provider,metadata,added) '
+            'VALUES(?,?,?,?,?,?)',
+            ('second-owner', SOURCE, 'sample-project', 'telegram',
+             json.dumps({'hashes': app.sources[SOURCE]['hashes']}),
+             '2026-01-01T00:00:00+00:00'),
+        )
+    gate = threading.Barrier(2)
+    original_worker = app.worker_api
+
+    def synchronized_worker(action, **kwargs):
+        result = original_worker(action, **kwargs)
+        if action == 'asr-source-overview':
+            gate.wait(timeout=10)
+        return result
+
+    outcomes = []
+    outcome_lock = threading.Lock()
+
+    def launch(owner, managed):
+        instance = broker.Broker(
+            app.root, app.sources, worker_api=synchronized_worker, submit=app.submit,
+            authorized_projects={'sample-project'},
+        )
+        try:
+            try:
+                result = (instance.handle(owner, 'asr', SOURCE, 'sample-project') if managed
+                          else instance.handle(owner, 'asr', SOURCE))
+                outcome = ('accepted', result)
+            except broker.Refused as exc:
+                outcome = ('refused', str(exc))
+            with outcome_lock:
+                outcomes.append(outcome)
+        finally:
+            instance.db.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(launch, 'client', False)
+        second = pool.submit(launch, 'second-owner', True)
+        first.result(timeout=30)
+        second.result(timeout=30)
+
+    assert [kind for kind, _value in outcomes].count('accepted') == 1
+    assert [value for kind, value in outcomes if kind == 'refused'] == ['ASR_ACTIVE']
+    assert len(argv_log) == 1
+    assert app.db.execute(
+        'SELECT count(*) FROM asr_operation_slots WHERE project=? AND source=?',
+        ('sample-project', SOURCE),
+    ).fetchone()[0] == 1
+
+
+def test_concurrent_static_and_managed_owners_submit_one_asr_embedding(asr_setup):
+    app, _source, _jobs, argv_log, overview, _original = asr_setup
+    _register_managed_telegram(app)
+    with app.db:
+        app.db.execute(
+            'INSERT INTO managed_sources(owner,source,project,provider,metadata,added) '
+            'VALUES(?,?,?,?,?,?)',
+            ('second-owner', SOURCE, 'sample-project', 'telegram',
+             json.dumps({'hashes': app.sources[SOURCE]['hashes']}),
+             '2026-01-01T00:00:00+00:00'),
+        )
+    overview.update(
+        files_done=4, files_pending=0, files_failed=0,
+        completed_refs=[f'tg:-1009000:{message_id}' for message_id in range(1, 5)],
+        embedding_segments_total=4, embedding_segments_done=1,
+        embedding_segments_pending=3,
+    )
+    gate = threading.Barrier(2)
+    original_worker = app.worker_api
+
+    def synchronized_worker(action, **kwargs):
+        result = original_worker(action, **kwargs)
+        if action == 'asr-source-overview':
+            gate.wait(timeout=10)
+        return result
+
+    outcomes = []
+    outcome_lock = threading.Lock()
+
+    def launch(owner, managed):
+        instance = broker.Broker(
+            app.root, app.sources, worker_api=synchronized_worker, submit=app.submit,
+            authorized_projects={'sample-project'},
+        )
+        try:
+            try:
+                result = (instance.handle('second-owner', 'embed-asr', SOURCE,
+                                          'sample-project') if managed
+                          else instance.handle(owner, 'embed-asr', SOURCE))
+                outcome = ('accepted', result)
+            except broker.Refused as exc:
+                outcome = ('refused', str(exc))
+            with outcome_lock:
+                outcomes.append(outcome)
+        finally:
+            instance.db.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(launch, 'client', False)
+        second = pool.submit(launch, 'second-owner', True)
+        first.result(timeout=30)
+        second.result(timeout=30)
+
+    assert [kind for kind, _value in outcomes].count('accepted') == 1
+    assert [value for kind, value in outcomes if kind == 'refused'] == ['ASR_ACTIVE']
+    assert len(argv_log) == 1
+    assert app.db.execute(
+        'SELECT count(*) FROM asr_operation_slots WHERE project=? AND source=?',
+        ('sample-project', SOURCE),
+    ).fetchone()[0] == 1
+
+
+def test_transcription_and_asr_embedding_share_one_active_source_slot(asr_setup):
+    app, _source, jobs, argv_log, overview, _original = asr_setup
+    _register_managed_telegram(app, project='sample-project')
+
+    transcription = app.handle('client', 'asr-pilot', SOURCE, 'sample-project', '2')
+    assert app._active_asr_request(SOURCE, 'sample-project', 'transcription') is not None
+    with pytest.raises(broker.Refused, match='ASR_ACTIVE'):
+        app.handle('client', 'embed-asr', SOURCE, 'sample-project')
+    with pytest.raises(broker.Refused, match='ASR_ACTIVE'):
+        app.handle('client', 'asr', SOURCE, 'sample-project')
+
+    jobs[transcription['job_id']]['state'] = 'done'
+    overview.update(
+        files_done=4, files_pending=0, files_failed=0,
+        completed_refs=[f'tg:-1009000:{message_id}' for message_id in range(1, 5)],
+        embedding_segments_total=4, embedding_segments_done=0,
+        embedding_segments_pending=4,
+    )
+    app.handle('client', 'job-status', transcription['request_id'])
+    embedding = app.handle('client', 'embed-asr', SOURCE, 'sample-project')
+
+    # A newly pending audio item must not start transcription while the
+    # transcript-embedding job owns the same project/source slot.
+    overview.update(
+        files_done=3, files_pending=1,
+        completed_refs=[f'tg:-1009000:{message_id}' for message_id in range(1, 4)],
+    )
+    with pytest.raises(broker.Refused, match='ASR_ACTIVE'):
+        app.handle('client', 'asr', SOURCE, 'sample-project')
+
+    assert len(argv_log) == 2
+    assert app.db.execute(
+        'SELECT count(*) FROM asr_operation_slots WHERE project=? AND source=?',
+        ('sample-project', SOURCE),
+    ).fetchone()[0] == 1
+    assert embedding['job_id'] != transcription['job_id']
+
+
+def test_independent_asr_sources_and_projects_can_run_concurrently(asr_setup):
+    app, _source, _jobs, argv_log, _overview, _original = asr_setup
+    second_project = 'second-project'
+    second_source = _register_group_export(app, app.root, project=second_project)
+    app.authorized_projects.add(second_project)
+    gate = threading.Barrier(2)
+    original_worker = app.worker_api
+
+    def synchronized_worker(action, **kwargs):
+        result = original_worker(action, **kwargs)
+        if action == 'asr-source-overview':
+            gate.wait(timeout=10)
+        return result
+
+    def launch(source_id, project=None):
+        instance = broker.Broker(
+            app.root, app.sources, worker_api=synchronized_worker, submit=app.submit,
+            authorized_projects={'sample-project', second_project},
+        )
+        try:
+            return (instance.handle('client', 'asr', source_id, project)
+                    if project is not None else instance.handle('client', 'asr', source_id))
+        finally:
+            instance.db.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(launch, SOURCE)
+        second = pool.submit(launch, second_source, second_project)
+        first_result = first.result(timeout=30)
+        second_result = second.result(timeout=30)
+
+    assert first_result['request_id'] != second_result['request_id']
+    assert first_result['job_id'] != second_result['job_id']
+    assert len(argv_log) == 2
 
 
 def test_managed_asr_status_reports_embedding_backlog(asr_setup):
@@ -318,6 +510,25 @@ def test_static_active_asr_retry_rechecks_enabled_flag(asr_setup):
         app.handle('client', 'retry', active['request_id'])
 
     assert len(argv_log) == 1
+    assert jobs[active['job_id']]['state'] == 'queued'
+
+
+def test_static_asr_cancel_rechecks_enabled_flag_before_worker_call(asr_setup):
+    app, _source, jobs, _argv_log, _overview, _original = asr_setup
+    active = app.handle('client', 'asr', SOURCE)
+    app.sources[SOURCE]['asr_enabled'] = False
+    worker_calls = []
+    original_worker = app.worker_api
+
+    def tracked_worker(action, **kwargs):
+        worker_calls.append((action, kwargs))
+        return original_worker(action, **kwargs)
+
+    app.worker_api = tracked_worker
+    with pytest.raises(broker.Refused, match='ASR_NOT_ENABLED'):
+        app.handle('client', 'cancel', active['request_id'])
+
+    assert worker_calls == []
     assert jobs[active['job_id']]['state'] == 'queued'
 
 
