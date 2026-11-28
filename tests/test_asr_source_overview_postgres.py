@@ -83,7 +83,10 @@ def test_asr_overview_counts_current_model_vectors_read_only(
             (run_id, external_ref, 'a' * 64),
         )
         asr_segment_ids = []
-        for number, text in enumerate(('first nonempty', 'second nonempty', '   ', '\t \n\r')):
+        for number, text in enumerate((
+            'first nonempty', 'second nonempty', '   ', '\t \n\r', '\n', '\t',
+            '\u00a0', '\u2003',
+        )):
             asr_segment_ids.append(conn.execute(
                 'INSERT INTO asr_segments(run_id,external_ref,segment_no,start_ms,end_ms,text) '
                 'VALUES(%s,%s,%s,%s,%s,%s) RETURNING id',
@@ -124,8 +127,8 @@ def test_asr_overview_counts_current_model_vectors_read_only(
     assert result['files_total'] == 1
     assert result['files_done'] == 1
     assert result['files_pending'] == 0
-    assert result['segments'] == 4
-    assert result['empty'] == 2
+    assert result['segments'] == 8
+    assert result['empty'] == 6
     assert result['embedding_segments_total'] == 2
     assert result['embedding_segments_done'] == 1
     assert result['embedding_segments_pending'] == 1

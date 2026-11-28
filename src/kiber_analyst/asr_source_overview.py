@@ -17,6 +17,11 @@ _SOURCE_ID = re.compile(
 _SAFE_ERROR = re.compile(r"[A-Z][A-Z0-9_]{0,39}\Z")
 _PROVIDER_MAX_BYTES = 25_000_000
 _EXPORT_MAX_BYTES = 100 * 1024**2
+# Match Python str.strip()/str.isspace() semantics used by ASR embedding.
+_WHITESPACE_CHARS = "".join(chr(codepoint) for codepoint in (
+    *range(0x09, 0x0E), *range(0x1C, 0x21), 0x85, 0xA0, 0x1680,
+    *range(0x2000, 0x200B), 0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+))
 
 _ROWS_SQL = """
 WITH source AS (
@@ -68,7 +73,7 @@ FROM expected e
 LEFT JOIN ranked r ON r.external_ref = e.external_ref
 LEFT JOIN LATERAL (
     SELECT count(*) AS total,
-           count(*) FILTER (WHERE a.text ~ '^[[:space:]]*$') AS empty
+           count(*) FILTER (WHERE btrim(a.text, %s) = '') AS empty
     FROM asr_segments a
     WHERE a.run_id = r.run_id AND a.external_ref = e.external_ref
 ) seg ON true
@@ -96,8 +101,8 @@ WITH source AS (
           END = %s
       AND g.meta->>'media_type' = ANY(%s)
 )
-SELECT count(*) FILTER (WHERE a.text !~ '^[[:space:]]*$') AS nonempty_segments,
-       count(*) FILTER (WHERE a.text !~ '^[[:space:]]*$' AND e.id IS NOT NULL) AS embedded_segments
+SELECT count(*) FILTER (WHERE btrim(a.text, %s) <> '') AS nonempty_segments,
+       count(*) FILTER (WHERE btrim(a.text, %s) <> '' AND e.id IS NOT NULL) AS embedded_segments
 FROM source s
 JOIN asr_runs ar ON ar.project_id = s.project_id
                  AND ar.model = 'whisper-large-v3-turbo'
@@ -146,11 +151,12 @@ def asr_source_overview(source_id: Any, project: Any) -> dict[str, Any]:
             ).fetchone()[0]
             rows = conn.execute(
                 _ROWS_SQL,
-                (project, chat_id, scope_key, list(_AUDIO_TYPES)),
+                (project, chat_id, scope_key, list(_AUDIO_TYPES), _WHITESPACE_CHARS),
             ).fetchall()
             embedding_row = conn.execute(
                 _EMBEDDINGS_SQL,
-                (project, chat_id, scope_key, list(_AUDIO_TYPES), MODEL_KEY),
+                (project, chat_id, scope_key, list(_AUDIO_TYPES),
+                 _WHITESPACE_CHARS, _WHITESPACE_CHARS, MODEL_KEY),
             ).fetchone()
     except Exception as exc:  # noqa: BLE001 - database details and credentials stay private.
         raise JobsError(f"ASR source overview unavailable ({type(exc).__name__})") from None

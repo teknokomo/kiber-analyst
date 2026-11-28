@@ -99,7 +99,16 @@ def test_asr_source_overview_is_read_only_and_counts_done_failed_and_skipped(mon
     assert "substring(g.meta->>'media_path'" not in source_query
     assert "'topic:'" in source_query
     assert source_params[2] == 'topic:1'
-    assert source_params[-1] == list(asr_source_overview._AUDIO_TYPES)
+    assert source_params[3] == list(asr_source_overview._AUDIO_TYPES)
+    assert source_params[4] == asr_source_overview._WHITESPACE_CHARS
+    embedding_params = next(
+        params for query, params in conn.statements
+        if 'AS nonempty_segments' in query
+    )
+    assert embedding_params[4:6] == (
+        asr_source_overview._WHITESPACE_CHARS,
+        asr_source_overview._WHITESPACE_CHARS,
+    )
 
 
 def test_asr_group_overview_uses_group_document_scope(monkeypatch):
