@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from kiber_analyst import broker
+from kiber_analyst.jobqueue import JobsError
 
 SOURCE = 'telegram:-1009000:topic:1'
 
@@ -600,6 +601,246 @@ def test_asr_retry_after_transient_error_reuses_same_run_and_selection(asr_setup
     assert len(argv_log) == 2
     assert argv_log[0] == argv_log[1]
     assert argv_log[0][argv_log[0].index('--run-id') + 1].startswith('ka-')
+
+
+def test_late_old_asr_status_does_not_release_retry_slot(asr_setup):
+    app, _source, jobs, argv_log, _overview, _original = asr_setup
+    first = app.handle('client', 'asr', SOURCE)
+    jobs[first['job_id']].update(
+        state='failed', error={'category': 'rate_limited'},
+        last_provider_error={'http_code': 429, 'category': 'rate_limited'},
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    original_worker = app.worker_api
+
+    def delayed_worker(action, **kwargs):
+        result = original_worker(action, **kwargs)
+        if action == 'status' and kwargs.get('job_id') == first['job_id']:
+            entered.set()
+            assert release.wait(10)
+        return result
+
+    def poll_old_attempt():
+        poller = broker.Broker(
+            app.root, app.sources, worker_api=delayed_worker, submit=app.submit,
+            authorized_projects={'sample-project'},
+        )
+        try:
+            return poller.handle('client', 'job-status', first['request_id'])
+        finally:
+            poller.db.close()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        old_poll = pool.submit(poll_old_attempt)
+        if not entered.wait(5):
+            old_poll.result(timeout=0)
+            pytest.fail('old status poll did not reach the worker')
+        retried = app.handle('client', 'retry', first['request_id'])
+        assert retried['attempt'] == 2
+        jobs[retried['job_id']]['state'] = 'queued'
+        release.set()
+        result = old_poll.result(timeout=10)
+
+    assert result['attempt'] == 2
+    assert result['status'] == 'queued'
+    slot = app.db.execute(
+        'SELECT request_id FROM asr_operation_slots WHERE project=? AND source=?',
+        ('sample-project', SOURCE),
+    ).fetchone()
+    assert slot['request_id'] == first['request_id']
+    _register_managed_telegram(app)
+    with app.db:
+        app.db.execute(
+            'INSERT INTO managed_sources(owner,source,project,provider,metadata,added) '
+            'VALUES(?,?,?,?,?,?)',
+            ('second-owner', SOURCE, 'sample-project', 'telegram',
+             json.dumps({'hashes': app.sources[SOURCE]['hashes']}),
+             '2026-01-01T00:00:00+00:00'),
+        )
+    with pytest.raises(broker.Refused, match='ASR_ACTIVE'):
+        app.handle('second-owner', 'asr-pilot', SOURCE, 'sample-project', '1')
+    assert len(argv_log) == 2
+
+
+def test_concurrent_asr_retries_create_only_one_next_attempt(asr_setup):
+    app, _source, jobs, argv_log, _overview, _original = asr_setup
+    first = app.handle('client', 'asr', SOURCE)
+    jobs[first['job_id']].update(
+        state='failed', error={'category': 'rate_limited'},
+        last_provider_error={'http_code': 429, 'category': 'rate_limited'},
+    )
+    barrier = threading.Barrier(2)
+    original_worker = app.worker_api
+
+    def synchronized_worker(action, **kwargs):
+        result = original_worker(action, **kwargs)
+        if action == 'status' and kwargs.get('job_id') == first['job_id']:
+            barrier.wait(timeout=10)
+        return result
+
+    def retry():
+        instance = broker.Broker(
+            app.root, app.sources, worker_api=synchronized_worker, submit=app.submit,
+            authorized_projects={'sample-project'},
+        )
+        try:
+            return instance.handle('client', 'retry', first['request_id'])
+        finally:
+            instance.db.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        one_future = pool.submit(retry)
+        two_future = pool.submit(retry)
+        one = one_future.result(timeout=30)
+        two = two_future.result(timeout=30)
+
+    assert one['attempt'] == two['attempt'] == 2
+    assert one['job_id'] == two['job_id']
+    assert len(argv_log) == 2
+    assert app.db.execute(
+        'SELECT count(*) FROM attempts WHERE request_id=?', (first['request_id'],),
+    ).fetchone()[0] == 2
+    assert app.db.execute(
+        'SELECT count(*) FROM asr_operation_slots WHERE project=? AND source=?',
+        ('sample-project', SOURCE),
+    ).fetchone()[0] == 1
+
+
+def test_embed_asr_repeat_returns_active_job_and_rechecks_registration(asr_setup):
+    app, _source, _jobs, argv_log, overview, _original = asr_setup
+    _register_managed_telegram(app)
+    with app.db:
+        app.db.execute(
+            'INSERT INTO managed_sources(owner,source,project,provider,metadata,added) '
+            'VALUES(?,?,?,?,?,?)',
+            ('second-owner', SOURCE, 'sample-project', 'telegram',
+             json.dumps({'hashes': app.sources[SOURCE]['hashes']}),
+             '2026-01-01T00:00:00+00:00'),
+        )
+    overview.update(
+        files_done=4, files_pending=0, files_failed=0,
+        completed_refs=[f'tg:-1009000:{message_id}' for message_id in range(1, 5)],
+        embedding_segments_total=4, embedding_segments_done=0,
+        embedding_segments_pending=4,
+    )
+    first = app.handle('client', 'embed-asr', SOURCE, 'sample-project')
+    again = app.handle('client', 'embed-asr', SOURCE, 'sample-project')
+    assert again['request_id'] == first['request_id']
+    assert again['job_id'] == first['job_id']
+    assert len(argv_log) == 1
+    with pytest.raises(broker.Refused, match='ASR_ACTIVE'):
+        app.handle('second-owner', 'embed-asr', SOURCE, 'sample-project')
+    with app.db:
+        app.db.execute(
+            'DELETE FROM managed_sources WHERE owner=? AND source=? AND project=?',
+            ('client', SOURCE, 'sample-project'),
+        )
+    with pytest.raises(broker.Refused, match='SOURCE_NOT_REGISTERED'):
+        app.handle('client', 'embed-asr', SOURCE, 'sample-project')
+    assert len(argv_log) == 1
+
+
+def test_legacy_embed_asr_repeat_returns_active_job(asr_setup):
+    app, _source, _jobs, argv_log, overview, _original = asr_setup
+    overview.update(
+        files_done=4, files_pending=0, files_failed=0,
+        completed_refs=[f'tg:-1009000:{message_id}' for message_id in range(1, 5)],
+        embedding_segments_total=4, embedding_segments_done=0,
+        embedding_segments_pending=4,
+    )
+    first = app.handle('client', 'embed-asr', SOURCE)
+    again = app.handle('client', 'embed-asr', SOURCE)
+    assert again['request_id'] == first['request_id']
+    assert again['job_id'] == first['job_id']
+    assert len(argv_log) == 1
+
+
+def test_unbound_asr_cancel_confirms_tombstone_before_releasing_slot_and_restarts(asr_setup):
+    app, _source, _jobs, argv_log, _overview, _original = asr_setup
+    submit_calls = []
+    original_submit = app.submit
+
+    def fail_once(argv, *, idempotency_key):
+        submit_calls.append(idempotency_key)
+        if len(submit_calls) == 1:
+            raise JobsError('simulated submission outage')
+        return original_submit(argv, idempotency_key=idempotency_key)
+
+    app.submit = fail_once
+    with pytest.raises(JobsError, match='simulated submission outage'):
+        app.handle('client', 'asr', SOURCE)
+    old = app.db.execute(
+        "SELECT * FROM requests WHERE source=? AND operation='asr_pilot'", (SOURCE,),
+    ).fetchone()
+    assert old is not None
+    assert app.db.execute(
+        'SELECT count(*) FROM asr_operation_slots WHERE request_id=?', (old['id'],),
+    ).fetchone()[0] == 1
+
+    original_worker = app.worker_api
+    cancel_calls = []
+
+    def worker_api(action, **kwargs):
+        if action == 'cancel-idempotency':
+            cancel_calls.append(kwargs['idempotency_key'])
+            return {'found': False, 'job_id': None, 'state': 'cancelled',
+                    'cancel_requested': False}
+        return original_worker(action, **kwargs)
+
+    app.worker_api = worker_api
+    result = app.handle('client', 'cancel', old['id'])
+    assert result == {
+        'request_id': old['id'], 'job_id': None,
+        'status': 'cancelled', 'cancel_requested': False,
+    }
+    assert app.db.execute(
+        'SELECT count(*) FROM asr_operation_slots WHERE request_id=?', (old['id'],),
+    ).fetchone()[0] == 0
+
+    restarted = broker.Broker(
+        app.root, app.sources, worker_api=worker_api, submit=app.submit,
+        authorized_projects={'sample-project'},
+    )
+    try:
+        assert restarted.handle('client', 'cancel', old['id']) == result
+        with pytest.raises(broker.Refused, match='REQUEST_CANCELLED'):
+            restarted.dispatch(restarted.row('client', old['id']))
+        resumed = restarted.handle('client', 'asr', SOURCE)
+    finally:
+        restarted.db.close()
+
+    assert resumed['request_id'] != old['id']
+    assert resumed['job_id']
+    assert len(cancel_calls) == 1
+    assert len(submit_calls) == 2
+    assert len(argv_log) == 1
+
+
+def test_unbound_asr_cancel_keeps_slot_when_tombstone_result_is_uncertain(asr_setup):
+    app, _source, _jobs, _argv_log, _overview, _original = asr_setup
+    app.submit = lambda *_args, **_kwargs: (_ for _ in ()).throw(JobsError('submit failed'))
+    with pytest.raises(JobsError, match='submit failed'):
+        app.handle('client', 'asr', SOURCE)
+    row = app.db.execute(
+        "SELECT * FROM requests WHERE source=? AND operation='asr_pilot'", (SOURCE,),
+    ).fetchone()
+    original_worker = app.worker_api
+
+    def unavailable(action, **kwargs):
+        if action == 'cancel-idempotency':
+            raise JobsError('worker unavailable')
+        return original_worker(action, **kwargs)
+
+    app.worker_api = unavailable
+    with pytest.raises(broker.Refused, match='CANCEL_UNCONFIRMED'):
+        app.handle('client', 'cancel', row['id'])
+    assert app.row('client', row['id'])['state'] == 'cancel_pending'
+    assert app.db.execute(
+        'SELECT count(*) FROM asr_operation_slots WHERE request_id=?', (row['id'],),
+    ).fetchone()[0] == 1
+    with pytest.raises(broker.Refused, match='CANCEL_PENDING'):
+        app.handle('client', 'asr', SOURCE)
 
 
 def test_asr_retry_uses_enabled_static_source_when_managed_candidate_is_normalized(asr_setup):

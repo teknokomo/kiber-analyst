@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -22,6 +23,8 @@ from kiber_analyst.media_limits import MAX_TELEGRAM_EXPORT_BYTES
 from kiber_analyst.telegram_source import parse_telegram_source, telegram_scope_directory
 
 PACKET_MAX = 16 * 1024
+TRANSFER_IDLE_TIMEOUT_SECONDS = 60
+TRANSFER_HEARTBEAT_INTERVAL_SECONDS = 10
 MAX_PACKAGE_FILES = 200_000
 MAX_PACKAGE_BYTES = 64 * 1024**3
 CONTROL_FILES = {'messages.jsonl', 'services.jsonl', 'manifest.json', 'services_manifest.json'}
@@ -137,35 +140,40 @@ def _send_packet(sock: socket.socket, payload: dict, fd: int | None = None) -> N
 
 def _receive_packet(sock: socket.socket, *, expect_fd: bool | None = False) -> tuple[dict, int | None]:
     ancillary_size = socket.CMSG_SPACE(array.array('i', [0]).itemsize * 2)
+    descriptors: list[int] = []
+    transferred_fd = None
     try:
         data, ancillary, flags, _address = sock.recvmsg(PACKET_MAX, ancillary_size)
+    except TimeoutError:
+        _fail('TRANSFER_IDLE_TIMEOUT')
     except OSError:
         _fail('TRANSFER_PROTOCOL_ERROR')
-    if not data or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
-        _fail('TRANSFER_PROTOCOL_ERROR')
-    descriptors: list[int] = []
-    for level, kind, raw in ancillary:
-        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
-            values = array.array('i')
-            values.frombytes(raw[:len(raw) - (len(raw) % values.itemsize)])
-            descriptors.extend(values)
-    if (len(descriptors) > 1
-            or (expect_fd is True and len(descriptors) != 1)
-            or (expect_fd is False and descriptors)):
-        for received in descriptors:
-            os.close(received)
-        _fail('TRANSFER_PROTOCOL_ERROR')
     try:
+        malformed_control = False
+        for level, kind, raw in ancillary:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                values = array.array('i')
+                usable = len(raw) - (len(raw) % values.itemsize)
+                if usable != len(raw):
+                    malformed_control = True
+                values.frombytes(raw[:usable])
+                descriptors.extend(values)
+        if (not data or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+                or malformed_control or len(descriptors) > 1
+                or (expect_fd is True and len(descriptors) != 1)
+                or (expect_fd is False and descriptors)):
+            _fail('TRANSFER_PROTOCOL_ERROR')
         payload = json.loads(data)
+        if not isinstance(payload, dict):
+            _fail('TRANSFER_PROTOCOL_ERROR')
+        transferred_fd = descriptors.pop() if descriptors else None
+        return payload, transferred_fd
     except (ValueError, UnicodeError):
-        for received in descriptors:
-            os.close(received)
         _fail('TRANSFER_PROTOCOL_ERROR')
-    if not isinstance(payload, dict):
+    finally:
         for received in descriptors:
-            os.close(received)
-        _fail('TRANSFER_PROTOCOL_ERROR')
-    return payload, descriptors[0] if descriptors else None
+            with contextlib.suppress(OSError):
+                os.close(received)
 
 
 def _response(sock: socket.socket, *, ok: bool, **fields) -> None:
@@ -278,35 +286,59 @@ def client_call(config: dict, action: str, source_id: str, *, project: str | Non
             or '\x00' in socket_path):
         _fail('TRANSFER_CONFIG_INVALID')
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
-    sock.settimeout(12 * 60 * 60 if action == 'copy' else 30)
+    sock.settimeout(TRANSFER_IDLE_TIMEOUT_SECONDS)
+    send_lock = threading.Lock()
+    heartbeat_stop = threading.Event()
+    heartbeat_thread = None
+
+    def send(payload, fd=None):
+        with send_lock:
+            _send_packet(sock, payload, fd=fd)
+
+    def keepalive():
+        while not heartbeat_stop.wait(TRANSFER_HEARTBEAT_INTERVAL_SECONDS):
+            try:
+                send({'type': 'heartbeat'})
+            except TransferError:
+                return
+
+    def receive_response():
+        while True:
+            response, received_fd = _receive_packet(sock)
+            if received_fd is not None:
+                os.close(received_fd)
+            if response.get('ok') is True and response.get('progress') is True:
+                continue
+            return response
+
     try:
         sock.connect(socket_path)
-        _send_packet(sock, {
+        send({
             'version': 1, 'action': action, 'source_id': source_id, 'project': project,
         })
-        response, received_fd = _receive_packet(sock)
-        if received_fd is not None:
-            os.close(received_fd)
+        response = receive_response()
         if not response.get('ok'):
             _fail(str(response.get('error_code', 'TRANSFER_FAILED')))
         if action == 'copy':
+            heartbeat_thread = threading.Thread(target=keepalive, daemon=True)
+            heartbeat_thread.start()
             count = 0
             for relative, file_fd, size, digest in _walk_export(source_dir.fd, uid=os.geteuid()):
-                _send_packet(sock, {
+                send({
                     'type': 'file', 'path': relative, 'size_bytes': size, 'sha256': digest,
                 }, fd=file_fd)
-                ack, ack_fd = _receive_packet(sock)
-                if ack_fd is not None:
-                    os.close(ack_fd)
+                ack = receive_response()
                 if not ack.get('ok'):
                     _fail(str(ack.get('error_code', 'TRANSFER_FAILED')))
                 count += 1
                 if count > MAX_PACKAGE_FILES:
                     _fail('TRANSFER_TOO_MANY_FILES')
-            _send_packet(sock, {'type': 'end', 'file_count': count})
-            response, received_fd = _receive_packet(sock)
-            if received_fd is not None:
-                os.close(received_fd)
+            heartbeat_stop.set()
+            if heartbeat_thread is not None:
+                heartbeat_thread.join(timeout=1)
+                heartbeat_thread = None
+            send({'type': 'end', 'file_count': count})
+            response = receive_response()
             if not response.get('ok'):
                 _fail(str(response.get('error_code', 'TRANSFER_FAILED')))
         return response
@@ -315,6 +347,9 @@ def client_call(config: dict, action: str, source_id: str, *, project: str | Non
     except (OSError, TimeoutError):
         _fail('TRANSFER_SERVICE_UNAVAILABLE')
     finally:
+        heartbeat_stop.set()
+        if heartbeat_thread is not None:
+            heartbeat_thread.join(timeout=1)
         sock.close()
 
 
@@ -462,6 +497,27 @@ def _check_storage(config: dict, additional_bytes: int = 0) -> None:
         os.close(destination_fd)
 
 
+def _storage_budget(config: dict) -> tuple[int, int, int]:
+    data_fd = _open_absolute_directory(config['data_root'])
+    destination_fd = _open_absolute_directory(config['destination_root'])
+    try:
+        incoming_fd = _open_absolute_directory(
+            os.path.join(config['data_root'], '.transfer-incoming'),
+        )
+        try:
+            used = _tree_bytes(destination_fd) + _tree_bytes(incoming_fd)
+        finally:
+            os.close(incoming_fd)
+        stats = os.fstatvfs(data_fd)
+        free = stats.f_bavail * stats.f_frsize
+        available = max(0, min(config['storage_limit_bytes'] - used,
+                               free - config['min_free_bytes']))
+        return available, free, used
+    finally:
+        os.close(data_fd)
+        os.close(destination_fd)
+
+
 def _copy_descriptor(root_fd: int, path_parts: list[str], fd: int, metadata: dict,
                      *, exporter_uid: int, remaining_bytes: int, config: dict) -> int:
     info = os.fstat(fd)
@@ -475,7 +531,6 @@ def _copy_descriptor(root_fd: int, path_parts: list[str], fd: int, metadata: dic
             or not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None
             or size > remaining_bytes):
         _fail('TRANSFER_PACKAGE_INVALID')
-    _check_storage(config, size)
     parent = root_fd
     owned_fds = []
     for component in path_parts[:-1]:
@@ -483,13 +538,26 @@ def _copy_descriptor(root_fd: int, path_parts: list[str], fd: int, metadata: dic
         owned_fds.append(child)
         parent = child
     name = _component(path_parts[-1])
-    out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                  0o600, dir_fd=parent)
+    out = None
     total = 0
     calculated = hashlib.sha256()
     before = os.fstat(fd)
     try:
+        with _exclusive_service_lock(config):
+            _check_storage(config, size)
+            out = os.open(
+                name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600, dir_fd=parent,
+            )
+            try:
+                if size:
+                    os.posix_fallocate(out, 0, size)
+            except OSError as exc:
+                if exc.errno in {errno.ENOSPC, errno.EDQUOT}:
+                    _fail('INSUFFICIENT_SHARED_STORAGE')
+                _fail('STORAGE_RESERVATION_FAILED')
         os.lseek(fd, 0, os.SEEK_SET)
+        os.lseek(out, 0, os.SEEK_SET)
         while chunk := os.read(fd, 1024 * 1024):
             total += len(chunk)
             if total > size:
@@ -504,29 +572,34 @@ def _copy_descriptor(root_fd: int, path_parts: list[str], fd: int, metadata: dic
                 != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
                 or total != size or calculated.hexdigest() != digest):
             _fail('MEDIA_HASH_MISMATCH')
+        os.ftruncate(out, size)
         os.fchmod(out, 0o600)
         os.fsync(out)
         os.fsync(parent)
     except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(name, dir_fd=parent)
+        if out is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=parent)
         raise
     finally:
-        os.close(out)
+        if out is not None:
+            os.close(out)
         for child in reversed(owned_fds):
             os.close(child)
     return size
 
 
-def _publisher_config(config: dict, request_dir: Path) -> str:
+def _publisher_config(config: dict, request_dir: Path, *,
+                      storage_limit_bytes: int | None = None) -> str:
     from kiber_analyst.telegram_publisher import MAX_STORAGE_BYTES
 
-    if config['storage_limit_bytes'] > MAX_STORAGE_BYTES:
+    storage_limit_bytes = storage_limit_bytes or config['storage_limit_bytes']
+    if not 1024**2 <= storage_limit_bytes <= MAX_STORAGE_BYTES:
         _fail('TRANSFER_CONFIG_INVALID')
     export_path = request_dir / 'export-config.json'
     publisher_path = request_dir / 'publisher-config.json'
     export_path.write_text(json.dumps({
-        'storage_limit_bytes': config['storage_limit_bytes'],
+        'storage_limit_bytes': storage_limit_bytes,
         'min_free_bytes': config['min_free_bytes'],
     }, sort_keys=True) + '\n', encoding='utf-8')
     os.chmod(export_path, 0o640)
@@ -578,6 +651,31 @@ def _exclusive_service_lock(config: dict):
         os.close(parent)
 
 
+@contextlib.contextmanager
+def _source_service_lock(config: dict, source_id: str):
+    """Serialize publication for one source without blocking unrelated status or copies."""
+    parent_path, name = config['lock_path'].rsplit('/', 1)
+    scoped_name = f"{name}.source-{hashlib.sha256(source_id.encode()).hexdigest()}"
+    parent = _open_absolute_directory(parent_path or '/')
+    try:
+        fd = os.open(scoped_name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+                _fail('TRANSFER_LOCK_UNSAFE')
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                _fail('TRANSFER_BUSY')
+            yield
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+
+
 def _new_request_dir(config: dict) -> tuple[int, int, str, Path]:
     incoming_path = os.path.join(config['data_root'], '.transfer-incoming')
     incoming_fd = _open_absolute_directory(incoming_path)
@@ -608,6 +706,15 @@ def _publisher_action(config: dict, action: str, source_id: str, project: str | 
             {'copy': 'copy', 'status': 'status', 'budget': 'budget'}[action],
             source_id, publisher_config,
         )
+        if action == 'budget':
+            with _exclusive_service_lock(config):
+                available, free, used = _storage_budget(config)
+            from kiber_analyst.telegram_publisher import MAX_FILE_BYTES
+
+            result.update(
+                available_bytes=available, free_bytes=free, used_bytes=used,
+                max_file_bytes=min(MAX_FILE_BYTES, available),
+            )
         if action == 'copy':
             registration = _broker_call(config, 'source-add', source_id, project)
             if registration.get('registered') is not True:
@@ -650,6 +757,9 @@ def _receive_publish_register(connection: socket.socket, config: dict, uid: int,
                         if item.get('file_count') != count:
                             _fail('TRANSFER_PACKAGE_INVALID')
                         break
+                    if item.get('type') == 'heartbeat' and file_fd is None:
+                        _response(connection, ok=True, progress=True)
+                        continue
                     if file_fd is None:
                         _fail('TRANSFER_PROTOCOL_ERROR')
                     if item.get('type') != 'file':
@@ -678,13 +788,28 @@ def _receive_publish_register(connection: socket.socket, config: dict, uid: int,
         finally:
             os.close(topic_fd)
 
-        publisher_config = _publisher_config(config, request_dir)
-        result = _publisher_handle('copy', source_id, publisher_config)
-        registration = _broker_call(config, 'source-add', source_id, project)
-        if registration.get('registered') is not True:
-            _fail('SOURCE_REGISTRATION_FAILED')
-        result.update(registered=True, project=project)
-        return result
+        # Keep the shared quota stable while the atomic publisher stages and
+        # swaps this package. Other requests may receive and reserve files
+        # concurrently, but cannot add bytes until this bounded publish step
+        # has finished. Their already-reserved bytes reduce this publisher's
+        # effective storage ceiling.
+        with _exclusive_service_lock(config):
+            _check_storage(config)
+            incoming_used = _tree_bytes(incoming_fd)
+            other_incoming = max(0, incoming_used - total_bytes)
+            effective_limit = config['storage_limit_bytes'] - other_incoming
+            if (effective_limit < 1024**2
+                    or config['min_free_bytes'] >= effective_limit):
+                _fail('INSUFFICIENT_SHARED_STORAGE')
+            publisher_config = _publisher_config(
+                config, request_dir, storage_limit_bytes=effective_limit,
+            )
+            result = _publisher_handle('copy', source_id, publisher_config)
+            registration = _broker_call(config, 'source-add', source_id, project)
+            if registration.get('registered') is not True:
+                _fail('SOURCE_REGISTRATION_FAILED')
+            result.update(registered=True, project=project)
+            return result
     finally:
         _remove_request_dir(incoming_fd, request_fd, request_id, request_dir)
         os.close(incoming_fd)
@@ -693,8 +818,10 @@ def _receive_publish_register(connection: socket.socket, config: dict, uid: int,
 def _handle_connection(connection: socket.socket, config: dict) -> None:
     allowed = False
     uid = None
+    heartbeat_stop = None
+    heartbeat_thread = None
     try:
-        connection.settimeout(12 * 60 * 60)
+        connection.settimeout(TRANSFER_IDLE_TIMEOUT_SECONDS)
         _pid, uid, _gid = struct.unpack('3i', connection.getsockopt(
             socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'),
         ))
@@ -713,8 +840,7 @@ def _handle_connection(connection: socket.socket, config: dict) -> None:
         if action in {'copy', 'status'}:
             _require_project(config, project)
         if action != 'copy':
-            with _exclusive_service_lock(config):
-                result = _publisher_action(config, action, source_id, project)
+            result = _publisher_action(config, action, source_id, project)
             result.setdefault('source_id', source_id)
             _response(connection, ok=True, **result)
             return
@@ -723,14 +849,33 @@ def _handle_connection(connection: socket.socket, config: dict) -> None:
         # requests have a single response; sending this acknowledgement for
         # them made clients mistake it for the operation result.
         _response(connection, ok=True, ready=True)
-        with _exclusive_service_lock(config):
+        heartbeat_stop = threading.Event()
+
+        def progress():
+            while not heartbeat_stop.wait(TRANSFER_HEARTBEAT_INTERVAL_SECONDS):
+                _response(connection, ok=True, progress=True)
+
+        heartbeat_thread = threading.Thread(target=progress, daemon=True)
+        heartbeat_thread.start()
+        with _source_service_lock(config, source_id):
             result = _receive_publish_register(connection, config, uid, source_id, project, parsed)
+        heartbeat_stop.set()
+        heartbeat_thread.join(timeout=1)
+        heartbeat_thread = None
         result.setdefault('source_id', source_id)
         _response(connection, ok=True, **result)
     except TransferError as exc:
+        if heartbeat_stop is not None:
+            heartbeat_stop.set()
+        if heartbeat_thread is not None:
+            heartbeat_thread.join(timeout=1)
         if allowed:
             _response(connection, ok=False, error_code=exc.code)
     except Exception:  # noqa: BLE001 - no paths or payloads cross the socket.
+        if heartbeat_stop is not None:
+            heartbeat_stop.set()
+        if heartbeat_thread is not None:
+            heartbeat_thread.join(timeout=1)
         if allowed:
             _response(connection, ok=False, error_code='TRANSFER_FAILED')
 

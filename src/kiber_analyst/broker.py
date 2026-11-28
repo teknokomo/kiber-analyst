@@ -47,7 +47,7 @@ CONTROL_FILE_MAX_BYTES = MAX_TELEGRAM_EXPORT_BYTES
 ASR_PLAN_MAX_BYTES = 8 * 1024**2
 SERVICES_MANIFEST_MAX_BYTES = 1024**2
 TERMINAL = {'done', 'failed', 'timed_out', 'cancelled'}
-ACTIVE = {'queued', 'running', 'waiting_retry', 'waiting_quota', 'submitting'}
+ACTIVE = {'queued', 'running', 'waiting_retry', 'waiting_quota', 'submitting', 'cancel_pending'}
 COMMANDS = {'ingest', 'embed', 'retry', 'job-status', 'job-list', 'job-logs',
             'queue-health', 'provider-health', 'source-status', 'media-status',
             'cancel', 'reindex', 'audit-log', 'renew-embed', 'search', 'asr',
@@ -1656,22 +1656,10 @@ class Broker:
         entry, fingerprint, _chat, _topic, scope = self._asr_source_scope(
             owner, source_id, project,
         )
-        if self._active_asr_request(source_id, entry['project'], 'transcription') is not None:
+        active = self._active_asr_request(source_id, entry['project'], 'embedding')
+        if active is not None and active['operation'] in ASR_TRANSCRIPTION_OPERATIONS:
             raise Refused('ASR_ACTIVE')
         overview = self.asr_overview(source_id, entry['project'])
-        if (overview.get('files_done', 0) < 1 or overview.get('files_pending', 0) != 0
-                or overview.get('files_failed', 0) != 0):
-            raise Refused('ASR_INCOMPLETE')
-        if (type(overview.get('embedding_segments_total')) is int
-                and type(overview.get('embedding_segments_pending')) is int
-                and overview['embedding_segments_pending'] == 0):
-            return {
-                'status': 'complete', 'source_id': source_id,
-                'project': entry['project'],
-                'embedding_segments_total': overview['embedding_segments_total'],
-                'embedding_segments_done': overview.get('embedding_segments_done', 0),
-                'embedding_segments_pending': 0,
-            }
         fingerprint_payload = {
             'source_id': source_id, 'source_fingerprint': fingerprint,
             'asr_revision': overview.get('revision'), 'project': entry['project'],
@@ -1686,13 +1674,25 @@ class Broker:
             'SELECT * FROM requests WHERE owner=? AND source=? AND fingerprint=? AND operation=?',
             (owner, source_id, request_fingerprint, operation),
         ).fetchone()
-        active = self._active_asr_request(source_id, entry['project'], 'embedding')
         if active is not None:
             if row is not None and active['id'] == row['id']:
                 return self.dispatch(active)
             if self._same_asr_request(active, owner, operation, request_fingerprint):
                 return self.dispatch(active)
             raise Refused('ASR_ACTIVE')
+        if (overview.get('files_done', 0) < 1 or overview.get('files_pending', 0) != 0
+                or overview.get('files_failed', 0) != 0):
+            raise Refused('ASR_INCOMPLETE')
+        if (type(overview.get('embedding_segments_total')) is int
+                and type(overview.get('embedding_segments_pending')) is int
+                and overview['embedding_segments_pending'] == 0):
+            return {
+                'status': 'complete', 'source_id': source_id,
+                'project': entry['project'],
+                'embedding_segments_total': overview['embedding_segments_total'],
+                'embedding_segments_done': overview.get('embedding_segments_done', 0),
+                'embedding_segments_pending': 0,
+            }
         if row:
             return self.dispatch(row)
         argv = ['asr', 'embed', '--all-runs', '--project', entry['project'],
@@ -1747,33 +1747,48 @@ class Broker:
         # submitting the same active request concurrently.
         self.db.execute('BEGIN IMMEDIATE')
         try:
+            current = self.db.execute(
+                'SELECT * FROM requests WHERE id=?', (row['id'],),
+            ).fetchone()
+            if current is None:
+                raise Refused('REQUEST_NOT_FOUND')
             attempt = self.db.execute(
                 'SELECT job_id FROM attempts WHERE request_id=? AND attempt=?',
-                (row['id'], row['attempt']),
+                (current['id'], current['attempt']),
             ).fetchone()
             if attempt:
                 job_id = attempt['job_id']
             else:
-                key = f"broker:{row['id']}:{row['attempt']}"
+                if current['state'] in {'cancel_pending', 'cancelled'}:
+                    raise Refused('CANCEL_PENDING' if current['state'] == 'cancel_pending'
+                                  else 'REQUEST_CANCELLED')
+                key = f"broker:{current['id']}:{current['attempt']}"
                 submitted = self.submit(json.loads(row['argv']), idempotency_key=key)
                 job_id = identifier(submitted['job_id'])
                 now = timestamp()
                 self.db.execute(
                     'INSERT INTO attempts(request_id,attempt,job_id,bound) VALUES(?,?,?,?)',
-                    (row['id'], row['attempt'], job_id, now),
+                    (current['id'], current['attempt'], job_id, now),
                 )
                 self.db.execute(
-                    'UPDATE requests SET state=?,updated=? WHERE id=?',
-                    ('queued', now, row['id']),
+                    "UPDATE requests SET state='queued',updated=? WHERE id=? AND attempt=? "
+                    "AND state NOT IN ('cancel_pending','cancelled')",
+                    (now, current['id'], current['attempt']),
                 )
             self.db.commit()
         except BaseException:
             if self.db.in_transaction:
                 self.db.rollback()
             raise
-        return {'request_id': row['id'], 'job_id': job_id, 'attempt': row['attempt']}
+        return {'request_id': current['id'], 'job_id': job_id, 'attempt': current['attempt']}
 
     def status(self, row):
+        current = self.db.execute(
+            'SELECT * FROM requests WHERE id=?', (row['id'],),
+        ).fetchone()
+        if current is None:
+            raise Refused('REQUEST_NOT_FOUND')
+        row = current
         inherited = self.db.execute(
             'SELECT completed_batches FROM embed_renewals WHERE request_id=?', (row['id'],),
         ).fetchone()
@@ -1781,7 +1796,8 @@ class Broker:
         attempt = self.db.execute('SELECT job_id FROM attempts WHERE request_id=? AND attempt=?',
                                   (row['id'], row['attempt'])).fetchone()
         if attempt is None:
-            unbound_state = 'cancelled' if row['state'] == 'cancelled' else 'submitting'
+            unbound_state = (row['state'] if row['state'] in {'cancel_pending', 'cancelled'}
+                             else 'submitting')
             return {'status': unbound_state, 'counts': {}, 'error_code': None,
                     'attempt': row['attempt'], 'last_error_code': None,
                     'next_retry_at': None, 'profile_scope': None,
@@ -1814,17 +1830,51 @@ class Broker:
         now = timestamp()
         encoded = json.dumps(counts, sort_keys=True)
         changed = (state, json.loads(row['counts']), row['error_code']) != (row['state'], counts, code)
-        if changed:
-            with self.db:
-                self.db.execute('UPDATE requests SET state=?, counts=?, error_code=?, updated=? WHERE id=?',
-                                (state, encoded, code, now, row['id']))
-                self.db.execute('UPDATE attempts SET state=?,counts=?,error_code=?,checked=? WHERE request_id=? AND attempt=?',
-                                (state, encoded, code, now, row['id'], row['attempt']))
-        if state in TERMINAL:
-            with self.db:
+        self.db.execute('BEGIN IMMEDIATE')
+        try:
+            latest = self.db.execute(
+                'SELECT * FROM requests WHERE id=?', (row['id'],),
+            ).fetchone()
+            if latest is None:
+                raise Refused('REQUEST_NOT_FOUND')
+            if latest['attempt'] != row['attempt']:
+                # Preserve the completed historical attempt for progress
+                # accounting without touching the current request or its slot.
+                self.db.execute(
+                    'UPDATE attempts SET state=?,counts=?,error_code=?,checked=? '
+                    'WHERE request_id=? AND attempt=?',
+                    (state, encoded, code, now, row['id'], row['attempt']),
+                )
+                self.db.commit()
+                return self.status(latest)
+            self.db.execute(
+                'UPDATE requests SET state=?,counts=?,error_code=?,updated=? '
+                'WHERE id=? AND attempt=?',
+                (state, encoded, code, now, row['id'], row['attempt']),
+            )
+            self.db.execute(
+                'UPDATE attempts SET state=?,counts=?,error_code=?,checked=? '
+                'WHERE request_id=? AND attempt=?',
+                (state, encoded, code, now, row['id'], row['attempt']),
+            )
+            if (state == 'cancelled' and latest['state'] != 'cancelled'
+                    and row['operation'] in ASR_REQUEST_OPERATIONS):
+                cancelled_fingerprint = hashlib.sha256(
+                    f"cancelled:{latest['fingerprint']}:{row['id']}".encode(),
+                ).hexdigest()
+                self.db.execute(
+                    'UPDATE requests SET fingerprint=? WHERE id=? AND attempt=?',
+                    (cancelled_fingerprint, row['id'], row['attempt']),
+                )
+            if state in TERMINAL:
                 self.db.execute(
                     'DELETE FROM asr_operation_slots WHERE request_id=?', (row['id'],),
                 )
+            self.db.commit()
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.rollback()
+            raise
         provider_error = status.get('last_provider_error') or {}
         http_code = provider_error.get('http_code')
         provider_category = provider_error.get('category')
@@ -2961,14 +3011,65 @@ class Broker:
         if command in {'retry', 'cancel'} and row['operation'] in ASR_STATIC_OPERATIONS:
             self._require_static_asr_enabled(row)
         status = self.status(row)
+        row = self.db.execute('SELECT * FROM requests WHERE id=?', (row['id'],)).fetchone()
+        if row is None:
+            raise Refused('REQUEST_NOT_FOUND')
+        self._require_request_project(owner, row)
+        if row['operation'] in ASR_STATIC_OPERATIONS:
+            self._require_static_asr_enabled(row)
         if command == 'cancel':
             attempt = self.db.execute(
                 'SELECT job_id FROM attempts WHERE request_id=? AND attempt=?',
                 (row['id'], row['attempt']),
             ).fetchone()
+            if row['state'] == 'cancelled' and attempt is None:
+                return {'request_id': row['id'], 'job_id': None, 'status': 'cancelled',
+                        'cancel_requested': False}
             if (status['status'] not in {'queued', 'running', 'waiting_quota', 'waiting_retry'}
-                    and not (attempt is None and row['state'] in {'queued', 'submitting'})):
+                    and not (attempt is None and row['state'] in {
+                        'queued', 'submitting', 'cancel_pending',
+                    })):
                 raise Refused('CANCEL_NOT_ALLOWED')
+            if attempt is None:
+                # Publish the cancellation intent before asking the worker to
+                # install/confirm its idempotency tombstone. dispatch() checks
+                # this state under the same SQLite write lock, so an uncertain
+                # RPC result can never free the slot and later be resubmitted.
+                self.db.execute('BEGIN IMMEDIATE')
+                try:
+                    current = self.db.execute(
+                        'SELECT * FROM requests WHERE id=? AND owner=?',
+                        (row['id'], owner),
+                    ).fetchone()
+                    bound = self.db.execute(
+                        'SELECT job_id FROM attempts WHERE request_id=? AND attempt=?',
+                        (row['id'], row['attempt']),
+                    ).fetchone()
+                    if current is None:
+                        raise Refused('REQUEST_NOT_FOUND')
+                    if bound is not None:
+                        self.db.rollback()
+                        row = current
+                        attempt = bound
+                    elif current['attempt'] != row['attempt']:
+                        raise Refused('CANCEL_UNCONFIRMED')
+                    elif current['state'] == 'cancelled':
+                        self.db.rollback()
+                        return {'request_id': row['id'], 'job_id': None,
+                                'status': 'cancelled', 'cancel_requested': False}
+                    elif current['state'] not in {'queued', 'submitting', 'cancel_pending'}:
+                        raise Refused('CANCEL_NOT_ALLOWED')
+                    else:
+                        self.db.execute(
+                            "UPDATE requests SET state='cancel_pending',updated=? "
+                            'WHERE id=? AND owner=? AND attempt=?',
+                            (timestamp(), row['id'], owner, row['attempt']),
+                        )
+                        self.db.commit()
+                except BaseException:
+                    if self.db.in_transaction:
+                        self.db.rollback()
+                    raise
             if attempt is None:
                 try:
                     cancelled = self.worker_api(
@@ -2982,11 +3083,38 @@ class Broker:
                 if (cancelled.get('found') is False and cancelled.get('job_id') is None
                         and cancelled.get('state') == 'cancelled'
                         and cancelled.get('cancel_requested') is False):
-                    with self.db:
+                    self.db.execute('BEGIN IMMEDIATE')
+                    try:
+                        current_attempt = self.db.execute(
+                            'SELECT job_id FROM attempts WHERE request_id=? AND attempt=?',
+                            (row['id'], row['attempt']),
+                        ).fetchone()
+                        current = self.db.execute(
+                            'SELECT state,attempt,fingerprint FROM requests '
+                            'WHERE id=? AND owner=?', (row['id'], owner),
+                        ).fetchone()
+                        if (current is None or current['attempt'] != row['attempt']
+                                or current_attempt is not None
+                                or current['state'] != 'cancel_pending'):
+                            raise Refused('CANCEL_UNCONFIRMED')
+                        fingerprint = current['fingerprint']
+                        if row['operation'] in ASR_REQUEST_OPERATIONS:
+                            fingerprint = hashlib.sha256(
+                                f"cancelled:{fingerprint}:{row['id']}".encode(),
+                            ).hexdigest()
                         self.db.execute(
-                            "UPDATE requests SET state='cancelled',updated=? WHERE id=? AND owner=?",
-                            (timestamp(), row['id'], owner),
+                            "UPDATE requests SET state='cancelled',fingerprint=?,updated=? "
+                            'WHERE id=? AND owner=? AND attempt=? AND state=\'cancel_pending\'',
+                            (fingerprint, timestamp(), row['id'], owner, row['attempt']),
                         )
+                        self.db.execute(
+                            'DELETE FROM asr_operation_slots WHERE request_id=?', (row['id'],),
+                        )
+                        self.db.commit()
+                    except BaseException:
+                        if self.db.in_transaction:
+                            self.db.rollback()
+                        raise
                     return {'request_id': row['id'], 'job_id': None, 'status': 'cancelled',
                             'cancel_requested': False}
                 job_id = cancelled.get('job_id')
@@ -3013,6 +3141,18 @@ class Broker:
                         'UPDATE requests SET state=?,updated=? WHERE id=? AND owner=?',
                         (state, timestamp(), row['id'], owner),
                     )
+                    if state == 'cancelled' and row['operation'] in ASR_REQUEST_OPERATIONS:
+                        cancelled_fingerprint = hashlib.sha256(
+                            f"cancelled:{row['fingerprint']}:{row['id']}".encode(),
+                        ).hexdigest()
+                        self.db.execute(
+                            'UPDATE requests SET fingerprint=? WHERE id=? AND owner=?',
+                            (cancelled_fingerprint, row['id'], owner),
+                        )
+                    if state in TERMINAL:
+                        self.db.execute(
+                            'DELETE FROM asr_operation_slots WHERE request_id=?', (row['id'],),
+                        )
                 return {'request_id': row['id'], 'job_id': job_id, 'status': state,
                         'cancel_requested': cancel_requested}
             cancelled = self.worker_api('cancel', job_id=attempt['job_id'])
@@ -3023,6 +3163,28 @@ class Broker:
                     }
                     or type(cancelled.get('cancel_requested')) is not bool):
                 raise Refused('CANCEL_UNCONFIRMED')
+            with self.db:
+                self.db.execute(
+                    'UPDATE requests SET state=?,updated=? WHERE id=? AND owner=? AND attempt=?',
+                    (cancelled['state'], timestamp(), row['id'], owner, row['attempt']),
+                )
+                self.db.execute(
+                    'UPDATE attempts SET state=?,checked=? WHERE request_id=? AND attempt=?',
+                    (cancelled['state'], timestamp(), row['id'], row['attempt']),
+                )
+                if (cancelled['state'] == 'cancelled'
+                        and row['operation'] in ASR_REQUEST_OPERATIONS):
+                    cancelled_fingerprint = hashlib.sha256(
+                        f"cancelled:{row['fingerprint']}:{row['id']}".encode(),
+                    ).hexdigest()
+                    self.db.execute(
+                        'UPDATE requests SET fingerprint=? WHERE id=? AND owner=?',
+                        (cancelled_fingerprint, row['id'], owner),
+                    )
+                if cancelled['state'] in TERMINAL:
+                    self.db.execute(
+                        'DELETE FROM asr_operation_slots WHERE request_id=?', (row['id'],),
+                    )
             return {'request_id': row['id'], 'job_id': attempt['job_id'],
                     'status': cancelled['state'],
                     'cancel_requested': cancelled['cancel_requested'] is True}
@@ -3211,30 +3373,67 @@ class Broker:
             if active_asr is not None:
                 raise Refused('ASR_ACTIVE')
         self.db.execute('BEGIN IMMEDIATE')
+        retry_already_started = None
         try:
+            current = self.db.execute(
+                'SELECT * FROM requests WHERE id=? AND owner=?',
+                (row['id'], owner),
+            ).fetchone()
+            if current is None:
+                raise Refused('REQUEST_NOT_FOUND')
+            if current['attempt'] != row['attempt']:
+                # Another retry won after both callers observed the same
+                # terminal attempt. Preserve the current project/source
+                # authorization, then return that attempt's stable job ID.
+                self._require_request_project(owner, current)
+                if current['operation'] in ASR_STATIC_OPERATIONS:
+                    self._require_static_asr_enabled(current)
+                if current['state'] in ACTIVE:
+                    retry_already_started = current
+                    self.db.rollback()
+                else:
+                    raise Refused('RETRY_NOT_ALLOWED')
+            elif current['state'] in {'cancel_pending', 'cancelled'}:
+                raise Refused('RETRY_NOT_ALLOWED')
+            elif current['state'] != 'failed':
+                raise Refused('RETRY_NOT_ALLOWED')
+            if retry_already_started is not None:
+                pass
+            else:
+                if current['attempt'] >= MAX_ATTEMPTS:
+                    raise Refused('RETRY_LIMIT')
             if operation in ASR_REQUEST_OPERATIONS:
-                slot = self.db.execute(
-                    'SELECT request_id FROM asr_operation_slots '
-                    'WHERE project=? AND source=?',
-                    (project, row['source']),
-                ).fetchone()
-                if slot is not None and slot['request_id'] != row['id']:
-                    raise Refused('ASR_ACTIVE')
-                if slot is None:
-                    self.db.execute(
-                        'INSERT INTO asr_operation_slots '
-                        '(project,source,family,request_id,owner,operation,fingerprint,created) '
-                        'VALUES(?,?,?,?,?,?,?,?)',
-                        (project, row['source'], self._asr_family(operation), row['id'],
-                         owner, operation, row['fingerprint'], timestamp()),
-                    )
-            self.db.execute("UPDATE requests SET attempt=attempt+1,state='submitting',counts='{}',error_code=NULL,updated=? WHERE id=?",
-                            (timestamp(), row['id']))
-            self.db.commit()
+                if retry_already_started is None:
+                    slot = self.db.execute(
+                        'SELECT request_id FROM asr_operation_slots '
+                        'WHERE project=? AND source=?',
+                        (project, row['source']),
+                    ).fetchone()
+                    if slot is not None and slot['request_id'] != row['id']:
+                        raise Refused('ASR_ACTIVE')
+                    if slot is None:
+                        self.db.execute(
+                            'INSERT INTO asr_operation_slots '
+                            '(project,source,family,request_id,owner,operation,fingerprint,created) '
+                            'VALUES(?,?,?,?,?,?,?,?)',
+                            (project, row['source'], self._asr_family(operation), row['id'],
+                             owner, operation, row['fingerprint'], timestamp()),
+                        )
+            if retry_already_started is None:
+                changed = self.db.execute(
+                    "UPDATE requests SET attempt=attempt+1,state='submitting',counts='{}',"
+                    'error_code=NULL,updated=? WHERE id=? AND owner=? AND attempt=? AND state=?',
+                    (timestamp(), row['id'], owner, row['attempt'], current['state']),
+                )
+                if changed.rowcount != 1:
+                    raise Refused('RETRY_NOT_ALLOWED')
+                self.db.commit()
         except BaseException:
             if self.db.in_transaction:
                 self.db.rollback()
             raise
+        if retry_already_started is not None:
+            return self.dispatch(retry_already_started)
         return self.dispatch(self.row(owner, row['id']))
 
 

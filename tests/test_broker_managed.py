@@ -1112,7 +1112,7 @@ def test_unbound_cancel_requires_worker_confirmation(control, monkeypatch):
     app.worker_api = unavailable
     with pytest.raises(broker.Refused, match="CANCEL_UNCONFIRMED"):
         app.handle("client", "cancel", another_id)
-    assert app.row("client", another_id)["state"] == "submitting"
+    assert app.row("client", another_id)["state"] == "cancel_pending"
 
 
 def test_cancelled_unbound_telegram_ingest_is_not_redispatched(control, tmp_path):

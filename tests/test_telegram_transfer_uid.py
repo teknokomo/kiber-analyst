@@ -327,6 +327,7 @@ def test_transfer_path_allowlist_and_descriptor_hash_mismatch(tmp_path: Path):
     try:
         config = {
             'data_root': str(root), 'destination_root': str(target),
+            'lock_path': str(root / 'transfer.lock'),
             'storage_limit_bytes': 1024**2, 'min_free_bytes': 0,
         }
         metadata = {'size_bytes': descriptor.stat().st_size, 'sha256': '0' * 64}
