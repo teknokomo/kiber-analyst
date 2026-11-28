@@ -1,0 +1,28 @@
+[Unit]
+Description=Kiber-analyst restricted Telegram transfer service
+After=local-fs.target
+
+[Service]
+Type=simple
+User=kiber-import
+Group=kiber-transfer
+UMask=0077
+ExecStart=/usr/local/bin/kiber-analyst-telegram-transfer-service --config /etc/kiber-analyst/telegram-transfer-service.json
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/var/lib/kiber-analyst /run/kiber-analyst /run/lock
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target

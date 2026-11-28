@@ -546,7 +546,9 @@ def test_retrying_search_revalidates_fingerprint_with_source_project(setup):
             " VALUES(?,1,?,?,?)",
             (request_id, 'previous-search-job', now, 'failed'),
         )
-    app.status = lambda _row: {'status': 'failed', 'retryable': True}
+    app.status = lambda _row: {
+        'status': 'failed', 'retryable': True, 'attempt': 1,
+    }
     retried = app.handle('client', 'retry', request_id)
     assert retried['request_id'] == request_id
     assert retried['attempt'] == 2

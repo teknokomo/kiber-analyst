@@ -69,7 +69,17 @@ jobs:
       - name: Run Telegram PostgreSQL integration tests
         env:
           KIBER_ANALYST_INGEST_TEST_ENV: ${{ runner.temp }}/telegram-knowledge.env
-        run: pytest -v tests/test_telegram_ingest_postgres.py tests/test_telegram_scope_pipeline.py
+        run: pytest -v tests/test_telegram_ingest_postgres.py tests/test_telegram_scope_pipeline.py tests/test_asr_source_overview_postgres.py
+
+  telegram-transfer-uid:
+    runs-on: ubuntu-latest
+    container: python:3.12-slim
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install isolated test dependencies
+        run: python -m pip install -e '.[test,db]'
+      - name: Exercise separate exporter and importer UIDs
+        run: pytest -v tests/test_telegram_transfer_uid.py::test_two_uid_export_transfer_register_dry_run_and_ingest
 
   test:
     runs-on: ubuntu-latest

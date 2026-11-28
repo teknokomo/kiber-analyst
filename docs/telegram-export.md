@@ -36,14 +36,38 @@ kiber-analyst-telegram-publish --help
 пользователя. Доступные группы, темы и история ограничены членством и правами
 этого Telegram-аккаунта. Не копируйте его каталог авторизации.
 
-Выделенный пользователь должен владеть export root, CLI home и деревом данных;
-каталоги данных имеют режим `0700`, файлы — `0600`. В `telegram_cli` укажите
-абсолютный путь к найденному исполняемому файлу, а не имя из интерактивного
-`PATH`. Экспортёр передаёт дочернему процессу только `PATH=/usr/bin:/bin`,
-поэтому Node.js должен находиться в одном из этих каталогов. Для стандартной
-установки экспортёр и издатель запускаются одним выделенным пользователем.
-Разделение exporter и publisher между разными Unix-пользователями этой версией
-не поддерживается; изменять владельцев отдельно для такого режима нельзя.
+Выделенный пользователь должен владеть export root и CLI home; каталоги имеют
+режим `0700`, файлы — `0600`. В telegram_cli укажите абсолютный путь к
+исполняемому файлу. Экспортёр передаёт дочернему процессу только
+PATH=/usr/bin:/bin, поэтому Node.js должен находиться в одном из этих
+каталогов. Telegram-сессия остаётся только у экспортирующего CLI; импортёр не
+получает Telegram credentials.
+
+Для раздельных Unix-пользователей используйте transfer service из
+config/telegram-transfer-service.example.json и unit
+deploy/systemd/kiber-analyst-telegram-transfer.service. Сервис запускается от
+непривилегированного импортирующего UID, который также разрешён для broker
+socket. Экспортёр получает доступ только к одному Unix socket; он передаёт
+открытые файловые дескрипторы, а transfer service потоково копирует и
+перепроверяет размер и SHA-256. Экспортёру не нужны права на import tree,
+broker/worker socket, очередь или секреты.
+
+Задайте в allowed_export_uids только UID экспортёра, в socket_gid — группу
+transfer socket, и выдайте этому Unix-пользователю только право подключаться к
+socket. В exporter config задайте transfer_socket. Сервис сверяет project
+по текущим полномочиям broker, проверяет пакет штатным publisher и
+регистрирует source в назначенном проекте через broker. При отзыве доступа
+регистрация отклоняется; уже опубликованная staging-ревизия остаётся
+неизменной и может быть безопасно зарегистрирована повторно после возврата
+прав. Конфигурации сервиса и exporter — 0600/0640, экспортные данные —
+0700/0600.
+
+Схема publisher_executable + publisher_config принимается для обратной
+совместимости с прежними установками; она запускает старый локальный publisher
+по его прежней модели UID и не поддерживает раздельные идентичности. Для
+перехода сохраните export root, замените только конфигурацию на
+transfer_socket, установите сервис и проверьте budget и transfer-status;
+не перемещайте существующие экспорты.
 
 Скопируйте примеры из [`config/`](../config/telegram-export.example.json) в
 локальный конфигурационный каталог и замените значения путей, UID/GID и
@@ -68,6 +92,40 @@ kiber-analyst-telegram-export export-status CHAT_ID GROUP
 kiber-analyst-telegram-export export-transfer CHAT_ID GROUP
 kiber-analyst-telegram-export export-transfer-status CHAT_ID GROUP
 ```
+
+Для OpenSSH restricted key пакет также предоставляет
+`kiber-analyst-telegram-control`. В `authorized_keys` администратора его
+подключают как forced command с опцией `restrict`; сам интерфейс принимает
+только фиксированные строки `SSH_ORIGINAL_COMMAND`, не запускает shell и не
+принимает произвольные пути или flags. Контракт команд:
+
+```text
+export SOURCE_ID [MAX_FILE_SIZE]
+resume SOURCE_ID [MAX_FILE_SIZE]
+services SOURCE_ID
+status SOURCE_ID
+budget SOURCE_ID
+transfer SOURCE_ID PROJECT
+transfer-status SOURCE_ID PROJECT
+```
+
+`SOURCE_ID` — `telegram:<chat_id>:group` или
+`telegram:<chat_id>:topic:<topic_id>`. Размер можно передать как `100MiB`,
+`4000MB` или `4000000000B`; для нового `export` без параметра применяется
+`100MiB` (`104857600` байт). Для `resume` без параметра сохраняется
+проверенный предел из существующего checkpoint, а если там он не записан —
+из исходного manifest. Передайте размер явно, чтобы запросить его изменение.
+Пример fixed command (путь и ключ настраивает оператор вне репозитория):
+
+```text
+restrict,command="<absolute-path-to-kiber-analyst-telegram-control>" ssh-ed25519 <public-key> <comment>
+```
+
+Wrapper выводит только разрешённые поля статуса и безопасный код ошибки;
+локальные пути, сообщения Telegram, содержимое env и stderr publisher не
+возвращаются. Команда экспорта ограничена правами Telegram-аккаунта, в сессии
+которого работает CLI. Она не регистрирует source в проекте: перед импортом
+broker отдельно требует проектный grant и совпадающий source registration.
 
 `GROUP` экспортирует всю доступную историю обычной группы или форумной
 супергруппы со всеми её темами. Для отдельной темы форумной группы передайте
@@ -153,7 +211,10 @@ kiber-analyst-telegram-export export-status CHAT_ID GROUP
 kiber-analyst-telegram-export export-transfer CHAT_ID GROUP
 ```
 
-`export-resume` принимает новый лимит от `100MiB` по умолчанию до `4000MB`.
+`export-resume` принимает явно заданный новый лимит от `100MiB` до
+`4,000,000,000` байт (`4000MB`). Если лимит не указан, команда сохраняет
+проверенный предел checkpoint (или исходного manifest, если checkpoint ещё
+не задавал предел); она не сбрасывает его к `100MiB`.
 Оно не перезаписывает `messages.jsonl`, `services.jsonl`, обычный manifest,
 служебный manifest, уже выгруженные сообщения и события. Данные resume хранятся
 в отдельной приватной области с checkpoint, SHA-256 и причиной каждого
