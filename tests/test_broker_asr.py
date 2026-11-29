@@ -181,6 +181,24 @@ def _register_managed_telegram(app, source=SOURCE, project='sample-project'):
         )
 
 
+def _rewrite_export_media_types(app, source_dir, replacements):
+    rows = [json.loads(line) for line in (source_dir / 'messages.jsonl').read_text().splitlines()]
+    for row in rows:
+        media = row.get('media')
+        if isinstance(media, dict) and row['message_id'] in replacements:
+            media['type'] = replacements[row['message_id']]
+    messages = ''.join(json.dumps(row) + '\n' for row in rows).encode()
+    private_write(source_dir / 'messages.jsonl', messages)
+    manifest = json.loads((source_dir / 'manifest.json').read_text())
+    manifest['messages_sha256'] = hashlib.sha256(messages).hexdigest()
+    manifest_bytes = json.dumps(manifest, sort_keys=True).encode()
+    private_write(source_dir / 'manifest.json', manifest_bytes)
+    app.sources[SOURCE]['hashes'].update({
+        'messages.jsonl': hashlib.sha256(messages).hexdigest(),
+        'manifest.json': hashlib.sha256(manifest_bytes).hexdigest(),
+    })
+
+
 def _register_group_export(app, root, project='sample-project'):
     source = 'telegram:-1009000:group'
     chat = '-1009000'
@@ -252,6 +270,53 @@ def test_project_registered_telegram_supports_pilot_and_full_asr(asr_setup):
     assert full['files_selected'] == 1
     assert argv_log[-1].count('--external-ref') == 1
     assert argv_log[-1][argv_log[-1].index('--external-ref') + 1] == 'tg:-1009000:4'
+
+
+def test_asr_pilot_selects_pending_audio_files_not_only_voice_messages(asr_setup):
+    app, source_dir, _jobs, argv_log, _overview, _original = asr_setup
+    _rewrite_export_media_types(app, source_dir, {1: 'audio', 2: 'audio', 3: 'audio'})
+    _register_managed_telegram(app)
+
+    pilot = app.handle('client', 'asr-pilot', SOURCE, 'sample-project', '1')
+
+    assert pilot['phase'] == 'asr_pilot'
+    assert pilot['files_selected'] == 1
+    assert argv_log[-1][argv_log[-1].index('--external-ref') + 1] == 'tg:-1009000:1'
+
+
+def test_asr_pilot_reports_no_work_with_a_specific_reason(asr_setup):
+    app, source_dir, _jobs, argv_log, overview, _original = asr_setup
+    _rewrite_export_media_types(
+        app, source_dir, {1: 'photo', 2: 'photo', 3: 'photo', 4: 'photo'},
+    )
+    _register_managed_telegram(app)
+    overview.update(files_total=0, files_eligible=0, files_pending=0)
+
+    result = app.handle('client', 'asr-pilot', SOURCE, 'sample-project', '1')
+
+    assert result['status'] == 'not_started'
+    assert result['reason_code'] == 'ASR_NO_ELIGIBLE_FILES'
+    assert result['files_selected'] == 0
+    assert argv_log == []
+    assert app.db.execute(
+        "SELECT count(*) FROM requests WHERE operation LIKE '%asr_pilot'",
+    ).fetchone()[0] == 0
+
+
+def test_asr_pilot_does_not_report_success_when_no_pending_files_remain(asr_setup):
+    app, _source_dir, _jobs, argv_log, overview, _original = asr_setup
+    _register_managed_telegram(app)
+    overview.update(
+        files_done=4, files_pending=0,
+        completed_refs=[f'tg:-1009000:{message_id}' for message_id in range(1, 5)],
+    )
+
+    result = app.handle('client', 'asr-pilot', SOURCE, 'sample-project', '1')
+
+    assert result['status'] == 'not_started'
+    assert result['reason_code'] == 'ASR_NO_PENDING_FILES'
+    assert result['files_selected'] == 0
+    assert argv_log == []
 
 
 def test_static_and_managed_asr_share_one_active_source_slot(asr_setup):

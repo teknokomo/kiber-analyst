@@ -128,9 +128,14 @@ job-logs REQUEST_ID [N]
 job-list [source_id=SOURCE_ID] [status=STATE]
 ```
 
-`asr-pilot` выбирает до 50 ещё не распознанных voice-сообщений (по умолчанию
-9). `asr` запускает полный оставшийся набор поддерживаемых audio/voice
-вложений. Оба используют штатную очередь и ротацию. В `asr-status` отдельно
+`asr-pilot` выбирает до 50 ещё не распознанных поддерживаемых аудиофайлов
+(типы `audio`, `audio_file`, `voice`, `voice_message`; по умолчанию 9), чтобы
+пилот работал и с Telegram-файлами, классифицированными как `audio`. `asr`
+запускает полный оставшийся набор поддерживаемых audio/voice вложений. Оба
+используют штатную очередь и ротацию. Если подходящих или ожидающих файлов нет,
+`asr-pilot` возвращает `status=not_started` с `reason_code`:
+`ASR_NO_ELIGIBLE_FILES` или `ASR_NO_PENDING_FILES`; это не считается успешным
+пилотным распознаванием. В `asr-status` отдельно
 показаны eligible/done/failed/skipped/pending, ASR-сегменты, пустые сегменты и
 векторы текущей embedding-модели. `embed-asr` разрешён после завершения всех
 eligible ASR-файлов; он индексирует непустые сегменты в `asr_segments`, не

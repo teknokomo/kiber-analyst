@@ -16,11 +16,90 @@ from pathlib import Path
 
 import pytest
 
+from kiber_analyst import telegram_publisher
 from kiber_analyst import telegram_transfer as transfer
 
 
 def _open_fd_count() -> int:
     return len(os.listdir('/proc/self/fd'))
+
+
+def test_destination_chat_normalizes_only_owned_private_directory_group(tmp_path: Path):
+    old_gid = next((gid for gid in os.getgroups() if gid != os.getegid()), None)
+    if old_gid is None:
+        pytest.skip('no alternate supplementary group is available for this ownership test')
+
+    imports = tmp_path / 'imports'
+    chat = imports / '-10012345'
+    chat.mkdir(mode=0o700, parents=True)
+    chat.chmod(0o700)
+    os.chown(chat, os.geteuid(), old_gid)
+    existing = chat / 'existing-topic'
+    existing.mkdir(mode=0o700)
+    existing.chmod(0o700)
+    os.chown(existing, os.geteuid(), old_gid)
+    marker = existing / 'preserve.bin'
+    marker.write_bytes(b'keep existing staged data')
+    marker.chmod(0o600)
+    os.chown(marker, os.geteuid(), old_gid)
+
+    parent_fd = os.open(imports, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        chat_fd = telegram_publisher._destination_chat(
+            parent_fd, '-10012345', uid=os.geteuid(), gid=os.getegid(),
+        )
+        try:
+            assert os.fstat(chat_fd).st_uid == os.geteuid()
+            assert os.fstat(chat_fd).st_gid == os.getegid()
+            existing_info = os.stat(
+                'existing-topic', dir_fd=chat_fd, follow_symlinks=False,
+            )
+            assert existing_info.st_mode & 0o777 == 0o700
+            assert existing_info.st_gid == old_gid
+        finally:
+            os.close(chat_fd)
+    finally:
+        os.close(parent_fd)
+
+    assert marker.read_bytes() == b'keep existing staged data'
+    assert marker.stat().st_gid == old_gid
+
+
+def test_destination_chat_does_not_normalize_mode_mismatch(tmp_path: Path):
+    imports = tmp_path / 'imports'
+    chat = imports / '-10012345'
+    chat.mkdir(mode=0o750, parents=True)
+    chat.chmod(0o750)
+    parent_fd = os.open(imports, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        with pytest.raises(telegram_publisher.TransferError,
+                           match='UNSAFE_DESTINATION_CHAT_DIRECTORY'):
+            telegram_publisher._destination_chat(
+                parent_fd, '-10012345', uid=os.geteuid(), gid=os.getegid(),
+            )
+    finally:
+        os.close(parent_fd)
+    assert chat.stat().st_mode & 0o777 == 0o750
+
+
+def test_destination_chat_group_normalization_requires_private_directory_owner():
+    import stat
+    from types import SimpleNamespace
+
+    expected_uid = os.geteuid()
+    expected_mode = stat.S_IFDIR | 0o700
+    assert telegram_publisher._can_normalize_destination_chat(
+        SimpleNamespace(st_mode=expected_mode, st_uid=expected_uid, st_gid=os.getegid()),
+        uid=expected_uid,
+    )
+    assert not telegram_publisher._can_normalize_destination_chat(
+        SimpleNamespace(st_mode=expected_mode, st_uid=expected_uid + 1, st_gid=os.getegid()),
+        uid=expected_uid,
+    )
+    assert not telegram_publisher._can_normalize_destination_chat(
+        SimpleNamespace(st_mode=stat.S_IFDIR | 0o750, st_uid=expected_uid, st_gid=os.getegid()),
+        uid=expected_uid,
+    )
 
 
 def test_receive_packet_closes_rights_on_truncation_and_accepts_next_packet():
