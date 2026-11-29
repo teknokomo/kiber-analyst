@@ -3,23 +3,60 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import select
 import shlex
 import sys
+import time
 from typing import BinaryIO
 
 from kiber_analyst.telegram_control import _parse, execute
 
 _MAX_REQUEST_BYTES = 1024
+_READ_TIMEOUT_SECONDS = 10.0
 _PROJECT_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}\Z")
 _OPERATIONS = {"export", "resume", "services", "status", "budget", "transfer", "transfer-status"}
 
 
-def _read_command(stream: BinaryIO) -> str:
+def _read_command(stream: BinaryIO, *, timeout_seconds: float = _READ_TIMEOUT_SECONDS) -> str:
     """Read one JSON argument vector and validate it with the public parser."""
-    raw = stream.readline(_MAX_REQUEST_BYTES + 1)
-    if len(raw) > _MAX_REQUEST_BYTES or not raw.endswith(b"\n") or stream.read(1):
-        raise ValueError("INVALID_REQUEST")
+    try:
+        descriptor = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        raw = stream.readline(_MAX_REQUEST_BYTES + 1)
+        if len(raw) > _MAX_REQUEST_BYTES or not raw.endswith(b"\n") or stream.read(1):
+            raise ValueError("INVALID_REQUEST")
+    else:
+        deadline = time.monotonic() + timeout_seconds
+        request = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("INVALID_REQUEST")
+            try:
+                readable, _, _ = select.select([descriptor], [], [], remaining)
+            except (OSError, ValueError):
+                raise ValueError("INVALID_REQUEST") from None
+            if not readable:
+                raise ValueError("INVALID_REQUEST")
+            try:
+                chunk = os.read(descriptor, _MAX_REQUEST_BYTES + 1 - len(request))
+            except OSError:
+                raise ValueError("INVALID_REQUEST") from None
+            if not chunk:
+                break
+            request.extend(chunk)
+            if len(request) > _MAX_REQUEST_BYTES:
+                raise ValueError("INVALID_REQUEST")
+            newline = request.find(b"\n")
+            if newline >= 0:
+                if newline != len(request) - 1:
+                    raise ValueError("INVALID_REQUEST")
+                break
+        raw = bytes(request)
+        if not raw.endswith(b"\n"):
+            raise ValueError("INVALID_REQUEST")
     try:
         words = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError):

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -55,6 +58,52 @@ def test_worker_bridge_bounds_input_and_rejects_extra_lines():
         telegram_control_worker._read_command(
             io.BytesIO(json.dumps(["status", SOURCE]).encode() + b"\n[]\n")
         )
+
+
+def test_worker_bridge_returns_after_complete_line_without_waiting_for_eof():
+    read_fd, write_fd = os.pipe()
+    stream = os.fdopen(read_fd, "rb", buffering=0)
+    payload = json.dumps(["status", SOURCE]).encode() + b"\n"
+    result = []
+    failure = []
+    completed = threading.Event()
+
+    def read_request():
+        try:
+            result.append(telegram_control_worker._read_command(stream, timeout_seconds=1.0))
+        except Exception as exc:  # pragma: no cover - diagnostic captured for assertion below
+            failure.append(exc)
+        finally:
+            completed.set()
+
+    try:
+        os.write(write_fd, payload)
+        started = time.monotonic()
+        reader = threading.Thread(target=read_request, daemon=True)
+        reader.start()
+        assert completed.wait(0.5), "bridge waited for EOF after receiving a complete request"
+        assert time.monotonic() - started < 0.5
+        assert not failure
+        assert result == [f"status {SOURCE}"]
+    finally:
+        os.close(write_fd)
+        stream.close()
+        if "reader" in locals():
+            reader.join(timeout=1)
+
+
+def test_worker_bridge_rejects_incomplete_line_after_bounded_wait():
+    read_fd, write_fd = os.pipe()
+    stream = os.fdopen(read_fd, "rb", buffering=0)
+    try:
+        os.write(write_fd, b'["status",')
+        started = time.monotonic()
+        with pytest.raises(ValueError, match="INVALID_REQUEST"):
+            telegram_control_worker._read_command(stream, timeout_seconds=0.05)
+        assert time.monotonic() - started < 0.5
+    finally:
+        os.close(write_fd)
+        stream.close()
 
 
 def test_worker_bridge_main_returns_safe_json_without_shell(monkeypatch):
