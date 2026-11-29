@@ -108,6 +108,29 @@ configuration remains accepted for installations that already use the
 single-UID publisher flow. It does not provide cross-UID isolation. Preserve
 the export directory when migrating to the socket-based service.
 
+### Cross-UID control bridge
+
+When the SSH forced-command account differs from the Telegram exporter account,
+do not grant it permission to run `sudo env`, a shell, or the exporter executable
+with caller-controlled arguments. Install the package's
+`kiber-analyst-telegram-control-worker` entry point and allow only that exact
+no-argument executable to run as the dedicated Telegram account. The outer
+forced-command wrapper must validate its fixed command, encode the resulting
+argument vector as one JSON line on stdin, and invoke the helper. The helper
+validates the request again and calls the package control API directly; it does
+not accept environment overrides or arbitrary executable paths.
+
+The sudoers rule is scoped to the single helper (replace the virtual-environment
+prefix with the installation's absolute path and validate the result with
+`visudo -cf`):
+
+```text
+kiber-control ALL=(tg-media) NOPASSWD: <venv>/bin/kiber-analyst-telegram-control-worker ""
+```
+
+The SSH account receives no general shell or database permissions. Keep the
+existing fixed broker/worker helper rules separate.
+
 Transfer commands name the destination project explicitly:
 
 ```text
