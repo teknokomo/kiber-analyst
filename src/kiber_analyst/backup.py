@@ -538,7 +538,7 @@ def _preserve_previous_pair(backup_root: Path) -> Path | None:
     return None
 
 
-def _prune_recovery_pairs(backup_root: Path) -> int:
+def _prune_recovery_pairs(backup_root: Path, *, warnings: list[str] | None = None) -> int:
     """Prune only old, verified pair archives; unknown or unverified data stays put."""
     root = backup_root.resolve(strict=True)
     pair_root = root / RECOVERY_PAIRS_DIRECTORY
@@ -568,35 +568,41 @@ def _prune_recovery_pairs(backup_root: Path) -> int:
     }
     pruned_broker = 0
     for pair_dir, metadata in stale:
-        _archive_pair_metadata(pair_dir, root)
-        queue_source = root / str(metadata["queue_source"])
-        broker_source = root / "broker" / str(metadata["broker_source"])
-        # The worker owns queue snapshot retention. Remove a broker file only after
-        # its queue counterpart has already aged out and the verified pair archive
-        # is being retired as a complete unit.
-        if (
-            str(metadata["broker_source"]) not in protected_broker_names
-            and not queue_source.exists()
-            and not queue_source.is_symlink()
-            and broker_source.parent.resolve(strict=True) == (root / "broker").resolve(strict=True)
-            and broker_source.is_file()
-            and not broker_source.is_symlink()
-            and broker_source.stat().st_size == metadata["broker_size_bytes"]
-            and _sha256(broker_source) == metadata["broker_sha256"]
-        ):
-            broker_source.unlink()
-            pruned_broker += 1
-            directory_fd = os.open(broker_source.parent, os.O_RDONLY)
+        try:
+            # Recheck immediately before pruning. If an archive changed since the
+            # scan, leave it and its broker source untouched for operator review.
+            _archive_pair_metadata(pair_dir, root)
+            queue_source = root / str(metadata["queue_source"])
+            broker_source = root / "broker" / str(metadata["broker_source"])
+            # The worker owns queue snapshot retention. Remove a broker file only
+            # after its queue counterpart has aged out and this verified archive is
+            # being retired as a complete unit.
+            if (
+                str(metadata["broker_source"]) not in protected_broker_names
+                and not queue_source.exists()
+                and not queue_source.is_symlink()
+                and broker_source.parent.resolve(strict=True) == (root / "broker").resolve(strict=True)
+                and broker_source.is_file()
+                and not broker_source.is_symlink()
+                and broker_source.stat().st_size == metadata["broker_size_bytes"]
+                and _sha256(broker_source) == metadata["broker_sha256"]
+            ):
+                broker_source.unlink()
+                pruned_broker += 1
+                directory_fd = os.open(broker_source.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory_fd)
+                finally:
+                    os.close(directory_fd)
+            shutil.rmtree(pair_dir)
+            directory_fd = os.open(pair_root, os.O_RDONLY)
             try:
                 os.fsync(directory_fd)
             finally:
                 os.close(directory_fd)
-        shutil.rmtree(pair_dir)
-        directory_fd = os.open(pair_root, os.O_RDONLY)
-        try:
-            os.fsync(directory_fd)
-        finally:
-            os.close(directory_fd)
+        except (BackupError, OSError, sqlite3.Error):
+            if warnings is not None:
+                warnings.append("RECOVERY_PAIR_PRUNE_FAILED")
     return pruned_broker
 
 
@@ -662,22 +668,34 @@ def publish_backups(
         _stage_link(manifest_path, stage / "manifests" / manifest_path.name)
         destination.publish_and_verify(stage)
 
-    recovery_pair = _archive_pair(
-        backup_root,
-        queue_files[0],
-        broker_files[0],
-        publication_verified=True,
-        manifest_name=manifest_path.name,
-    )
-    pruned_broker_snapshots = _prune_recovery_pairs(backup_root)
+    # The destination has already confirmed the published manifest and objects.
+    # Local retention maintenance must not turn that successful publication into
+    # an apparent failed backup, which would encourage a duplicate retry.
+    recovery_warnings: list[str] = []
+    recovery_pair_name: str | None = None
+    pruned_broker_snapshots = 0
+    try:
+        recovery_pair = _archive_pair(
+            backup_root,
+            queue_files[0],
+            broker_files[0],
+            publication_verified=True,
+            manifest_name=manifest_path.name,
+        )
+        recovery_pair_name = recovery_pair.name
+        pruned_broker_snapshots = _prune_recovery_pairs(backup_root, warnings=recovery_warnings)
+    except (BackupError, OSError, sqlite3.Error):
+        recovery_warnings.append("RECOVERY_RETENTION_MAINTENANCE_FAILED")
 
     return {
         "manifest": manifest_path.name,
         "queue_files": len(queue_files),
         "broker_files": len(broker_files),
         "knowledge_files": len(knowledge_files),
-        "recovery_pair": recovery_pair.name,
+        "recovery_pair": recovery_pair_name,
         "pruned_broker_snapshots": pruned_broker_snapshots,
+        "local_recovery_status": "degraded" if recovery_warnings else "verified",
+        "warnings": sorted(set(recovery_warnings)),
         "verified": True,
     }
 

@@ -123,6 +123,8 @@ def test_publish_writes_checksums_and_one_verified_manifest_tree(tmp_path: Path)
         "knowledge_files": 1,
         "recovery_pair": "pair-daily-test",
         "pruned_broker_snapshots": 0,
+        "local_recovery_status": "verified",
+        "warnings": [],
         "verified": True,
     }
     archived_pair = root / "recovery-pairs" / "pair-daily-test"
@@ -446,6 +448,69 @@ def test_verified_pair_retention_prunes_only_old_complete_pairs(tmp_path: Path) 
     assert len(list((root / "broker").glob("daily-*-requests.sqlite3"))) == RECOVERY_PAIRS_TO_KEEP
     assert not broker_paths[0].exists()
     assert all(path.exists() for path in broker_paths[1:])
+
+
+def test_publish_stays_successful_if_local_recovery_archive_fails(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "backups"
+    queue, broker = _paired_snapshots(root)
+    _write(root / "knowledge" / "knowledge-test.dump", b"knowledge")
+    destination = RecordingDestination()
+
+    def fail_archive(*_args, **_kwargs):
+        raise BackupError("synthetic local archive failure")
+
+    monkeypatch.setattr("kiber_analyst.backup._archive_pair", fail_archive)
+    report = publish_backups(root, destination, queue_snapshot=queue, broker_snapshot=broker)
+
+    assert destination.files["queue/daily-test.sqlite3"] == queue.read_bytes()
+    assert report["verified"] is True
+    assert report["local_recovery_status"] == "degraded"
+    assert report["recovery_pair"] is None
+    assert report["warnings"] == ["RECOVERY_RETENTION_MAINTENANCE_FAILED"]
+
+
+def test_pair_retention_skips_archive_that_changes_before_pruning(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "backups"
+    queue_paths: list[Path] = []
+    broker_paths: list[Path] = []
+    for index in range(RECOVERY_PAIRS_TO_KEEP + 1):
+        stamp = f"daily-202611{index + 1:02d}T000000Z-{index:08x}"
+        queue, broker = _named_pair(root, stamp, f"job-{index}")
+        queue_paths.append(queue)
+        broker_paths.append(broker)
+        _archive_pair(
+            root,
+            queue,
+            broker,
+            publication_verified=True,
+            manifest_name=f"manifest-{index}.json",
+        )
+    queue_paths[0].unlink()
+
+    original_metadata = _archive_pair_metadata
+    stale_pair = root / "recovery-pairs" / f"pair-{queue_paths[0].stem}"
+    calls = 0
+
+    def fail_on_prune_recheck(pair_dir: Path, backup_root: Path):
+        nonlocal calls
+        if pair_dir == stale_pair:
+            calls += 1
+            if calls == 2:
+                raise BackupError("synthetic concurrent metadata change")
+        return original_metadata(pair_dir, backup_root)
+
+    warnings: list[str] = []
+    monkeypatch.setattr("kiber_analyst.backup._archive_pair_metadata", fail_on_prune_recheck)
+    assert _prune_recovery_pairs(root, warnings=warnings) == 0
+    assert calls == 2
+    assert warnings == ["RECOVERY_PAIR_PRUNE_FAILED"]
+    assert stale_pair.is_dir()
+    assert broker_paths[0].is_file()
+
+    monkeypatch.setattr("kiber_analyst.backup._archive_pair_metadata", original_metadata)
+    assert _prune_recovery_pairs(root) == 1
+    assert not stale_pair.exists()
+    assert not broker_paths[0].exists()
 
 
 @pytest.mark.parametrize(
