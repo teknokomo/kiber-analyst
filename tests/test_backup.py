@@ -19,6 +19,7 @@ from kiber_analyst.backup import (
     _archive_pair_metadata,
     _preserve_previous_pair,
     _prune_recovery_pairs,
+    _stage_link,
     _validate_backup_pair,
     _validate_remote_root,
     main,
@@ -187,6 +188,18 @@ def _broker_database(
     shutil.rmtree(broker_root)
 
 
+def _make_project_search_request(path: Path) -> None:
+    query = "release readiness"
+    fingerprint = hashlib.sha256(b"project-search-request").hexdigest()
+    argv = json.dumps(["search", query, "--project", "alpha", "--limit", "5", "--json"])
+    with sqlite3.connect(path) as db:
+        db.execute(
+            """UPDATE requests SET source=?, fingerprint=?, operation='project-search', argv=?
+               WHERE id='req-1'""",
+            ("project:alpha", fingerprint, argv),
+        )
+
+
 def _paired_snapshots(root: Path, *, job_ids=("job-1",), links=(("req-1", "job-1"),)) -> tuple[Path, Path]:
     queue = root / "daily-test.sqlite3"
     broker = root / "broker" / "daily-test-requests.sqlite3"
@@ -341,6 +354,33 @@ def test_republishing_preserves_each_manifest_and_checksum_generation(tmp_path: 
             assert hashlib.sha256(payload).hexdigest() == item["sha256"]
 
 
+def test_publish_manifest_hashes_match_frozen_bytes_if_source_changes_before_staging_link(
+    tmp_path: Path, monkeypatch
+) -> None:
+    root = tmp_path / "backups"
+    queue, broker = _paired_snapshots(root)
+    knowledge = root / "knowledge" / "knowledge-test.dump"
+    _write(knowledge, b"snapshot-before-source-change")
+    destination = RecordingDestination()
+    original_stage_link = _stage_link
+    changed = False
+
+    def change_original_before_link(source: Path, target: Path) -> None:
+        nonlocal changed
+        if source.name == knowledge.name and not changed:
+            knowledge.write_bytes(b"source-changed-after-freeze")
+            changed = True
+        original_stage_link(source, target)
+
+    monkeypatch.setattr("kiber_analyst.backup._stage_link", change_original_before_link)
+    with pytest.raises(BackupError, match="input changed while being prepared"):
+        publish_backups(root, destination, queue_snapshot=queue, broker_snapshot=broker)
+
+    assert changed
+    assert destination.files == {}
+    assert knowledge.read_bytes() == b"source-changed-after-freeze"
+
+
 def test_backup_pair_rejects_broker_reference_missing_from_queue(tmp_path: Path) -> None:
     root = tmp_path / "backups"
     queue, broker = _paired_snapshots(root, job_ids=("job-present",), links=(("req", "job-missing"),))
@@ -405,6 +445,88 @@ def test_pair_validator_accepts_valid_links_without_foreign_key_declarations(
     _broker_database(broker, (("req-1", "job-1"),), foreign_keys=False)
 
     assert _validate_backup_pair(queue, broker) == _pair_report(1, 1)
+
+
+@pytest.mark.parametrize("table", ["audit_log", "project_search_scope"])
+def test_pair_validator_rejects_incompatible_existing_broker_helpers_without_modifying_inputs(
+    tmp_path: Path, table: str
+) -> None:
+    root = tmp_path / "backups"
+    queue, broker = _paired_snapshots(root)
+    if table == "project_search_scope":
+        _make_project_search_request(broker)
+    with sqlite3.connect(broker) as db:
+        db.execute(f'DROP TABLE "{table}"')
+        if table == "audit_log":
+            db.execute("CREATE TABLE audit_log (seq INTEGER PRIMARY KEY)")
+        else:
+            db.execute("CREATE TABLE project_search_scope (request_id TEXT PRIMARY KEY)")
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    before = queue.read_bytes(), broker.read_bytes()
+
+    with pytest.raises(BackupError, match=f"Broker snapshot table {table} is incompatible"):
+        _validate_backup_pair(queue, broker)
+
+    assert (queue.read_bytes(), broker.read_bytes()) == before
+
+    scratch = tmp_path / "restored-invalid"
+    worker_root = scratch / "worker"
+    worker_root.mkdir(parents=True)
+    restored_queue = worker_root / "queue.db"
+    restored_broker = scratch / "broker" / "requests.sqlite3"
+    restored_broker.parent.mkdir()
+    shutil.copyfile(queue, restored_queue)
+    shutil.copyfile(broker, restored_broker)
+    JobStore(worker_root, expected_uuid=None, require_mount=False).initialize()
+    with pytest.raises(sqlite3.OperationalError):
+        Broker(scratch, {})
+
+    assert (queue.read_bytes(), broker.read_bytes()) == before
+
+
+@pytest.mark.parametrize("table", ["audit_log", "project_search_scope"])
+def test_pair_validator_accepts_app_created_missing_broker_helpers_and_restores(
+    tmp_path: Path, table: str
+) -> None:
+    root = tmp_path / "backups"
+    queue, broker = _paired_snapshots(root)
+    if table == "project_search_scope":
+        _make_project_search_request(broker)
+    with sqlite3.connect(broker) as db:
+        db.execute(f'DROP TABLE "{table}"')
+        db.commit()
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    before = queue.read_bytes(), broker.read_bytes()
+
+    assert _validate_backup_pair(queue, broker) == _pair_report(1, 1)
+
+    scratch = tmp_path / "restored-missing-helper"
+    worker_root = scratch / "worker"
+    worker_root.mkdir(parents=True)
+    restored_queue = worker_root / "queue.db"
+    restored_broker = scratch / "broker" / "requests.sqlite3"
+    restored_broker.parent.mkdir()
+    shutil.copyfile(queue, restored_queue)
+    shutil.copyfile(broker, restored_broker)
+    worker = JobStore(worker_root, expected_uuid=None, require_mount=False)
+    worker.initialize()
+    broker_app = Broker(scratch, {})
+    try:
+        assert broker_app.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone() is not None
+        if table == "project_search_scope":
+            scope_row = broker_app.db.execute(
+                "SELECT project, result_limit FROM project_search_scope WHERE request_id='req-1'"
+            ).fetchone()
+            assert tuple(scope_row) == ("alpha", 5)
+        with worker.connect() as db:
+            assert db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 1
+    finally:
+        broker_app.db.close()
+
+    assert (queue.read_bytes(), broker.read_bytes()) == before
 
 
 def test_broker_snapshot_rejects_dangling_link_without_leaving_a_candidate(tmp_path: Path) -> None:
@@ -589,9 +711,11 @@ def test_failed_new_publication_preserves_freshest_pair_ahead_of_old_archive(
     tmp_path: Path,
 ) -> None:
     root = tmp_path / "backups"
+    generation_base_ns = 1_700_000_000_000_000_000
     old_queue, old_broker = _named_pair(
         root, "daily-20261129T100000Z-ffffffff", "job-old"
     )
+    os.utime(old_queue, ns=(generation_base_ns + 100, generation_base_ns + 100))
     old_archive = _archive_pair(
         root,
         old_queue,
@@ -603,8 +727,12 @@ def test_failed_new_publication_preserves_freshest_pair_ahead_of_old_archive(
     fresh_queue, fresh_broker = _named_pair(
         root, "daily-20261129T100000Z-00000002", "job-fresh"
     )
-    freshest_ns = (old_archive / "pair.json").stat().st_mtime_ns + 1_000_000_000
+    freshest_ns = generation_base_ns + 200
     os.utime(fresh_queue, ns=(freshest_ns, freshest_ns))
+    # The archive metadata was touched later than the newer snapshot. Generation
+    # comparison must use the source snapshot time captured in pair.json.
+    later_metadata_ns = generation_base_ns + 300
+    os.utime(old_archive / "pair.json", ns=(later_metadata_ns, later_metadata_ns))
     _write(root / "knowledge" / "knowledge-test.dump", b"knowledge")
     with pytest.raises(RuntimeError, match="synthetic destination failure"):
         publish_backups(
@@ -630,6 +758,40 @@ def test_failed_new_publication_preserves_freshest_pair_ahead_of_old_archive(
     ) == _pair_report(1, 1)
 
 
+def test_preserve_rejects_same_snapshot_names_with_different_bytes_before_rotation(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "backups"
+    stamp = "daily-20261129T100000Z-same"
+    queue, broker = _named_pair(root, stamp, "job-original")
+    archive = _archive_pair(
+        root,
+        queue,
+        broker,
+        publication_verified=True,
+        manifest_name="manifest-original.json",
+    )
+    archive_before = {
+        path.relative_to(archive).as_posix(): path.read_bytes()
+        for path in archive.rglob("*")
+        if path.is_file()
+    }
+
+    _queue_database(queue, ("job-replaced",))
+    _broker_database(broker, (("req-job-replaced", "job-replaced"),))
+    local_before = queue.read_bytes(), broker.read_bytes()
+
+    with pytest.raises(BackupError, match="(?i)conflicting snapshot bytes"):
+        _preserve_previous_pair(root)
+
+    assert (queue.read_bytes(), broker.read_bytes()) == local_before
+    assert archive_before == {
+        path.relative_to(archive).as_posix(): path.read_bytes()
+        for path in archive.rglob("*")
+        if path.is_file()
+    }
+
+
 def test_preservation_stops_on_changed_existing_archive_without_replacing_it(
     tmp_path: Path,
 ) -> None:
@@ -652,7 +814,7 @@ def test_preservation_stops_on_changed_existing_archive_without_replacing_it(
     changed_queue_before = queue.read_bytes()
     changed_broker_before = broker.read_bytes()
 
-    with pytest.raises(BackupError, match="does not match the snapshots"):
+    with pytest.raises(BackupError, match="(?i)conflicting snapshot bytes"):
         _preserve_previous_pair(root)
 
     assert archive_before == {

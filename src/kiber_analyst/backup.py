@@ -7,10 +7,12 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Protocol
@@ -28,6 +30,43 @@ RECOVERY_PAIRS_TO_KEEP = 7
 
 class BackupError(RuntimeError):
     """A safe, user-facing backup failure without command output or credentials."""
+
+
+@dataclass(frozen=True)
+class _FrozenInput:
+    source: Path
+    staged: Path
+    size_bytes: int
+    sha256: str
+    source_signature: tuple[int, int, int, int, int]
+
+
+@dataclass(frozen=True)
+class _PairCandidate:
+    timestamp: str
+    snapshot_mtime_ns: int | None
+    priority: int
+    name: str
+    queue_path: Path
+    broker_path: Path | None
+    manifest_name: str | None
+    queue_name: str
+    broker_name: str
+    queue_size: int
+    queue_sha256: str
+    broker_size: int
+    broker_sha256: str
+
+    @property
+    def identity(self) -> tuple[str, str, int, str, int, str]:
+        return (
+            self.queue_name,
+            self.broker_name,
+            self.queue_size,
+            self.queue_sha256,
+            self.broker_size,
+            self.broker_sha256,
+        )
 
 
 class Destination(Protocol):
@@ -96,6 +135,142 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _file_signature(info: os.stat_result) -> tuple[int, int, int, int, int]:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _copy_frozen_input(source: Path, target: Path, root: Path) -> _FrozenInput:
+    """Copy one stable input into the private publication tree and hash those bytes."""
+    resolved = _regular_file(source, root)
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    source_fd = -1
+    target_fd = -1
+    completed = False
+    try:
+        source_fd = os.open(resolved, flags)
+        before = os.fstat(source_fd)
+        path_before = os.stat(resolved, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or not stat.S_ISREG(path_before.st_mode)
+            or _file_signature(before) != _file_signature(path_before)
+        ):
+            raise BackupError("Backup input changed while being prepared")
+        target_fd = os.open(
+            target,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        digest = hashlib.sha256()
+        copied = 0
+        while True:
+            block = os.read(source_fd, 1024 * 1024)
+            if not block:
+                break
+            digest.update(block)
+            copied += len(block)
+            view = memoryview(block)
+            while view:
+                written = os.write(target_fd, view)
+                view = view[written:]
+        os.fsync(target_fd)
+        after = os.fstat(source_fd)
+        path_after = os.stat(resolved, follow_symlinks=False)
+        if (
+            _file_signature(before) != _file_signature(after)
+            or _file_signature(before) != _file_signature(path_after)
+            or copied != before.st_size
+        ):
+            raise BackupError("Backup input changed while being prepared")
+        os.fchmod(target_fd, 0o400)
+        os.fsync(target_fd)
+        completed = True
+        return _FrozenInput(
+            source=resolved,
+            staged=target,
+            size_bytes=copied,
+            sha256=digest.hexdigest(),
+            source_signature=_file_signature(before),
+        )
+    except BackupError:
+        raise
+    except OSError:
+        raise BackupError("Backup input could not be staged safely") from None
+    finally:
+        if source_fd >= 0:
+            os.close(source_fd)
+        if target_fd >= 0:
+            os.close(target_fd)
+        if not completed:
+            try:
+                target.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _verify_frozen_inputs(inputs: Sequence[_FrozenInput]) -> None:
+    """Reject source replacement or mutation after its immutable copy was made."""
+    for item in inputs:
+        source_fd = -1
+        try:
+            source_fd = os.open(item.source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            before = os.fstat(source_fd)
+            path_before = os.stat(item.source, follow_symlinks=False)
+            if (
+                not stat.S_ISREG(before.st_mode)
+                or _file_signature(before) != item.source_signature
+                or _file_signature(path_before) != item.source_signature
+            ):
+                raise BackupError("Backup input changed while being prepared")
+            digest = hashlib.sha256()
+            size = 0
+            while True:
+                block = os.read(source_fd, 1024 * 1024)
+                if not block:
+                    break
+                digest.update(block)
+                size += len(block)
+            after = os.fstat(source_fd)
+            path_after = os.stat(item.source, follow_symlinks=False)
+            if (
+                _file_signature(after) != item.source_signature
+                or _file_signature(path_after) != item.source_signature
+                or size != item.size_bytes
+                or digest.hexdigest() != item.sha256
+            ):
+                raise BackupError("Backup input changed while being prepared")
+        except BackupError:
+            raise
+        except OSError:
+            raise BackupError("Backup input changed while being prepared") from None
+        finally:
+            if source_fd >= 0:
+                os.close(source_fd)
+
+
+def _verify_staged_objects(stage: Path, entries: Sequence[dict[str, object]]) -> None:
+    for entry in entries:
+        relative = entry.get("remote_path")
+        if not isinstance(relative, str):
+            raise BackupError("Prepared backup manifest is invalid")
+        path = stage.joinpath(*PurePosixPath(relative).parts)
+        try:
+            resolved = path.resolve(strict=True)
+            if path.is_symlink() or not path.is_file() or stage not in resolved.parents:
+                raise BackupError("Prepared backup object is unsafe")
+            if (
+                type(entry.get("size_bytes")) is not int
+                or path.stat().st_size != entry["size_bytes"]
+                or _sha256(path) != entry.get("sha256")
+            ):
+                raise BackupError("Prepared backup object changed before publication")
+        except BackupError:
+            raise
+        except OSError:
+            raise BackupError("Prepared backup object is unavailable") from None
 
 
 def _write_atomic(path: Path, payload: bytes) -> None:
@@ -381,6 +556,60 @@ _BROKER_REQUIRED_NOT_NULL = {
     "attempts": {"request_id", "attempt", "job_id", "bound", "state", "counts"},
 }
 
+# Broker.__init__ creates these tables when absent. If a table already exists,
+# CREATE TABLE IF NOT EXISTS will not repair it, so validate its usable shape.
+# managed_sources.metadata is excluded because Broker has a supported additive
+# migration for that column during initialization.
+_BROKER_OPTIONAL_TABLES: dict[str, tuple[set[str], set[str], tuple[tuple[str, ...], ...]]] = {
+    "embed_renewals": (
+        {
+            "previous_request_id", "request_id", "previous_job_id", "base_fingerprint",
+            "reason", "completed_batches", "created",
+        },
+        {
+            "previous_request_id", "request_id", "previous_job_id", "base_fingerprint",
+            "reason", "completed_batches", "created",
+        },
+        (("previous_request_id",), ("request_id",)),
+    ),
+    "audit_log": (
+        {"seq", "at", "owner", "command", "source", "request_id", "job_id", "result"},
+        {"seq", "at", "owner", "command", "result"},
+        (("seq",),),
+    ),
+    "asr_request_meta": (
+        {"request_id", "input_fingerprint", "run_id", "phase", "selected_refs_json"},
+        {"request_id", "input_fingerprint", "run_id", "phase", "selected_refs_json"},
+        (("request_id",),),
+    ),
+    "asr_operation_slots": (
+        {
+            "project", "source", "family", "request_id", "owner", "operation",
+            "fingerprint", "created",
+        },
+        {
+            "project", "source", "family", "request_id", "owner", "operation",
+            "fingerprint", "created",
+        },
+        (("project", "source", "family"), ("request_id",)),
+    ),
+    "project_grants": (
+        {"owner", "project", "title", "request_key", "created"},
+        {"owner", "project", "title", "request_key", "created"},
+        (("owner", "project"),),
+    ),
+    "managed_sources": (
+        {"owner", "source", "project", "provider", "added"},
+        {"owner", "source", "project", "provider", "added"},
+        (("owner", "source", "project"),),
+    ),
+    "project_search_scope": (
+        {"request_id", "project", "query_sha256", "result_limit", "request_fingerprint"},
+        {"request_id", "project", "query_sha256", "result_limit", "request_fingerprint"},
+        (("request_id",),),
+    ),
+}
+
 
 def _validate_backup_pair(queue_path: Path, broker_path: Path) -> dict[str, int | str]:
     """Validate supported application schemas and explicit queue/broker references.
@@ -482,6 +711,23 @@ def _validate_backup_pair(queue_path: Path, broker_path: Path) -> dict[str, int 
         )
         _require_unique_key(broker_db, "attempts", ("request_id", "attempt"), label="Broker")
         _require_unique_key(broker_db, "attempts", ("job_id",), label="Broker")
+
+        for table, (required, not_null, unique_keys) in _BROKER_OPTIONAL_TABLES.items():
+            if table not in broker_tables:
+                # Broker.__init__ creates missing helper tables on startup.
+                continue
+            columns = _table_columns(broker_db, table)
+            effective_not_null = set(not_null)
+            if table == "managed_sources" and "metadata" in columns:
+                effective_not_null.add("metadata")
+            table_info = broker_db.execute(f'PRAGMA table_info("{table}")').fetchall()
+            not_null_columns = {row[1] for row in table_info if row[3] or row[5]}
+            if (
+                not required.issubset(columns)
+                or not effective_not_null.issubset(not_null_columns)
+                or any(not _has_unique_key(broker_db, table, key) for key in unique_keys)
+            ):
+                raise BackupError(f"Broker snapshot table {table} is incompatible")
 
         # Validate application references explicitly. foreign_key_check is only an
         # additional guard: it cannot detect an orphan when a legacy table lacks
@@ -712,6 +958,11 @@ def _archive_pair_metadata(pair_dir: Path, backup_root: Path) -> dict[str, objec
         or Path(metadata["broker_source"]).name != metadata["broker_source"]
     ):
         raise BackupError("Recovery-pair metadata is invalid")
+    if "queue_snapshot_mtime_ns" in metadata and (
+        type(metadata["queue_snapshot_mtime_ns"]) is not int
+        or metadata["queue_snapshot_mtime_ns"] < 0
+    ):
+        raise BackupError("Recovery-pair metadata is invalid")
     for path, size_key, hash_key in (
         (queue_path, "queue_size_bytes", "queue_sha256"),
         (broker_path, "broker_size_bytes", "broker_sha256"),
@@ -729,24 +980,37 @@ def _archive_pair(
     *,
     publication_verified: bool,
     manifest_name: str | None,
+    source_names: tuple[str, str] | None = None,
+    queue_snapshot_mtime_ns: int | None = None,
 ) -> Path:
     root = backup_root.resolve(strict=True)
     queue_snapshot = _regular_file(Path(queue_snapshot), root)
     broker_snapshot = _regular_file(Path(broker_snapshot), root)
     broker_dir = root / "broker"
-    if broker_snapshot.parent != broker_dir.resolve(strict=True):
+    if source_names is None and broker_snapshot.parent != broker_dir.resolve(strict=True):
         raise BackupError("Broker snapshot is outside the broker backup directory")
+    queue_source_name, broker_source_name = source_names or (
+        queue_snapshot.name,
+        broker_snapshot.name,
+    )
+    if (
+        Path(queue_source_name).name != queue_source_name
+        or Path(broker_source_name).name != broker_source_name
+        or queue_source_name != queue_snapshot.name
+        or broker_source_name != broker_snapshot.name
+    ):
+        raise BackupError("Queue and broker source names are invalid")
     _validate_backup_pair(queue_snapshot, broker_snapshot)
-    if not re.fullmatch(r"(?:daily|preupgrade)-[A-Za-z0-9_.-]+", queue_snapshot.stem):
+    if not re.fullmatch(r"(?:daily|preupgrade)-[A-Za-z0-9_.-]+", Path(queue_source_name).stem):
         raise BackupError("Queue snapshot name cannot be retained safely")
 
     pair_root = _recovery_pair_root(root)
-    final = pair_root / f"pair-{queue_snapshot.stem}"
+    final = pair_root / f"pair-{Path(queue_source_name).stem}"
     if final.exists() or final.is_symlink():
         metadata = _archive_pair_metadata(final, root)
         if (
-            metadata["queue_source"] != queue_snapshot.name
-            or metadata["broker_source"] != broker_snapshot.name
+            metadata["queue_source"] != queue_source_name
+            or metadata["broker_source"] != broker_source_name
             or metadata["queue_sha256"] != _sha256(queue_snapshot)
             or metadata["broker_sha256"] != _sha256(broker_snapshot)
         ):
@@ -769,12 +1033,17 @@ def _archive_pair(
             os.chmod(target, 0o600)
         metadata = {
             "format_version": 1,
-            "queue_source": queue_snapshot.name,
-            "broker_source": broker_snapshot.name,
+            "queue_source": queue_source_name,
+            "broker_source": broker_source_name,
             "queue_size_bytes": queue_snapshot.stat().st_size,
             "broker_size_bytes": broker_snapshot.stat().st_size,
             "queue_sha256": _sha256(queue_snapshot),
             "broker_sha256": _sha256(broker_snapshot),
+            "queue_snapshot_mtime_ns": (
+                queue_snapshot_mtime_ns
+                if queue_snapshot_mtime_ns is not None
+                else queue_snapshot.stat().st_mtime_ns
+            ),
             "publication_verified": publication_verified,
             "manifest_name": manifest_name,
         }
@@ -804,21 +1073,95 @@ def _archive_pair(
             shutil.rmtree(staging)
 
 
-def _snapshot_freshness_key(name: str, modified_ns: int) -> tuple[str, int, str]:
-    """Sort by snapshot timestamp, using file time to break same-second ties."""
+def _snapshot_timestamp(name: str) -> str:
+    """Return the UTC second encoded by a worker snapshot name, if present."""
     match = re.fullmatch(
         r"(?:daily|preupgrade)-([0-9]{8}T[0-9]{6}Z)-([A-Za-z0-9_.-]+)",
         Path(name).stem,
     )
-    if match:
-        return match.group(1), modified_ns, Path(name).stem
-    return "", modified_ns, Path(name).stem
+    return match.group(1) if match else ""
 
 
 def _preserve_previous_pair(backup_root: Path) -> Path | None:
-    """Archive the freshest verifiable local pair before queue snapshot rotation."""
+    """Archive the freshest verifiable pair; stop before rotation on conflicts."""
     root = backup_root.resolve(strict=True)
-    candidates: list[tuple[tuple[str, int, str], int, str, Path, Path | None, str | None]] = []
+    candidates: list[_PairCandidate] = []
+    observed_files: dict[tuple[str, str], tuple[int, str]] = {}
+    local_mtimes: dict[tuple[str, str, int, str, int, str], int] = {}
+
+    def register_file(category: str, name: str, size: int, digest: str) -> None:
+        key = (category, name)
+        previous = observed_files.get(key)
+        if previous is not None and previous != (size, digest):
+            raise BackupError("Conflicting snapshot bytes exist for the same file name")
+        observed_files[key] = (size, digest)
+
+    def add_candidate(
+        *,
+        queue_path: Path,
+        broker_path: Path | None,
+        queue_name: str,
+        broker_name: str,
+        queue_size: int,
+        queue_sha256: str,
+        broker_size: int,
+        broker_sha256: str,
+        snapshot_mtime_ns: int | None,
+        priority: int,
+        name: str,
+        manifest_name: str | None,
+    ) -> None:
+        identity = (
+            queue_name,
+            broker_name,
+            queue_size,
+            queue_sha256,
+            broker_size,
+            broker_sha256,
+        )
+        known_mtime = snapshot_mtime_ns
+        if known_mtime is None:
+            known_mtime = local_mtimes.get(identity)
+        candidates.append(
+            _PairCandidate(
+                timestamp=_snapshot_timestamp(queue_name),
+                snapshot_mtime_ns=known_mtime,
+                priority=priority,
+                name=name,
+                queue_path=queue_path,
+                broker_path=broker_path,
+                manifest_name=manifest_name,
+                queue_name=queue_name,
+                broker_name=broker_name,
+                queue_size=queue_size,
+                queue_sha256=queue_sha256,
+                broker_size=broker_size,
+                broker_sha256=broker_sha256,
+            )
+        )
+
+    def local_manifest_file(
+        category: str, name: str, entry: dict[str, object]
+    ) -> tuple[Path, int, str] | None:
+        path = root / name if category == "queue" else root / "broker" / name
+        if not path.exists() and not path.is_symlink():
+            return None
+        if path.is_symlink():
+            raise BackupError("Local snapshot conflicts with backup metadata")
+        resolved = _regular_file(path, root)
+        size = resolved.stat().st_size
+        digest = _sha256(resolved)
+        expected_size = entry.get("size_bytes")
+        expected_digest = entry.get("sha256")
+        if (
+            type(expected_size) is not int
+            or not isinstance(expected_digest, str)
+            or size != expected_size
+            or digest != expected_digest
+        ):
+            raise BackupError("Local snapshot conflicts with backup metadata")
+        register_file(category, name, size, digest)
+        return resolved, size, digest
 
     for manifest_path in root.glob("manifest-*.json"):
         if manifest_path.is_symlink() or not manifest_path.is_file():
@@ -865,98 +1208,165 @@ def _preserve_previous_pair(backup_root: Path) -> Path | None:
             continue
         queue_file_entry, queue_name = queue_entry
         broker_file_entry, broker_name = broker_entry
-        queue_snapshot = root / queue_name
-        broker_snapshot = root / "broker" / broker_name
+        queue_file = local_manifest_file("queue", queue_name, queue_file_entry)
+        broker_file = local_manifest_file("broker", broker_name, broker_file_entry)
+        if queue_file is None or broker_file is None:
+            continue
+        queue_path, queue_size, queue_digest = queue_file
+        broker_path, broker_size, broker_digest = broker_file
         try:
-            queue_snapshot = _regular_file(queue_snapshot, root)
-            broker_snapshot = _regular_file(broker_snapshot, root)
-            if (
-                type(queue_file_entry.get("size_bytes")) is not int
-                or type(broker_file_entry.get("size_bytes")) is not int
-                or queue_snapshot.stat().st_size != queue_file_entry["size_bytes"]
-                or _sha256(queue_snapshot) != queue_file_entry.get("sha256")
-                or broker_snapshot.stat().st_size != broker_file_entry["size_bytes"]
-                or _sha256(broker_snapshot) != broker_file_entry.get("sha256")
-            ):
-                continue
-            _validate_backup_pair(queue_snapshot, broker_snapshot)
+            _validate_backup_pair(queue_path, broker_path)
         except (BackupError, OSError, sqlite3.Error):
             continue
-        candidates.append(
-            (
-                _snapshot_freshness_key(queue_name, queue_snapshot.stat().st_mtime_ns),
-                3,
-                queue_name,
-                queue_snapshot,
-                broker_snapshot,
-                manifest_path.name,
-            )
+        identity = (
+            queue_name,
+            broker_name,
+            queue_size,
+            queue_digest,
+            broker_size,
+            broker_digest,
+        )
+        queue_mtime = queue_path.stat().st_mtime_ns
+        local_mtimes[identity] = queue_mtime
+        add_candidate(
+            queue_path=queue_path,
+            broker_path=broker_path,
+            queue_name=queue_name,
+            broker_name=broker_name,
+            queue_size=queue_size,
+            queue_sha256=queue_digest,
+            broker_size=broker_size,
+            broker_sha256=broker_digest,
+            snapshot_mtime_ns=queue_mtime,
+            priority=3,
+            name=queue_name,
+            manifest_name=manifest_path.name,
         )
 
     # A failure can happen after both snapshots exist but before manifest creation.
-    # Compare these complete raw pairs with manifest-backed copies by snapshot time.
-    for queue_snapshot in [*root.glob("daily-*.sqlite3"), *root.glob("preupgrade-*.sqlite3")]:
-        if queue_snapshot.is_symlink() or not queue_snapshot.is_file():
+    for queue_path in [*root.glob("daily-*.sqlite3"), *root.glob("preupgrade-*.sqlite3")]:
+        if queue_path.is_symlink():
+            raise BackupError("Local queue snapshot is unsafe")
+        if not queue_path.is_file():
             continue
-        broker_snapshot = root / "broker" / f"{queue_snapshot.stem}-requests.sqlite3"
+        queue_path = _regular_file(queue_path, root)
+        queue_size = queue_path.stat().st_size
+        queue_digest = _sha256(queue_path)
+        register_file("queue", queue_path.name, queue_size, queue_digest)
+        broker_path = root / "broker" / f"{queue_path.stem}-requests.sqlite3"
+        if not broker_path.exists() and not broker_path.is_symlink():
+            continue
+        if broker_path.is_symlink():
+            raise BackupError("Local broker snapshot is unsafe")
+        broker_path = _regular_file(broker_path, root)
+        broker_size = broker_path.stat().st_size
+        broker_digest = _sha256(broker_path)
+        register_file("broker", broker_path.name, broker_size, broker_digest)
         try:
-            queue_snapshot = _regular_file(queue_snapshot, root)
-            broker_snapshot = _regular_file(broker_snapshot, root)
-            if broker_snapshot.parent != (root / "broker").resolve(strict=True):
-                continue
-            _validate_backup_pair(queue_snapshot, broker_snapshot)
+            _validate_backup_pair(queue_path, broker_path)
         except (BackupError, OSError, sqlite3.Error):
             continue
-        candidates.append(
-            (
-                _snapshot_freshness_key(queue_snapshot.name, queue_snapshot.stat().st_mtime_ns),
-                2,
-                queue_snapshot.name,
-                queue_snapshot,
-                broker_snapshot,
-                None,
-            )
+        identity = (
+            queue_path.name,
+            broker_path.name,
+            queue_size,
+            queue_digest,
+            broker_size,
+            broker_digest,
+        )
+        queue_mtime = queue_path.stat().st_mtime_ns
+        local_mtimes[identity] = queue_mtime
+        add_candidate(
+            queue_path=queue_path,
+            broker_path=broker_path,
+            queue_name=queue_path.name,
+            broker_name=broker_path.name,
+            queue_size=queue_size,
+            queue_sha256=queue_digest,
+            broker_size=broker_size,
+            broker_sha256=broker_digest,
+            snapshot_mtime_ns=queue_mtime,
+            priority=2,
+            name=queue_path.name,
+            manifest_name=None,
         )
 
     pair_root = root / RECOVERY_PAIRS_DIRECTORY
-    if pair_root.exists() and not pair_root.is_symlink():
+    if pair_root.exists() and pair_root.is_symlink():
+        raise BackupError("Recovery-pair directory is unsafe; refusing snapshot rotation")
+    if pair_root.exists():
         for pair_dir in pair_root.iterdir():
-            if not pair_dir.name.startswith("pair-") or pair_dir.is_symlink():
+            if not pair_dir.name.startswith("pair-"):
                 continue
+            if pair_dir.is_symlink():
+                raise BackupError("Recovery archive is unsafe; refusing snapshot rotation")
             try:
                 metadata = _archive_pair_metadata(pair_dir, root)
             except BackupError:
-                continue
-            candidates.append(
-                (
-                    _snapshot_freshness_key(
-                        str(metadata["queue_source"]),
-                        (pair_dir / "pair.json").stat().st_mtime_ns,
-                    ),
-                    1,
-                    pair_dir.name,
-                    pair_dir,
-                    None,
-                    None,
-                )
+                raise BackupError(
+                    "Recovery archive could not be verified; refusing snapshot rotation"
+                ) from None
+            queue_name = str(metadata["queue_source"])
+            broker_name = str(metadata["broker_source"])
+            queue_size = int(metadata["queue_size_bytes"])
+            queue_digest = str(metadata["queue_sha256"])
+            broker_size = int(metadata["broker_size_bytes"])
+            broker_digest = str(metadata["broker_sha256"])
+            register_file("queue", queue_name, queue_size, queue_digest)
+            register_file("broker", broker_name, broker_size, broker_digest)
+            captured_mtime = metadata.get("queue_snapshot_mtime_ns")
+            add_candidate(
+                queue_path=pair_dir,
+                broker_path=None,
+                queue_name=queue_name,
+                broker_name=broker_name,
+                queue_size=queue_size,
+                queue_sha256=queue_digest,
+                broker_size=broker_size,
+                broker_sha256=broker_digest,
+                snapshot_mtime_ns=(captured_mtime if type(captured_mtime) is int else None),
+                priority=1,
+                name=pair_dir.name,
+                manifest_name=None,
             )
 
     if not candidates:
         return None
-    _freshness, _priority, _name, first, second, manifest_name = max(
-        candidates,
-        key=lambda candidate: (candidate[0], candidate[1], candidate[2]),
-    )
-    if second is None:
-        return first
-    # _archive_pair rechecks identity and bytes. A conflicting existing archive
-    # aborts the backup before worker rotation; no older pair masks the conflict.
+    newest_timestamp = max(candidate.timestamp for candidate in candidates)
+    newest = [candidate for candidate in candidates if candidate.timestamp == newest_timestamp]
+    groups: dict[tuple[str, str, int, str, int, str], list[_PairCandidate]] = {}
+    for candidate in newest:
+        groups.setdefault(candidate.identity, []).append(candidate)
+    ranked_groups: list[tuple[int | None, _PairCandidate]] = []
+    for group in groups.values():
+        known_mtimes = [
+            candidate.snapshot_mtime_ns
+            for candidate in group
+            if candidate.snapshot_mtime_ns is not None
+        ]
+        group_mtime = max(known_mtimes) if known_mtimes else None
+        representative = max(group, key=lambda candidate: candidate.priority)
+        ranked_groups.append((group_mtime, representative))
+    if len(ranked_groups) > 1:
+        if any(mtime is None for mtime, _ in ranked_groups):
+            raise BackupError("Snapshot pair generation is ambiguous; refusing rotation")
+        newest_mtime = max(mtime for mtime, _ in ranked_groups if mtime is not None)
+        winners = [candidate for mtime, candidate in ranked_groups if mtime == newest_mtime]
+        if len(winners) != 1:
+            raise BackupError("Snapshot pair generation is ambiguous; refusing rotation")
+        selected = winners[0]
+    else:
+        selected = ranked_groups[0][1]
+    if selected.broker_path is None:
+        return selected.queue_path
     return _archive_pair(
         root,
-        first,
-        second,
+        selected.queue_path,
+        selected.broker_path,
         publication_verified=False,
-        manifest_name=manifest_name,
+        manifest_name=selected.manifest_name,
+        source_names=(selected.queue_name, selected.broker_name),
+        queue_snapshot_mtime_ns=selected.snapshot_mtime_ns,
     )
 
 
@@ -1046,68 +1456,123 @@ def publish_backups(
         raise BackupError("Manifest timestamp must include a timezone")
     stamp = created.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     publication_id = f"{stamp}-{uuid.uuid4().hex}"
-    broker_dir = backup_root / "broker"
-    knowledge_dir = backup_root / "knowledge"
-    queue_sums = _write_sha256sums(backup_root, queue_files, publication_id)
-    broker_sums = _write_sha256sums(broker_dir, broker_files, publication_id)
-    knowledge_sums = _write_sha256sums(knowledge_dir, knowledge_files, publication_id)
-    manifest_path = backup_root / f"manifest-{publication_id}.json"
-    files: list[dict[str, object]] = []
-    for category, paths, sums in (
-        ("queue", queue_files, queue_sums),
-        ("broker", broker_files, broker_sums),
-        ("knowledge", knowledge_files, knowledge_sums),
-    ):
-        for path in [*paths, sums]:
-            remote_path = f"{category}/{publication_id}/{path.name}"
-            files.append(
-                {
-                    "category": category,
-                    "remote_path": remote_path,
-                    "local_name": path.name,
-                    "sha256": _sha256(path),
-                    "size_bytes": path.stat().st_size,
-                }
-            )
-    manifest = {
-        "format_version": 1,
-        "created_at": created.astimezone(timezone.utc).isoformat(),
-        "destination_backend": destination.name,
-        "files": files,
-    }
-    manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    _write_immutable(manifest_path, manifest_bytes)
-
-    with tempfile.TemporaryDirectory(prefix=".publish-", dir=backup_root) as stage_name:
-        stage = Path(stage_name)
-        for category, paths in (
-            ("queue", [*queue_files, queue_sums]),
-            ("broker", [*broker_files, broker_sums]),
-            ("knowledge", [*knowledge_files, knowledge_sums]),
-        ):
-            for path in paths:
-                _stage_link(path, stage / category / publication_id / path.name)
-        _stage_link(manifest_path, stage / "manifests" / manifest_path.name)
-        destination.publish_and_verify(stage)
-
-    # The destination has already confirmed the published manifest and objects.
-    # Local retention maintenance must not turn that successful publication into
-    # an apparent failed backup, which would encourage a duplicate retry.
     recovery_warnings: list[str] = []
     recovery_pair_name: str | None = None
     pruned_broker_snapshots = 0
-    try:
-        recovery_pair = _archive_pair(
-            backup_root,
-            queue_files[0],
-            broker_files[0],
-            publication_verified=True,
-            manifest_name=manifest_path.name,
+    manifest_path = backup_root / f"manifest-{publication_id}.json"
+    files: list[dict[str, object]] = []
+    frozen_by_category: dict[str, list[_FrozenInput]] = {}
+
+    with tempfile.TemporaryDirectory(prefix=".publish-", dir=backup_root) as stage_name:
+        stage_root = Path(stage_name)
+        frozen_root = stage_root / "frozen"
+        stage = stage_root / "tree"
+        for category, inputs in (
+            ("queue", queue_files),
+            ("broker", broker_files),
+            ("knowledge", knowledge_files),
+        ):
+            frozen_by_category[category] = [
+                _copy_frozen_input(
+                    source,
+                    frozen_root / category / publication_id / source.name,
+                    backup_root,
+                )
+                for source in inputs
+            ]
+        all_frozen = [item for group in frozen_by_category.values() for item in group]
+        queue_frozen = frozen_by_category["queue"]
+        broker_frozen = frozen_by_category["broker"]
+        if len(queue_frozen) != 1 or len(broker_frozen) != 1:
+            raise BackupError("Queue and broker snapshot pair is incomplete")
+        _validate_backup_pair(queue_frozen[0].staged, broker_frozen[0].staged)
+        _verify_frozen_inputs(all_frozen)
+
+        queue_sums = _write_sha256sums(
+            backup_root, [item.staged for item in frozen_by_category["queue"]], publication_id
         )
-        recovery_pair_name = recovery_pair.name
-        pruned_broker_snapshots = _prune_recovery_pairs(backup_root, warnings=recovery_warnings)
-    except (BackupError, OSError, sqlite3.Error):
-        recovery_warnings.append("RECOVERY_RETENTION_MAINTENANCE_FAILED")
+        broker_sums = _write_sha256sums(
+            backup_root / "broker",
+            [item.staged for item in frozen_by_category["broker"]],
+            publication_id,
+        )
+        knowledge_sums = _write_sha256sums(
+            backup_root / "knowledge",
+            [item.staged for item in frozen_by_category["knowledge"]],
+            publication_id,
+        )
+
+        category_objects = (
+            ("queue", frozen_by_category["queue"], queue_sums),
+            ("broker", frozen_by_category["broker"], broker_sums),
+            ("knowledge", frozen_by_category["knowledge"], knowledge_sums),
+        )
+        for category, frozen_files, sums in category_objects:
+            for item in frozen_files:
+                files.append(
+                    {
+                        "category": category,
+                        "remote_path": f"{category}/{publication_id}/{item.staged.name}",
+                        "local_name": item.staged.name,
+                        "sha256": item.sha256,
+                        "size_bytes": item.size_bytes,
+                    }
+                )
+            files.append(
+                {
+                    "category": category,
+                    "remote_path": f"{category}/{publication_id}/{sums.name}",
+                    "local_name": sums.name,
+                    "sha256": _sha256(sums),
+                    "size_bytes": sums.stat().st_size,
+                }
+            )
+        manifest = {
+            "format_version": 1,
+            "created_at": created.astimezone(timezone.utc).isoformat(),
+            "destination_backend": destination.name,
+            "files": files,
+        }
+        manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode(
+            "utf-8"
+        )
+        _write_immutable(manifest_path, manifest_bytes)
+
+        for category, frozen_files, sums in category_objects:
+            for item in frozen_files:
+                _stage_link(
+                    item.staged,
+                    stage / category / publication_id / item.staged.name,
+                )
+            _stage_link(sums, stage / category / publication_id / sums.name)
+        _stage_link(manifest_path, stage / "manifests" / manifest_path.name)
+        _verify_frozen_inputs(all_frozen)
+        _verify_staged_objects(stage, files)
+        if (stage / "manifests" / manifest_path.name).read_bytes() != manifest_bytes:
+            raise BackupError("Prepared backup manifest changed before publication")
+        destination.publish_and_verify(stage)
+        _verify_staged_objects(stage, files)
+        if (stage / "manifests" / manifest_path.name).read_bytes() != manifest_bytes:
+            raise BackupError("Published backup manifest changed during transfer")
+
+        # Archive the same frozen queue/broker bytes that the manifest describes.
+        # Local retention failures do not invalidate a verified remote publication.
+        try:
+            recovery_pair = _archive_pair(
+                backup_root,
+                queue_frozen[0].staged,
+                broker_frozen[0].staged,
+                publication_verified=True,
+                manifest_name=manifest_path.name,
+                source_names=(queue_files[0].name, broker_files[0].name),
+                queue_snapshot_mtime_ns=queue_frozen[0].source_signature[3],
+            )
+            recovery_pair_name = recovery_pair.name
+            pruned_broker_snapshots = _prune_recovery_pairs(
+                backup_root, warnings=recovery_warnings
+            )
+        except (BackupError, OSError, sqlite3.Error):
+            recovery_warnings.append("RECOVERY_RETENTION_MAINTENANCE_FAILED")
 
     return {
         "manifest": manifest_path.name,
