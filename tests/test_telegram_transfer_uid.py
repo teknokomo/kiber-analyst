@@ -129,6 +129,20 @@ def test_two_uid_export_transfer_register_dry_run_and_ingest(tmp_path: Path):
     os.chown(lock_root, 12001, 12001)
     os.chown(config_root, 12001, 12001)
 
+    # Reproduce an existing private destination directory created when the
+    # importer used its supplementary transfer group. The contents must stay
+    # intact while the publisher normalizes the directory's group.
+    existing_chat = destination_root / '-10012345'
+    existing_chat.mkdir(mode=0o700)
+    os.chown(existing_chat, 12001, 12003)
+    existing_scope = existing_chat / 'existing-topic'
+    existing_scope.mkdir(mode=0o700)
+    os.chown(existing_scope, 12001, 12003)
+    existing_marker = existing_scope / 'preserve.bin'
+    existing_marker.write_bytes(b'preserve existing destination content')
+    existing_marker.chmod(0o600)
+    os.chown(existing_marker, 12001, 12003)
+
     # The control entrypoint is real; only pwd's account lookup is redirected
     # to this synthetic home so the test never edits the host account database.
     for directory in (home, home / '.config', home / '.config' / 'kiber-analyst',
@@ -260,6 +274,12 @@ serve(load_config(sys.argv[1]))
         result = _control_command(
             transfer_socket, source_id, 'transfer', project, home=home,
         )
+        assert existing_marker.read_bytes() == b'preserve existing destination content'
+        assert existing_chat.stat().st_uid == 12001
+        assert existing_chat.stat().st_gid == 12001
+        assert existing_chat.stat().st_mode & 0o777 == 0o700
+        assert existing_scope.stat().st_gid == 12003
+        assert existing_marker.stat().st_gid == 12003
         package_entries = sorted(
             str(path.relative_to(export_root / '-10012345' / '2049'))
             for path in (export_root / '-10012345' / '2049').rglob('*')

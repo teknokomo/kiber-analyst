@@ -1597,27 +1597,48 @@ class Broker:
         overview = self.asr_overview(source_id, entry['project'])
         completed = set(overview.get('completed_refs', []))
         failed = set(overview.get('failed_refs', []))
+        pending_files = [item for item in plan['files']
+                         if item['external_ref'] not in completed | failed]
         voice_refs = [item['external_ref'] for item in plan['files']
                       if item['media_type'] in ASR_VOICE_TYPES]
         unresolved_voice = [ref for ref in voice_refs if ref not in completed | failed]
         if mode == 'pilot':
             phase = 'asr_pilot'
-            selected = unresolved_voice[:pilot_limit]
+            # A pilot is a bounded sample of any eligible audio input. Telegram
+            # exports commonly classify voice-note files as "audio" rather
+            # than "voice_message"; excluding those could report success
+            # without creating a worker request.
+            selected = [item['external_ref'] for item in pending_files[:pilot_limit]]
         elif mode == 'full':
             phase = 'asr_full'
-            selected = [item['external_ref'] for item in plan['files']
-                        if item['external_ref'] not in completed | failed]
+            selected = [item['external_ref'] for item in pending_files]
         elif unresolved_voice:
             phase = 'asr_pilot'
             selected = unresolved_voice
         else:
             phase = 'asr_full'
-            selected = [item['external_ref'] for item in plan['files']
-                        if item['external_ref'] not in completed | failed]
+            selected = [item['external_ref'] for item in pending_files]
         if not selected:
+            if mode == 'pilot':
+                return {
+                    'status': 'not_started',
+                    'reason_code': ('ASR_NO_ELIGIBLE_FILES' if not plan['files']
+                                    else 'ASR_NO_PENDING_FILES'),
+                    'source_id': source_id,
+                    'project': entry['project'],
+                    'files_total': plan['files_total'],
+                    'files_eligible': plan['files_eligible'],
+                    'files_selected': 0,
+                    'files_pending': len(pending_files),
+                    'files_done': overview['files_done'],
+                    'files_failed': overview['files_failed'],
+                    'files_skipped': plan['files_skipped'],
+                    'skip_reasons': plan['skipped_by_reason'],
+                    'segments': overview['segments'], 'empty': overview['empty'],
+                }
             return {
                 'status': ('partial' if overview['files_failed'] else
-                           'pilot_complete' if mode == 'pilot' else 'complete'),
+                           'complete'),
                 'source_id': source_id,
                 'project': entry['project'],
                 'files_total': plan['files_total'],

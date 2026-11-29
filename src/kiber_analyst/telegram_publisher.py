@@ -127,7 +127,7 @@ def _open_child(parent: int, name: str, *, create: bool = False, uid: int | None
 
 
 def _destination_chat(parent: int, name: str, *, uid: int, gid: int) -> int:
-    """Open the media-owned chat staging directory, adopting only an empty root placeholder."""
+    """Open the private chat directory, safely normalizing its group ownership."""
     name = _component(name)
     try:
         os.mkdir(name, 0o700, dir_fd=parent)
@@ -135,23 +135,45 @@ def _destination_chat(parent: int, name: str, *, uid: int, gid: int) -> int:
         pass
     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
                  dir_fd=parent)
-    info = os.fstat(fd)
-    if _can_adopt_destination_chat(info, os.listdir(fd), uid=uid):
-        os.fchown(fd, uid, gid)
-        os.fchmod(fd, 0o700)
-        os.fsync(fd)
-        os.fsync(parent)
+    try:
         info = os.fstat(fd)
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid
-            or info.st_gid != gid or stat.S_IMODE(info.st_mode) != 0o700):
+        if _can_adopt_destination_chat(info, os.listdir(fd), uid=uid):
+            os.fchown(fd, uid, gid)
+            os.fchmod(fd, 0o700)
+            os.fsync(fd)
+            os.fsync(parent)
+            info = os.fstat(fd)
+        elif _can_normalize_destination_chat(info, uid=uid):
+            if info.st_gid != gid:
+                # Older installations may have created this private, importer-
+                # owned directory under a supplementary group. Normalize only
+                # the directory itself; its children and contents are untouched.
+                os.fchown(fd, uid, gid)
+                os.fchmod(fd, 0o700)
+                os.fsync(fd)
+                os.fsync(parent)
+                info = os.fstat(fd)
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != uid
+                or info.st_gid != gid or stat.S_IMODE(info.st_mode) != 0o700):
+            _fail("UNSAFE_DESTINATION_CHAT_DIRECTORY")
+        return fd
+    except OSError:
         os.close(fd)
         _fail("UNSAFE_DESTINATION_CHAT_DIRECTORY")
-    return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _can_adopt_destination_chat(info, entries: list[str], *, uid: int) -> bool:
     return (stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and uid != 0
             and stat.S_IMODE(info.st_mode) == 0o700 and not entries)
+
+
+def _can_normalize_destination_chat(info, *, uid: int) -> bool:
+    """Only normalize group ownership on an already-private directory we own."""
+    return (stat.S_ISDIR(info.st_mode) and info.st_uid == uid
+            and stat.S_IMODE(info.st_mode) == 0o700)
 
 
 def _open_regular(parent: int, name: str, *, uid: int, maximum: int,
