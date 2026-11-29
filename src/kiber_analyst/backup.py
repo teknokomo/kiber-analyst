@@ -21,6 +21,8 @@ DEFAULT_BACKUP_ROOT = data_path("backups")
 DEFAULT_BROKER_DATABASE = data_path("broker", "requests.sqlite3")
 DEFAULT_DESTINATION: str | None = None
 DEFAULT_RCLONE_CONFIG = config_path("rclone.conf")
+RECOVERY_PAIRS_DIRECTORY = "recovery-pairs"
+RECOVERY_PAIRS_TO_KEEP = 7
 
 
 class BackupError(RuntimeError):
@@ -119,14 +121,28 @@ def _write_atomic(path: Path, payload: bytes) -> None:
 
 
 def _regular_file(path: Path, root: Path) -> Path:
-    if path.is_symlink() or not path.is_file() or root not in path.resolve().parents:
-        raise BackupError("Backup input is not a regular file inside the backup directory")
-    return path
-
-
-def _sqlite_connection(path: Path) -> sqlite3.Connection:
     try:
-        return sqlite3.connect(f"{path.resolve(strict=True).as_uri()}?mode=ro", uri=True)
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise BackupError("Backup input is not a regular file inside the backup directory") from None
+    if path.is_symlink() or not path.is_file() or root not in resolved.parents:
+        raise BackupError("Backup input is not a regular file inside the backup directory")
+    return resolved
+
+
+def _sqlite_connection(path: Path, *, immutable_snapshot: bool = False) -> sqlite3.Connection:
+    try:
+        resolved = path.resolve(strict=True)
+        query = "mode=ro"
+        if immutable_snapshot:
+            for suffix in ("-wal", "-journal"):
+                sidecar = Path(f"{resolved}{suffix}")
+                if sidecar.is_symlink() or (sidecar.exists() and sidecar.stat().st_size > 0):
+                    raise BackupError("SQLite snapshot is not self-contained")
+            query += "&immutable=1"
+        return sqlite3.connect(f"{resolved.as_uri()}?{query}", uri=True)
+    except BackupError:
+        raise
     except (OSError, sqlite3.Error):
         raise BackupError("SQLite backup input cannot be opened safely") from None
 
@@ -138,8 +154,8 @@ def _validate_backup_pair(queue_path: Path, broker_path: Path) -> dict[str, int]
     queue_db: sqlite3.Connection | None = None
     broker_db: sqlite3.Connection | None = None
     try:
-        queue_db = _sqlite_connection(queue_path)
-        broker_db = _sqlite_connection(broker_path)
+        queue_db = _sqlite_connection(queue_path, immutable_snapshot=True)
+        broker_db = _sqlite_connection(broker_path, immutable_snapshot=True)
         if queue_db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise BackupError("Queue snapshot failed SQLite integrity check")
         if broker_db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
@@ -305,6 +321,285 @@ def _stage_link(source: Path, target: Path) -> None:
         os.chmod(target, 0o600)
 
 
+def _recovery_pair_root(backup_root: Path) -> Path:
+    path = backup_root / RECOVERY_PAIRS_DIRECTORY
+    if path.is_symlink():
+        raise BackupError("Recovery-pair directory is unsafe")
+    path.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+    if path.resolve(strict=True).parent != backup_root:
+        raise BackupError("Recovery-pair directory escaped the backup root")
+    return path
+
+
+def _archive_pair_metadata(pair_dir: Path, backup_root: Path) -> dict[str, object]:
+    pair_root = backup_root / RECOVERY_PAIRS_DIRECTORY
+    if (
+        pair_dir.is_symlink()
+        or not pair_dir.is_dir()
+        or pair_dir.resolve(strict=True).parent != pair_root.resolve(strict=True)
+    ):
+        raise BackupError("Recovery pair is not a private directory")
+    expected_names = {"pair.json", "queue.sqlite3", "broker.sqlite3"}
+    if {entry.name for entry in pair_dir.iterdir()} != expected_names:
+        raise BackupError("Recovery pair contents are incomplete or unknown")
+    metadata_path = pair_dir / "pair.json"
+    queue_path = pair_dir / "queue.sqlite3"
+    broker_path = pair_dir / "broker.sqlite3"
+    for path in (metadata_path, queue_path, broker_path):
+        if path.is_symlink() or not path.is_file():
+            raise BackupError("Recovery pair contains an unsafe file")
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        raise BackupError("Recovery-pair metadata cannot be read") from None
+    if (
+        not isinstance(metadata, dict)
+        or metadata.get("format_version") != 1
+        or not isinstance(metadata.get("publication_verified"), bool)
+        or not isinstance(metadata.get("queue_source"), str)
+        or Path(metadata["queue_source"]).name != metadata["queue_source"]
+        or not isinstance(metadata.get("broker_source"), str)
+        or Path(metadata["broker_source"]).name != metadata["broker_source"]
+    ):
+        raise BackupError("Recovery-pair metadata is invalid")
+    for path, size_key, hash_key in (
+        (queue_path, "queue_size_bytes", "queue_sha256"),
+        (broker_path, "broker_size_bytes", "broker_sha256"),
+    ):
+        if path.stat().st_size != metadata.get(size_key) or _sha256(path) != metadata.get(hash_key):
+            raise BackupError("Recovery-pair checksum mismatch")
+    _validate_backup_pair(queue_path, broker_path)
+    return metadata
+
+
+def _archive_pair(
+    backup_root: Path,
+    queue_snapshot: Path,
+    broker_snapshot: Path,
+    *,
+    publication_verified: bool,
+    manifest_name: str | None,
+) -> Path:
+    root = backup_root.resolve(strict=True)
+    queue_snapshot = _regular_file(Path(queue_snapshot), root)
+    broker_snapshot = _regular_file(Path(broker_snapshot), root)
+    broker_dir = root / "broker"
+    if broker_snapshot.parent != broker_dir.resolve(strict=True):
+        raise BackupError("Broker snapshot is outside the broker backup directory")
+    _validate_backup_pair(queue_snapshot, broker_snapshot)
+    if not re.fullmatch(r"(?:daily|preupgrade)-[A-Za-z0-9_.-]+", queue_snapshot.stem):
+        raise BackupError("Queue snapshot name cannot be retained safely")
+
+    pair_root = _recovery_pair_root(root)
+    final = pair_root / f"pair-{queue_snapshot.stem}"
+    if final.exists() or final.is_symlink():
+        metadata = _archive_pair_metadata(final, root)
+        if (
+            metadata["queue_source"] != queue_snapshot.name
+            or metadata["broker_source"] != broker_snapshot.name
+            or metadata["queue_sha256"] != _sha256(queue_snapshot)
+            or metadata["broker_sha256"] != _sha256(broker_snapshot)
+        ):
+            raise BackupError("Existing recovery pair does not match the snapshots")
+        if publication_verified and not metadata["publication_verified"]:
+            metadata["publication_verified"] = True
+            metadata["manifest_name"] = manifest_name
+            _write_atomic(final / "pair.json", (json.dumps(metadata, indent=2) + "\n").encode())
+        return final
+
+    staging = Path(tempfile.mkdtemp(prefix=".pair-staging-", dir=pair_root))
+    try:
+        archived_queue = staging / "queue.sqlite3"
+        archived_broker = staging / "broker.sqlite3"
+        for source, target in (
+            (queue_snapshot, archived_queue),
+            (broker_snapshot, archived_broker),
+        ):
+            shutil.copyfile(source, target)
+            os.chmod(target, 0o600)
+        metadata = {
+            "format_version": 1,
+            "queue_source": queue_snapshot.name,
+            "broker_source": broker_snapshot.name,
+            "queue_size_bytes": queue_snapshot.stat().st_size,
+            "broker_size_bytes": broker_snapshot.stat().st_size,
+            "queue_sha256": _sha256(queue_snapshot),
+            "broker_sha256": _sha256(broker_snapshot),
+            "publication_verified": publication_verified,
+            "manifest_name": manifest_name,
+        }
+        _write_atomic(staging / "pair.json", (json.dumps(metadata, indent=2) + "\n").encode())
+        for path in (archived_queue, archived_broker):
+            descriptor = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        directory_fd = os.open(staging, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        os.replace(staging, final)
+        directory_fd = os.open(pair_root, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        return final
+    except (OSError, sqlite3.Error):
+        raise BackupError("Recovery pair could not be archived safely") from None
+    finally:
+        if staging.exists() and not staging.is_symlink() and staging.parent.resolve() == pair_root:
+            shutil.rmtree(staging)
+
+
+def _preserve_previous_pair(backup_root: Path) -> Path | None:
+    """Keep a verifiable local pair before the worker prunes daily queue snapshots."""
+    root = backup_root.resolve(strict=True)
+    pair_root = root / RECOVERY_PAIRS_DIRECTORY
+    if pair_root.exists() and not pair_root.is_symlink():
+        valid_archives: list[Path] = []
+        for pair_dir in pair_root.iterdir():
+            if not pair_dir.name.startswith("pair-") or pair_dir.is_symlink():
+                continue
+            try:
+                _archive_pair_metadata(pair_dir, root)
+                valid_archives.append(pair_dir)
+            except BackupError:
+                continue
+        if valid_archives:
+            return max(valid_archives, key=lambda path: path.name)
+
+    for manifest_path in sorted(root.glob("manifest-*.json"), reverse=True):
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            continue
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), list):
+            continue
+        entries = manifest["files"]
+        queue_entry = next(
+            (
+                item
+                for item in entries
+                if isinstance(item, dict)
+                and item.get("category") == "queue"
+                and isinstance(item.get("remote_path"), str)
+                and item["remote_path"].startswith("queue/")
+                and item["remote_path"].endswith(".sqlite3")
+            ),
+            None,
+        )
+        broker_entry = next(
+            (
+                item
+                for item in entries
+                if isinstance(item, dict)
+                and item.get("category") == "broker"
+                and isinstance(item.get("remote_path"), str)
+                and item["remote_path"].startswith("broker/")
+                and item["remote_path"].endswith(".sqlite3")
+            ),
+            None,
+        )
+        if queue_entry is None or broker_entry is None:
+            continue
+        queue_name = Path(queue_entry["remote_path"]).name
+        broker_name = Path(broker_entry["remote_path"]).name
+        if queue_name != queue_entry["remote_path"].removeprefix("queue/") or broker_name != broker_entry[
+            "remote_path"
+        ].removeprefix("broker/"):
+            continue
+        queue_snapshot = root / queue_name
+        broker_snapshot = root / "broker" / broker_name
+        try:
+            queue_snapshot = _regular_file(queue_snapshot, root)
+            broker_snapshot = _regular_file(broker_snapshot, root)
+            if (
+                queue_snapshot.stat().st_size != queue_entry.get("size_bytes")
+                or _sha256(queue_snapshot) != queue_entry.get("sha256")
+                or broker_snapshot.stat().st_size != broker_entry.get("size_bytes")
+                or _sha256(broker_snapshot) != broker_entry.get("sha256")
+            ):
+                continue
+            return _archive_pair(
+                root,
+                queue_snapshot,
+                broker_snapshot,
+                publication_verified=False,
+                manifest_name=manifest_path.name,
+            )
+        except BackupError:
+            continue
+    return None
+
+
+def _prune_recovery_pairs(backup_root: Path) -> int:
+    """Prune only old, verified pair archives; unknown or unverified data stays put."""
+    root = backup_root.resolve(strict=True)
+    pair_root = root / RECOVERY_PAIRS_DIRECTORY
+    if not pair_root.exists() or pair_root.is_symlink():
+        return 0
+    verified: list[tuple[Path, dict[str, object]]] = []
+    all_valid: list[dict[str, object]] = []
+    for pair_dir in pair_root.iterdir():
+        if not pair_dir.name.startswith("pair-") or pair_dir.is_symlink():
+            continue
+        try:
+            metadata = _archive_pair_metadata(pair_dir, root)
+        except BackupError:
+            continue
+        all_valid.append(metadata)
+        if metadata["publication_verified"]:
+            verified.append((pair_dir, metadata))
+    verified.sort(key=lambda item: item[0].name, reverse=True)
+    stale = verified[RECOVERY_PAIRS_TO_KEEP:]
+    protected_broker_names = {
+        str(metadata["broker_source"])
+        for _, metadata in verified[:RECOVERY_PAIRS_TO_KEEP]
+    } | {
+        str(metadata["broker_source"])
+        for metadata in all_valid
+        if not metadata["publication_verified"]
+    }
+    pruned_broker = 0
+    for pair_dir, metadata in stale:
+        _archive_pair_metadata(pair_dir, root)
+        queue_source = root / str(metadata["queue_source"])
+        broker_source = root / "broker" / str(metadata["broker_source"])
+        # The worker owns queue snapshot retention. Remove a broker file only after
+        # its queue counterpart has already aged out and the verified pair archive
+        # is being retired as a complete unit.
+        if (
+            str(metadata["broker_source"]) not in protected_broker_names
+            and not queue_source.exists()
+            and not queue_source.is_symlink()
+            and broker_source.parent.resolve(strict=True) == (root / "broker").resolve(strict=True)
+            and broker_source.is_file()
+            and not broker_source.is_symlink()
+            and broker_source.stat().st_size == metadata["broker_size_bytes"]
+            and _sha256(broker_source) == metadata["broker_sha256"]
+        ):
+            broker_source.unlink()
+            pruned_broker += 1
+            directory_fd = os.open(broker_source.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        shutil.rmtree(pair_dir)
+        directory_fd = os.open(pair_root, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    return pruned_broker
+
+
 def publish_backups(
     backup_root: Path,
     destination: Destination,
@@ -367,11 +662,22 @@ def publish_backups(
         _stage_link(manifest_path, stage / "manifests" / manifest_path.name)
         destination.publish_and_verify(stage)
 
+    recovery_pair = _archive_pair(
+        backup_root,
+        queue_files[0],
+        broker_files[0],
+        publication_verified=True,
+        manifest_name=manifest_path.name,
+    )
+    pruned_broker_snapshots = _prune_recovery_pairs(backup_root)
+
     return {
         "manifest": manifest_path.name,
         "queue_files": len(queue_files),
         "broker_files": len(broker_files),
         "knowledge_files": len(knowledge_files),
+        "recovery_pair": recovery_pair.name,
+        "pruned_broker_snapshots": pruned_broker_snapshots,
         "verified": True,
     }
 
@@ -419,6 +725,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("provide --destination or KIBER_ANALYST_BACKUP_DESTINATION")
 
     try:
+        if args.backup_root.exists():
+            _preserve_previous_pair(args.backup_root.resolve(strict=True))
         queue_result = api_call("backup")
         backup_path = Path(queue_result["backup_path"]).resolve(strict=True)
         backup_root = args.backup_root.resolve(strict=True)

@@ -10,8 +10,13 @@ from pathlib import Path
 import pytest
 
 from kiber_analyst.backup import (
+    RECOVERY_PAIRS_TO_KEEP,
     BackupError,
     RcloneDestination,
+    _archive_pair,
+    _archive_pair_metadata,
+    _preserve_previous_pair,
+    _prune_recovery_pairs,
     _validate_backup_pair,
     _validate_remote_root,
     main,
@@ -32,6 +37,13 @@ class RecordingDestination:
             for path in source.rglob("*")
             if path.is_file()
         }
+
+
+class FailingDestination:
+    name = "test"
+
+    def publish_and_verify(self, _source: Path) -> None:
+        raise RuntimeError("synthetic destination failure")
 
 
 def _write(path: Path, value: bytes) -> None:
@@ -68,6 +80,14 @@ def _paired_snapshots(root: Path, *, job_ids=("job-1",), links=(("req-1", "job-1
     return queue, broker
 
 
+def _named_pair(root: Path, stamp: str, job_id: str) -> tuple[Path, Path]:
+    queue = root / f"{stamp}.sqlite3"
+    broker = root / "broker" / f"{stamp}-requests.sqlite3"
+    _queue_database(queue, (job_id,))
+    _broker_database(broker, ((f"req-{job_id}", job_id),))
+    return queue, broker
+
+
 def test_publish_requires_both_queue_and_knowledge(tmp_path: Path) -> None:
     root = tmp_path / "backups"
     root.mkdir()
@@ -101,8 +121,14 @@ def test_publish_writes_checksums_and_one_verified_manifest_tree(tmp_path: Path)
         "queue_files": 1,
         "broker_files": 1,
         "knowledge_files": 1,
+        "recovery_pair": "pair-daily-test",
+        "pruned_broker_snapshots": 0,
         "verified": True,
     }
+    archived_pair = root / "recovery-pairs" / "pair-daily-test"
+    assert _archive_pair_metadata(archived_pair, root)["publication_verified"] is True
+    assert not queue.samefile(archived_pair / "queue.sqlite3")
+    assert not broker.samefile(archived_pair / "broker.sqlite3")
     assert destination.files["queue/daily-test.sqlite3"] == queue.read_bytes()
     assert destination.files["broker/daily-test-requests.sqlite3"] == broker.read_bytes()
     assert destination.files["knowledge/knowledge-test.dump"] == b"knowledge snapshot"
@@ -183,6 +209,182 @@ def test_backup_verify_pair_cli_is_read_only_and_returns_safe_summary(tmp_path: 
         "queue_jobs": 1,
         "broker_job_links": 1,
     }
+
+
+def test_verify_pair_accepts_self_contained_wal_snapshots_in_read_only_directory(
+    tmp_path: Path,
+    capsys,
+) -> None:
+    root = tmp_path / "readonly"
+    root.mkdir()
+    (root / "broker").mkdir()
+    queue_source = tmp_path / "queue-source.sqlite3"
+    broker_source = tmp_path / "broker-source.sqlite3"
+    queue = root / "daily-wal.sqlite3"
+    broker = root / "broker" / "daily-wal-requests.sqlite3"
+
+    with sqlite3.connect(queue_source) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        db.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO jobs VALUES ('job-wal')")
+    with sqlite3.connect(broker_source) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        db.execute("CREATE TABLE requests (id TEXT PRIMARY KEY)")
+        db.execute("CREATE TABLE attempts (request_id TEXT, job_id TEXT)")
+        db.execute("INSERT INTO requests VALUES ('req-wal')")
+        db.execute("INSERT INTO attempts VALUES ('req-wal', 'job-wal')")
+    for source, target in ((queue_source, queue), (broker_source, broker)):
+        with sqlite3.connect(source) as source_db, sqlite3.connect(target) as target_db:
+            source_db.backup(target_db)
+        for suffix in ("-wal", "-shm"):
+            (Path(f"{target}{suffix}")).unlink(missing_ok=True)
+
+    queue.chmod(0o444)
+    broker.chmod(0o444)
+    (root / "broker").chmod(0o555)
+    root.chmod(0o555)
+    try:
+        assert main(["--verify-pair", str(queue), str(broker)]) == 0
+        assert json.loads(capsys.readouterr().out) == {
+            "status": "verified",
+            "queue_jobs": 1,
+            "broker_job_links": 1,
+        }
+    finally:
+        root.chmod(0o755)
+        (root / "broker").chmod(0o755)
+        queue.chmod(0o644)
+        broker.chmod(0o644)
+
+
+def test_publish_accepts_relative_snapshot_paths(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "backups"
+    queue, broker = _paired_snapshots(root)
+    _write(root / "knowledge" / "knowledge-test.dump", b"knowledge")
+    destination = RecordingDestination()
+    monkeypatch.chdir(root)
+
+    report = publish_backups(
+        root,
+        destination,
+        queue_snapshot=Path(queue.name),
+        broker_snapshot=Path("broker") / broker.name,
+    )
+
+    assert report["verified"] is True
+    assert destination.files["queue/daily-test.sqlite3"] == queue.read_bytes()
+
+
+def test_previous_manifest_pair_is_archived_before_queue_snapshot_pruning(tmp_path: Path) -> None:
+    root = tmp_path / "backups"
+    queue, broker = _paired_snapshots(root)
+    _write(root / "knowledge" / "knowledge-test.dump", b"knowledge")
+    with pytest.raises(RuntimeError, match="synthetic destination failure"):
+        publish_backups(root, FailingDestination(), queue_snapshot=queue, broker_snapshot=broker)
+
+    archived = _preserve_previous_pair(root)
+    assert archived == root / "recovery-pairs" / "pair-daily-test"
+    metadata = _archive_pair_metadata(archived, root)
+    assert metadata["publication_verified"] is False
+    queue.unlink()
+    broker.unlink()
+    assert _validate_backup_pair(archived / "queue.sqlite3", archived / "broker.sqlite3") == {
+        "queue_jobs": 1,
+        "broker_job_links": 1,
+    }
+
+
+def test_backup_command_preserves_previous_pair_before_worker_backup_api(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    root = tmp_path / "backups"
+    previous_queue, previous_broker = _paired_snapshots(root)
+    _write(root / "knowledge" / "knowledge-test.dump", b"knowledge")
+    with pytest.raises(RuntimeError, match="synthetic destination failure"):
+        publish_backups(
+            root,
+            FailingDestination(),
+            queue_snapshot=previous_queue,
+            broker_snapshot=previous_broker,
+        )
+
+    current_queue = root / "daily-new.sqlite3"
+    _queue_database(current_queue, ("job-new",))
+    broker_source = tmp_path / "live-requests.sqlite3"
+    _broker_database(broker_source, (("req-new", "job-new"),))
+
+    def fake_worker_api(operation: str) -> dict[str, str]:
+        assert operation == "backup"
+        archived = root / "recovery-pairs" / "pair-daily-test"
+        assert archived.is_dir()
+        previous_queue.unlink()
+        return {"backup_path": str(current_queue)}
+
+    destination = RecordingDestination()
+    monkeypatch.setattr("kiber_analyst.backup.api_call", fake_worker_api)
+    monkeypatch.setattr(
+        "kiber_analyst.backup.RcloneDestination",
+        lambda *_args, **_kwargs: destination,
+    )
+
+    assert main(
+        [
+            "--destination",
+            "archive:bucket/kiber-analyst",
+            "--backup-root",
+            str(root),
+            "--broker-database",
+            str(broker_source),
+            "--rclone-config",
+            str(tmp_path / "rclone.conf"),
+        ]
+    ) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["verified"] is True
+    assert _archive_pair_metadata(root / "recovery-pairs" / "pair-daily-test", root)[
+        "publication_verified"
+    ] is False
+    assert _archive_pair_metadata(root / "recovery-pairs" / "pair-daily-new", root)[
+        "publication_verified"
+    ] is True
+
+
+def test_verified_pair_retention_prunes_only_old_complete_pairs(tmp_path: Path) -> None:
+    root = tmp_path / "backups"
+    queue_paths: list[Path] = []
+    broker_paths: list[Path] = []
+    _write(root / "knowledge" / "knowledge-test.dump", b"knowledge")
+    unknown_dir = root / "recovery-pairs" / "pair-unknown"
+    unknown_dir.mkdir(parents=True)
+    (unknown_dir / "operator-data").write_text("preserve", encoding="utf-8")
+
+    for index in range(RECOVERY_PAIRS_TO_KEEP + 1):
+        stamp = f"daily-202611{index + 1:02d}T000000Z-{index:08x}"
+        queue, broker = _named_pair(root, stamp, f"job-{index}")
+        queue_paths.append(queue)
+        broker_paths.append(broker)
+        _archive_pair(
+            root,
+            queue,
+            broker,
+            publication_verified=True,
+            manifest_name=f"manifest-{index}.json",
+        )
+        if len(queue_paths) > RECOVERY_PAIRS_TO_KEEP:
+            queue_paths[-RECOVERY_PAIRS_TO_KEEP - 1].unlink()
+        _prune_recovery_pairs(root)
+
+    verified_pairs = [
+        path for path in (root / "recovery-pairs").iterdir()
+        if path.name.startswith("pair-daily-")
+    ]
+    assert len(verified_pairs) == RECOVERY_PAIRS_TO_KEEP
+    assert unknown_dir.exists()
+    assert len(list((root / "broker").glob("daily-*-requests.sqlite3"))) == RECOVERY_PAIRS_TO_KEEP
+    assert not broker_paths[0].exists()
+    assert all(path.exists() for path in broker_paths[1:])
 
 
 @pytest.mark.parametrize(
