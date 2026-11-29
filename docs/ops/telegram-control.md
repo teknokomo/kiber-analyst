@@ -120,6 +120,14 @@ argument vector as one JSON line on stdin, and invoke the helper. The helper
 validates the request again and calls the package control API directly; it does
 not accept environment overrides or arbitrary executable paths.
 
+Each helper process handles exactly one newline-terminated JSON request and
+returns after that first complete line; it does not wait for stdin EOF. Extra
+bytes present in the same read are rejected, but bytes delivered after the
+helper has returned are not guaranteed to be detected or consumed. They are
+never executed as a second operation because the helper is one-shot. The outer
+wrapper must send exactly one JSON line per helper invocation and must not rely
+on late extra input being rejected.
+
 The sudoers rule is scoped to the single helper (replace the virtual-environment
 prefix with the installation's absolute path and validate the result with
 `visudo -cf`):
