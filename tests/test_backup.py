@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import sqlite3
 import subprocess
 from datetime import datetime, timezone
@@ -23,6 +25,10 @@ from kiber_analyst.backup import (
     publish_backups,
     snapshot_broker_database,
 )
+from kiber_analyst.broker import Broker
+from kiber_analyst.gemini_quota import SCHEMA as GEMINI_QUOTA_SCHEMA
+from kiber_analyst.jobqueue import QUEUE_SCHEMA_V2, QUEUE_SCHEMA_V4, JobStore
+from kiber_analyst.jobqueue import SCHEMA as QUEUE_SCHEMA
 
 
 class RecordingDestination:
@@ -32,11 +38,11 @@ class RecordingDestination:
         self.files: dict[str, bytes] = {}
 
     def publish_and_verify(self, source: Path) -> None:
-        self.files = {
+        self.files.update({
             path.relative_to(source).as_posix(): path.read_bytes()
             for path in source.rglob("*")
             if path.is_file()
-        }
+        })
 
 
 class FailingDestination:
@@ -53,23 +59,132 @@ def _write(path: Path, value: bytes) -> None:
 
 def _queue_database(path: Path, job_ids: tuple[str, ...]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as db:
-        db.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY, idempotency_key TEXT)")
-        db.executemany("INSERT INTO jobs VALUES (?, ?)", [(job, None) for job in job_ids])
+    worker_root = path.parent / f".{path.stem}-worker-schema"
+    store = JobStore(worker_root, expected_uuid=None, require_mount=False)
+    store.initialize()
+    created = "2026-11-29T00:00:00+00:00"
+    with store.connect() as db:
+        for job_id in job_ids:
+            fingerprint = hashlib.sha256(job_id.encode()).hexdigest()
+            db.execute(
+                """INSERT INTO jobs (
+                    id,operation,command_json,fingerprint,idempotency_key,state,
+                    created_at,updated_at,deadline_at
+                ) VALUES (?,?,?,?,?,'done',?,?,?)""",
+                (
+                    job_id,
+                    "embed",
+                    "{}",
+                    fingerprint,
+                    f"test-{job_id}",
+                    created,
+                    created,
+                    "2026-11-30T00:00:00+00:00",
+                ),
+            )
+    target = sqlite3.connect(path)
+    source = sqlite3.connect(store.db_path)
+    try:
+        source.backup(target)
+    finally:
+        target.close()
+        source.close()
+
+    shutil.rmtree(worker_root)
 
 
-def _broker_database(path: Path, job_links: tuple[tuple[str, str], ...]) -> None:
+def _queue_database_version(path: Path, job_ids: tuple[str, ...], version: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(path) as db:
-        db.execute("CREATE TABLE requests (id TEXT PRIMARY KEY)")
-        db.execute(
-            "CREATE TABLE attempts (request_id TEXT REFERENCES requests(id), "
-            "attempt INTEGER, job_id TEXT NOT NULL UNIQUE, "
-            "PRIMARY KEY(request_id, attempt))"
+        db.executescript(QUEUE_SCHEMA + GEMINI_QUOTA_SCHEMA)
+        db.execute("PRAGMA user_version=1")
+        if version >= 2:
+            db.executescript(QUEUE_SCHEMA_V2)
+            db.execute("PRAGMA user_version=2")
+        if version >= 3:
+            db.execute(
+                "ALTER TABLE jobs ADD COLUMN schedule_owner TEXT NOT NULL DEFAULT 'provider' "
+                "CHECK(schedule_owner IN ('operator','provider'))"
+            )
+            db.execute("PRAGMA user_version=3")
+        if version >= 4:
+            db.executescript(QUEUE_SCHEMA_V4)
+            db.execute("PRAGMA user_version=4")
+        created = "2026-11-29T00:00:00+00:00"
+        for job_id in job_ids:
+            db.execute(
+                """INSERT INTO jobs (
+                    id,operation,command_json,fingerprint,idempotency_key,state,
+                    created_at,updated_at,deadline_at
+                ) VALUES (?,?,?,?,?,'done',?,?,?)""",
+                (
+                    job_id,
+                    "embed",
+                    "{}",
+                    hashlib.sha256(job_id.encode()).hexdigest(),
+                    f"test-{job_id}",
+                    created,
+                    created,
+                    "2026-11-30T00:00:00+00:00",
+                ),
+            )
+        db.execute(f"PRAGMA user_version={version}")
+
+
+def _broker_database(
+    path: Path,
+    job_links: tuple[tuple[str, str], ...],
+    *,
+    foreign_keys: bool = True,
+    orphan_request_ids: tuple[str, ...] = (),
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    broker_root = path.parent / f".{path.stem}-broker-schema"
+    (broker_root / "broker").mkdir(parents=True)
+    broker = Broker(broker_root, {})
+    if not foreign_keys:
+        broker.db.execute("PRAGMA foreign_keys=OFF")
+        broker.db.execute("ALTER TABLE attempts RENAME TO attempts_with_fk")
+        broker.db.execute(
+            """CREATE TABLE attempts (
+                request_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+                job_id TEXT NOT NULL UNIQUE, bound TEXT NOT NULL,
+                state TEXT NOT NULL DEFAULT 'queued', counts TEXT NOT NULL DEFAULT '{}',
+                error_code TEXT, checked TEXT, PRIMARY KEY(request_id,attempt)
+            )"""
         )
-        for request_id, job_id in job_links:
-            db.execute("INSERT INTO requests VALUES (?)", (request_id,))
-            db.execute("INSERT INTO attempts VALUES (?, 1, ?)", (request_id, job_id))
+        broker.db.execute("DROP TABLE attempts_with_fk")
+    orphan_set = set(orphan_request_ids)
+    for request_id, job_id in job_links:
+        if request_id not in orphan_set:
+            broker.db.execute(
+                """INSERT INTO requests (
+                    id,owner,source,fingerprint,operation,argv,created,updated
+                ) VALUES (?,?,?,?,?,?,?,?)""",
+                (
+                    request_id,
+                    "test-owner",
+                    f"source:{request_id}",
+                    hashlib.sha256(request_id.encode()).hexdigest(),
+                    "embed",
+                    "[]",
+                    "2026-11-29T00:00:00+00:00",
+                    "2026-11-29T00:00:00+00:00",
+                ),
+            )
+        broker.db.execute(
+            "INSERT INTO attempts(request_id,attempt,job_id,bound) VALUES(?,1,?,?)",
+            (request_id, job_id, "{}"),
+        )
+    broker.db.commit()
+    target = sqlite3.connect(path)
+    try:
+        broker.db.backup(target)
+    finally:
+        target.close()
+        broker.db.close()
+
+    shutil.rmtree(broker_root)
 
 
 def _paired_snapshots(root: Path, *, job_ids=("job-1",), links=(("req-1", "job-1"),)) -> tuple[Path, Path]:
@@ -86,6 +201,37 @@ def _named_pair(root: Path, stamp: str, job_id: str) -> tuple[Path, Path]:
     _queue_database(queue, (job_id,))
     _broker_database(broker, ((f"req-{job_id}", job_id),))
     return queue, broker
+
+
+def _pair_report(
+    job_count: int, link_count: int, queue_version: int = 4
+) -> dict[str, int | str]:
+    return {
+        "queue_jobs": job_count,
+        "broker_job_links": link_count,
+        "queue_schema_version": queue_version,
+        "broker_schema_contract": "requests-attempts-v1",
+    }
+
+
+def _manifest_entry(manifest: dict[str, object], category: str, local_name: str) -> dict[str, object]:
+    return next(
+        item
+        for item in manifest["files"]
+        if item["category"] == category and item.get("local_name") == local_name
+    )
+
+
+@pytest.mark.parametrize("version", [1, 2, 3, 4])
+def test_pair_validator_accepts_supported_application_queue_schemas(
+    tmp_path: Path, version: int
+) -> None:
+    queue = tmp_path / f"queue-v{version}.sqlite3"
+    broker = tmp_path / f"broker-v{version}.sqlite3"
+    _queue_database_version(queue, (f"job-v{version}",), version)
+    _broker_database(broker, ((f"req-v{version}", f"job-v{version}"),))
+
+    assert _validate_backup_pair(queue, broker) == _pair_report(1, 1, version)
 
 
 def test_publish_requires_both_queue_and_knowledge(tmp_path: Path) -> None:
@@ -116,8 +262,9 @@ def test_publish_writes_checksums_and_one_verified_manifest_tree(tmp_path: Path)
         now=datetime(2026, 11, 7, 12, 34, 56, tzinfo=timezone.utc),
     )
 
-    assert report == {
-        "manifest": "manifest-20261107T123456.000000Z.json",
+    assert report["manifest"].startswith("manifest-20261107T123456.000000Z-")
+    assert report | {"manifest": "manifest-20261107T123456.000000Z"} == {
+        "manifest": "manifest-20261107T123456.000000Z",
         "queue_files": 1,
         "broker_files": 1,
         "knowledge_files": 1,
@@ -131,31 +278,67 @@ def test_publish_writes_checksums_and_one_verified_manifest_tree(tmp_path: Path)
     assert _archive_pair_metadata(archived_pair, root)["publication_verified"] is True
     assert not queue.samefile(archived_pair / "queue.sqlite3")
     assert not broker.samefile(archived_pair / "broker.sqlite3")
-    assert destination.files["queue/daily-test.sqlite3"] == queue.read_bytes()
-    assert destination.files["broker/daily-test-requests.sqlite3"] == broker.read_bytes()
-    assert destination.files["knowledge/knowledge-test.dump"] == b"knowledge snapshot"
-    assert "queue/SHA256SUMS" in destination.files
-    assert "broker/SHA256SUMS" in destination.files
-    assert "knowledge/SHA256SUMS" in destination.files
     manifest = json.loads(destination.files[f"manifests/{report['manifest']}"])
     assert manifest["destination_backend"] == "test"
     objects = {entry["remote_path"]: entry for entry in manifest["files"]}
-    assert objects["queue/daily-test.sqlite3"]["sha256"] == hashlib.sha256(queue.read_bytes()).hexdigest()
-    assert objects["broker/daily-test-requests.sqlite3"]["sha256"] == hashlib.sha256(
+    queue_entry = _manifest_entry(manifest, "queue", queue.name)
+    broker_entry = _manifest_entry(manifest, "broker", broker.name)
+    knowledge_entry = _manifest_entry(manifest, "knowledge", "knowledge-test.dump")
+    assert objects[queue_entry["remote_path"]]["sha256"] == hashlib.sha256(queue.read_bytes()).hexdigest()
+    assert objects[broker_entry["remote_path"]]["sha256"] == hashlib.sha256(
         broker.read_bytes()
     ).hexdigest()
-    assert objects["knowledge/knowledge-test.dump"]["size_bytes"] == len(
-        b"knowledge snapshot"
-    )
+    assert objects[knowledge_entry["remote_path"]]["size_bytes"] == len(b"knowledge snapshot")
+    assert destination.files[queue_entry["remote_path"]] == queue.read_bytes()
+    assert destination.files[broker_entry["remote_path"]] == broker.read_bytes()
+    assert destination.files[knowledge_entry["remote_path"]] == b"knowledge snapshot"
+    for category in ("queue", "broker", "knowledge"):
+        sums = next(
+            item for item in manifest["files"]
+            if item["category"] == category and str(item["local_name"]).startswith("SHA256SUMS-")
+        )
+        content = destination.files[sums["remote_path"]].decode("utf-8")
+        assert content.endswith("\n")
+        expected, name = content.strip().split("  ", 1)
+        local_file = (root / category / name) if category != "queue" else (root / name)
+        assert name != "SHA256SUMS"
+        assert expected == hashlib.sha256(local_file.read_bytes()).hexdigest()
 
-    for checksum_path, file_path in (
-        (root / "SHA256SUMS", queue),
-        (root / "broker" / "SHA256SUMS", broker),
-        (root / "knowledge" / "SHA256SUMS", root / "knowledge" / "knowledge-test.dump"),
-    ):
-        expected, name = checksum_path.read_text(encoding="utf-8").strip().split("  ", 1)
-        assert name == file_path.name
-        assert expected == hashlib.sha256(file_path.read_bytes()).hexdigest()
+
+def test_republishing_preserves_each_manifest_and_checksum_generation(tmp_path: Path) -> None:
+    root = tmp_path / "backups"
+    queue, broker = _paired_snapshots(root)
+    _write(root / "knowledge" / "knowledge-test.dump", b"knowledge snapshot")
+    destination = RecordingDestination()
+    created = datetime(2026, 11, 29, 10, 0, tzinfo=timezone.utc)
+
+    first = publish_backups(
+        root, destination, queue_snapshot=queue, broker_snapshot=broker, now=created
+    )
+    first_manifest = destination.files[f"manifests/{first['manifest']}"]
+    first_doc = json.loads(first_manifest)
+    first_objects = {item["remote_path"]: item for item in first_doc["files"]}
+    first_sum_paths = {
+        item["remote_path"]
+        for item in first_doc["files"]
+        if str(item.get("local_name", "")).startswith("SHA256SUMS-")
+    }
+    first_sums_before = {path: destination.files[path] for path in first_sum_paths}
+
+    second = publish_backups(
+        root, destination, queue_snapshot=queue, broker_snapshot=broker, now=created
+    )
+    second_doc = json.loads(destination.files[f"manifests/{second['manifest']}"])
+
+    assert first["manifest"] != second["manifest"]
+    assert destination.files[f"manifests/{first['manifest']}"] == first_manifest
+    assert first_sums_before == {path: destination.files[path] for path in first_sum_paths}
+    assert set(first_objects).isdisjoint(item["remote_path"] for item in second_doc["files"])
+    for document in (first_doc, second_doc):
+        for item in document["files"]:
+            payload = destination.files[item["remote_path"]]
+            assert len(payload) == item["size_bytes"]
+            assert hashlib.sha256(payload).hexdigest() == item["sha256"]
 
 
 def test_backup_pair_rejects_broker_reference_missing_from_queue(tmp_path: Path) -> None:
@@ -168,6 +351,60 @@ def test_backup_pair_rejects_broker_reference_missing_from_queue(tmp_path: Path)
         publish_backups(root, destination, queue_snapshot=queue, broker_snapshot=broker)
 
     assert destination.files == {}
+
+
+def test_pair_validator_rejects_minimal_schemas_without_modifying_inputs(tmp_path: Path) -> None:
+    queue = tmp_path / "minimal-queue.sqlite3"
+    broker = tmp_path / "minimal-broker.sqlite3"
+    with sqlite3.connect(queue) as db:
+        db.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY)")
+        db.execute("PRAGMA user_version=4")
+    with sqlite3.connect(broker) as db:
+        db.execute("CREATE TABLE requests (id TEXT PRIMARY KEY)")
+        db.execute("CREATE TABLE attempts (request_id TEXT, attempt INTEGER, job_id TEXT)")
+    before = hashlib.sha256(queue.read_bytes()).hexdigest(), hashlib.sha256(broker.read_bytes()).hexdigest()
+
+    with pytest.raises(BackupError, match="schema is incomplete"):
+        _validate_backup_pair(queue, broker)
+
+    assert before == (
+        hashlib.sha256(queue.read_bytes()).hexdigest(),
+        hashlib.sha256(broker.read_bytes()).hexdigest(),
+    )
+
+
+def test_pair_validator_checks_orphans_without_declared_foreign_keys(tmp_path: Path) -> None:
+    queue = tmp_path / "queue.sqlite3"
+    broker = tmp_path / "broker.sqlite3"
+    _queue_database(queue, ("job-1",))
+    _broker_database(
+        broker,
+        (("orphan-request", "job-1"),),
+        foreign_keys=False,
+        orphan_request_ids=("orphan-request",),
+    )
+    with sqlite3.connect(broker) as db:
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+    before = hashlib.sha256(queue.read_bytes()).hexdigest(), hashlib.sha256(broker.read_bytes()).hexdigest()
+
+    with pytest.raises(BackupError, match="attempts for missing requests"):
+        _validate_backup_pair(queue, broker)
+
+    assert before == (
+        hashlib.sha256(queue.read_bytes()).hexdigest(),
+        hashlib.sha256(broker.read_bytes()).hexdigest(),
+    )
+
+
+def test_pair_validator_accepts_valid_links_without_foreign_key_declarations(
+    tmp_path: Path,
+) -> None:
+    queue = tmp_path / "queue.sqlite3"
+    broker = tmp_path / "broker.sqlite3"
+    _queue_database(queue, ("job-1",))
+    _broker_database(broker, (("req-1", "job-1"),), foreign_keys=False)
+
+    assert _validate_backup_pair(queue, broker) == _pair_report(1, 1)
 
 
 def test_broker_snapshot_rejects_dangling_link_without_leaving_a_candidate(tmp_path: Path) -> None:
@@ -193,12 +430,41 @@ def test_broker_snapshot_restores_and_preserves_request_job_links(tmp_path: Path
     snapshot = snapshot_broker_database(source, root, queue)
     assert snapshot.exists()
     assert snapshot.stat().st_mode & 0o777 == 0o600
-    assert _validate_backup_pair(queue, snapshot) == {"queue_jobs": 2, "broker_job_links": 2}
+    assert _validate_backup_pair(queue, snapshot) == _pair_report(2, 2)
 
     restored = tmp_path / "scratch-restored.sqlite3"
     with sqlite3.connect(f"file:{snapshot}?mode=ro", uri=True) as source_db, sqlite3.connect(restored) as target_db:
         source_db.backup(target_db)
-    assert _validate_backup_pair(queue, restored) == {"queue_jobs": 2, "broker_job_links": 2}
+    assert _validate_backup_pair(queue, restored) == _pair_report(2, 2)
+
+    scratch_root = tmp_path / "application-restore"
+    worker_root = scratch_root / "worker"
+    worker_root.mkdir(parents=True)
+    restored_queue = worker_root / "queue.db"
+    restored_broker = scratch_root / "broker" / "requests.sqlite3"
+    restored_broker.parent.mkdir(parents=True)
+    with sqlite3.connect(f"file:{queue}?mode=ro", uri=True) as source_db, sqlite3.connect(
+        restored_queue
+    ) as target_db:
+        source_db.backup(target_db)
+    with sqlite3.connect(f"file:{snapshot}?mode=ro", uri=True) as source_db, sqlite3.connect(
+        restored_broker
+    ) as target_db:
+        source_db.backup(target_db)
+
+    assert _validate_backup_pair(restored_queue, restored_broker) == _pair_report(2, 2)
+    worker = JobStore(worker_root, expected_uuid=None, require_mount=False)
+    worker.initialize()
+    with worker.connect() as db:
+        assert db.execute("SELECT count(*) FROM jobs").fetchone()[0] == 2
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    broker_app = Broker(scratch_root, {})
+    try:
+        assert broker_app.db.execute("SELECT count(*) FROM requests").fetchone()[0] == 2
+        assert broker_app.db.execute("SELECT count(*) FROM attempts").fetchone()[0] == 2
+        assert broker_app.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        broker_app.db.close()
 
 
 def test_backup_verify_pair_cli_is_read_only_and_returns_safe_summary(tmp_path: Path, capsys) -> None:
@@ -208,8 +474,7 @@ def test_backup_verify_pair_cli_is_read_only_and_returns_safe_summary(tmp_path: 
     assert main(["--verify-pair", str(queue), str(broker)]) == 0
     assert json.loads(capsys.readouterr().out) == {
         "status": "verified",
-        "queue_jobs": 1,
-        "broker_job_links": 1,
+        **_pair_report(1, 1),
     }
 
 
@@ -225,16 +490,12 @@ def test_verify_pair_accepts_self_contained_wal_snapshots_in_read_only_directory
     queue = root / "daily-wal.sqlite3"
     broker = root / "broker" / "daily-wal-requests.sqlite3"
 
+    _queue_database_version(queue_source, ("job-wal",), 4)
+    _broker_database(broker_source, (("req-wal", "job-wal"),))
     with sqlite3.connect(queue_source) as db:
         assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
-        db.execute("CREATE TABLE jobs (id TEXT PRIMARY KEY)")
-        db.execute("INSERT INTO jobs VALUES ('job-wal')")
     with sqlite3.connect(broker_source) as db:
         assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
-        db.execute("CREATE TABLE requests (id TEXT PRIMARY KEY)")
-        db.execute("CREATE TABLE attempts (request_id TEXT, job_id TEXT)")
-        db.execute("INSERT INTO requests VALUES ('req-wal')")
-        db.execute("INSERT INTO attempts VALUES ('req-wal', 'job-wal')")
     for source, target in ((queue_source, queue), (broker_source, broker)):
         with sqlite3.connect(source) as source_db, sqlite3.connect(target) as target_db:
             source_db.backup(target_db)
@@ -249,8 +510,7 @@ def test_verify_pair_accepts_self_contained_wal_snapshots_in_read_only_directory
         assert main(["--verify-pair", str(queue), str(broker)]) == 0
         assert json.loads(capsys.readouterr().out) == {
             "status": "verified",
-            "queue_jobs": 1,
-            "broker_job_links": 1,
+            **_pair_report(1, 1),
         }
     finally:
         root.chmod(0o755)
@@ -274,7 +534,9 @@ def test_publish_accepts_relative_snapshot_paths(tmp_path: Path, monkeypatch) ->
     )
 
     assert report["verified"] is True
-    assert destination.files["queue/daily-test.sqlite3"] == queue.read_bytes()
+    manifest = json.loads(destination.files[f"manifests/{report['manifest']}"])
+    queue_entry = _manifest_entry(manifest, "queue", queue.name)
+    assert destination.files[queue_entry["remote_path"]] == queue.read_bytes()
 
 
 def test_previous_manifest_pair_is_archived_before_queue_snapshot_pruning(tmp_path: Path) -> None:
@@ -290,10 +552,116 @@ def test_previous_manifest_pair_is_archived_before_queue_snapshot_pruning(tmp_pa
     assert metadata["publication_verified"] is False
     queue.unlink()
     broker.unlink()
-    assert _validate_backup_pair(archived / "queue.sqlite3", archived / "broker.sqlite3") == {
-        "queue_jobs": 1,
-        "broker_job_links": 1,
+    assert _validate_backup_pair(archived / "queue.sqlite3", archived / "broker.sqlite3") == _pair_report(
+        1, 1
+    )
+
+
+def test_preservation_reads_legacy_manifest_object_paths(tmp_path: Path) -> None:
+    root = tmp_path / "backups"
+    queue, broker = _named_pair(root, "daily-20261127T100000Z-00000001", "job-legacy")
+    entries = []
+    for category, path in (("queue", queue), ("broker", broker)):
+        entries.append(
+            {
+                "category": category,
+                "remote_path": f"{category}/{path.name}",
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "size_bytes": path.stat().st_size,
+            }
+        )
+    legacy_manifest = {
+        "format_version": 1,
+        "created_at": "2026-11-27T10:00:00+00:00",
+        "destination_backend": "legacy",
+        "files": entries,
     }
+    manifest_path = root / "manifest-20261127T100000Z.json"
+    _write(manifest_path, json.dumps(legacy_manifest).encode())
+
+    archived = _preserve_previous_pair(root)
+
+    assert archived == root / "recovery-pairs" / f"pair-{queue.stem}"
+    assert _archive_pair_metadata(archived, root)["manifest_name"] == manifest_path.name
+
+
+def test_failed_new_publication_preserves_freshest_pair_ahead_of_old_archive(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "backups"
+    old_queue, old_broker = _named_pair(
+        root, "daily-20261129T100000Z-ffffffff", "job-old"
+    )
+    old_archive = _archive_pair(
+        root,
+        old_queue,
+        old_broker,
+        publication_verified=True,
+        manifest_name="manifest-old.json",
+    )
+
+    fresh_queue, fresh_broker = _named_pair(
+        root, "daily-20261129T100000Z-00000002", "job-fresh"
+    )
+    freshest_ns = (old_archive / "pair.json").stat().st_mtime_ns + 1_000_000_000
+    os.utime(fresh_queue, ns=(freshest_ns, freshest_ns))
+    _write(root / "knowledge" / "knowledge-test.dump", b"knowledge")
+    with pytest.raises(RuntimeError, match="synthetic destination failure"):
+        publish_backups(
+            root,
+            FailingDestination(),
+            queue_snapshot=fresh_queue,
+            broker_snapshot=fresh_broker,
+            now=datetime(2026, 11, 29, 10, 1, tzinfo=timezone.utc),
+        )
+
+    fresh_archive = _preserve_previous_pair(root)
+
+    assert fresh_archive == root / "recovery-pairs" / f"pair-{fresh_queue.stem}"
+    assert old_archive.is_dir()
+    assert _archive_pair_metadata(fresh_archive, root)["queue_source"] == fresh_queue.name
+    fresh_queue.unlink()
+    fresh_broker.unlink()
+    assert _validate_backup_pair(
+        fresh_archive / "queue.sqlite3", fresh_archive / "broker.sqlite3"
+    ) == _pair_report(1, 1)
+    assert _validate_backup_pair(
+        old_archive / "queue.sqlite3", old_archive / "broker.sqlite3"
+    ) == _pair_report(1, 1)
+
+
+def test_preservation_stops_on_changed_existing_archive_without_replacing_it(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "backups"
+    queue, broker = _named_pair(root, "daily-20261129T100000Z-00000003", "job-original")
+    archive = _archive_pair(
+        root,
+        queue,
+        broker,
+        publication_verified=False,
+        manifest_name=None,
+    )
+    archive_before = {
+        path.relative_to(archive).as_posix(): path.read_bytes()
+        for path in archive.rglob("*")
+        if path.is_file()
+    }
+    _queue_database(queue, ("job-changed",))
+    _broker_database(broker, (("req-job-changed", "job-changed"),))
+    changed_queue_before = queue.read_bytes()
+    changed_broker_before = broker.read_bytes()
+
+    with pytest.raises(BackupError, match="does not match the snapshots"):
+        _preserve_previous_pair(root)
+
+    assert archive_before == {
+        path.relative_to(archive).as_posix(): path.read_bytes()
+        for path in archive.rglob("*")
+        if path.is_file()
+    }
+    assert queue.read_bytes() == changed_queue_before
+    assert broker.read_bytes() == changed_broker_before
 
 
 def test_backup_command_preserves_previous_pair_before_worker_backup_api(
@@ -408,10 +776,9 @@ def test_failed_publication_keeps_previous_pair_after_worker_rotation(
     metadata = _archive_pair_metadata(archived, root)
     assert metadata["publication_verified"] is False
     assert not previous_queue.exists()
-    assert _validate_backup_pair(archived / "queue.sqlite3", archived / "broker.sqlite3") == {
-        "queue_jobs": 1,
-        "broker_job_links": 1,
-    }
+    assert _validate_backup_pair(archived / "queue.sqlite3", archived / "broker.sqlite3") == _pair_report(
+        1, 1
+    )
 
 
 def test_verified_pair_retention_prunes_only_old_complete_pairs(tmp_path: Path) -> None:
@@ -462,7 +829,9 @@ def test_publish_stays_successful_if_local_recovery_archive_fails(tmp_path: Path
     monkeypatch.setattr("kiber_analyst.backup._archive_pair", fail_archive)
     report = publish_backups(root, destination, queue_snapshot=queue, broker_snapshot=broker)
 
-    assert destination.files["queue/daily-test.sqlite3"] == queue.read_bytes()
+    manifest = json.loads(destination.files[f"manifests/{report['manifest']}"])
+    queue_entry = _manifest_entry(manifest, "queue", queue.name)
+    assert destination.files[queue_entry["remote_path"]] == queue.read_bytes()
     assert report["verified"] is True
     assert report["local_recovery_status"] == "degraded"
     assert report["recovery_pair"] is None

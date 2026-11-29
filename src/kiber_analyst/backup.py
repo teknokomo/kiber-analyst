@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import uuid
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -120,6 +121,34 @@ def _write_atomic(path: Path, payload: bytes) -> None:
             pass
 
 
+def _write_immutable(path: Path, payload: bytes) -> None:
+    """Atomically create a new backup object without replacing an older object."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.tmp-", dir=path.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            raise BackupError("Immutable backup object already exists") from None
+        directory_fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    except OSError:
+        raise BackupError("Immutable backup object could not be created safely") from None
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def _regular_file(path: Path, root: Path) -> Path:
     try:
         resolved = path.resolve(strict=True)
@@ -147,8 +176,220 @@ def _sqlite_connection(path: Path, *, immutable_snapshot: bool = False) -> sqlit
         raise BackupError("SQLite backup input cannot be opened safely") from None
 
 
-def _validate_backup_pair(queue_path: Path, broker_path: Path) -> dict[str, int]:
-    """Verify SQLite integrity and every broker request-to-queue job reference."""
+def _table_names(connection: sqlite3.Connection) -> set[str]:
+    return {
+        row[0]
+        for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+
+
+def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
+    quoted = table.replace('"', '""')
+    return {row[1] for row in connection.execute(f'PRAGMA table_info("{quoted}")')}
+
+
+def _require_columns(
+    connection: sqlite3.Connection,
+    tables: set[str],
+    table: str,
+    required: set[str],
+    *,
+    label: str,
+) -> None:
+    if table not in tables or not required.issubset(_table_columns(connection, table)):
+        raise BackupError(f"{label} snapshot schema is incomplete or incompatible")
+
+
+def _has_unique_key(connection: sqlite3.Connection, table: str, columns: tuple[str, ...]) -> bool:
+    actual = _table_columns(connection, table)
+    if not set(columns).issubset(actual):
+        return False
+    quoted_table = table.replace('"', '""')
+    primary = sorted(
+        (row[5], row[1])
+        for row in connection.execute(f'PRAGMA table_info("{quoted_table}")')
+        if row[5]
+    )
+    if tuple(name for _, name in primary) == columns:
+        return True
+    for index in connection.execute(f'PRAGMA index_list("{quoted_table}")'):
+        if not index[2] or (len(index) > 4 and index[4]):
+            continue
+        quoted_index = index[1].replace('"', '""')
+        indexed = tuple(
+            row[2]
+            for row in connection.execute(f'PRAGMA index_info("{quoted_index}")')
+        )
+        if indexed == columns:
+            return True
+    return False
+
+
+def _require_unique_key(
+    connection: sqlite3.Connection,
+    table: str,
+    columns: tuple[str, ...],
+    *,
+    label: str,
+) -> None:
+    if not _has_unique_key(connection, table, columns):
+        raise BackupError(f"{label} snapshot schema is missing a required unique key")
+
+
+def _require_not_null(
+    connection: sqlite3.Connection,
+    table: str,
+    columns: set[str],
+    *,
+    label: str,
+) -> None:
+    quoted = table.replace('"', '""')
+    rows = connection.execute(f'PRAGMA table_info("{quoted}")').fetchall()
+    required = {row[1] for row in rows if row[3] or row[5]}
+    if not columns.issubset(required):
+        raise BackupError(f"{label} snapshot schema is missing required non-null fields")
+
+
+def _require_no_orphans(
+    connection: sqlite3.Connection,
+    source_table: str,
+    source_column: str,
+    target_table: str,
+    target_column: str,
+    *,
+    label: str,
+) -> int:
+    query = (
+        f'SELECT count(*) FROM "{source_table}" AS source '
+        f'LEFT JOIN "{target_table}" AS target '
+        f'ON target."{target_column}"=source."{source_column}" '
+        f'WHERE source."{source_column}" IS NOT NULL '
+        f'AND target."{target_column}" IS NULL'
+    )
+    if connection.execute(query).fetchone()[0]:
+        raise BackupError(f"{label} snapshot contains an orphaned application reference")
+    return connection.execute(
+        f'SELECT count(*) FROM "{source_table}" WHERE "{source_column}" IS NOT NULL'
+    ).fetchone()[0]
+
+
+_QUEUE_BASE_COLUMNS = {
+    "jobs": {
+        "id", "operation", "command_json", "fingerprint", "idempotency_key", "state",
+        "priority", "created_at", "updated_at", "deadline_at", "next_run_at",
+        "checkpoint_json", "progress_json", "diagnostic_json", "result_path",
+        "result_sha256", "delivered_at", "cancel_requested",
+    },
+    "job_items": {
+        "id", "job_id", "item_key", "fingerprint", "state", "checkpoint_json",
+        "artifact_path", "artifact_sha256", "updated_at",
+    },
+    "attempts": {
+        "id", "job_id", "item_id", "profile", "provider", "model", "started_at",
+        "finished_at", "http_code", "category", "retry_info_json", "quota_usage_json",
+        "outcome_uncertain", "status", "diagnostic",
+    },
+    "quota_buckets": {
+        "scope", "provider", "model", "metric", "window_name", "window_seconds",
+        "quota_limit", "used", "reserved", "available_at", "updated_at",
+    },
+    "quota_reservations": {
+        "id", "attempt_id", "job_id", "scope", "provider", "model", "metric",
+        "window_name", "window_seconds", "amount", "created_at", "state", "expires_at",
+    },
+    "routing_state": {
+        "pool_name", "cursor_index", "weighted_current_json", "disabled_profiles_json",
+        "cooldowns_json", "updated_at",
+    },
+    "job_events": {"seq", "job_id", "at", "kind", "details_json"},
+}
+
+_QUEUE_V2_COLUMNS = {
+    "interactive_requests": {
+        "id", "project_slug", "model", "query_sha256", "state", "created_at",
+        "updated_at", "finished_at", "diagnostic_json", "outcome_uncertain",
+    },
+    "interactive_attempts": {
+        "id", "request_id", "attempt_no", "profile", "provider", "model", "started_at",
+        "finished_at", "http_code", "category", "retry_after_seconds", "outcome_uncertain",
+        "status",
+    },
+    "quota_events": {
+        "id", "attempt_id", "request_id", "scope", "provider", "model", "metric",
+        "window_name", "window_seconds", "amount", "created_at", "state", "expires_at",
+    },
+}
+
+_BROKER_REQUIRED_COLUMNS = {
+    "requests": {
+        "id", "owner", "source", "fingerprint", "operation", "argv", "attempt", "created",
+        "updated", "state", "counts", "error_code",
+    },
+    "attempts": {
+        "request_id", "attempt", "job_id", "bound", "state", "counts", "error_code", "checked",
+    },
+}
+
+_QUEUE_REQUIRED_NOT_NULL = {
+    "jobs": {
+        "id", "operation", "command_json", "fingerprint", "idempotency_key", "state", "priority",
+        "created_at", "updated_at", "deadline_at", "checkpoint_json", "progress_json",
+        "diagnostic_json", "cancel_requested",
+    },
+    "job_items": {
+        "id", "job_id", "item_key", "fingerprint", "state", "checkpoint_json", "updated_at",
+    },
+    "attempts": {
+        "id", "job_id", "profile", "provider", "model", "started_at", "retry_info_json",
+        "quota_usage_json", "outcome_uncertain", "status",
+    },
+    "quota_buckets": {
+        "scope", "provider", "model", "metric", "window_name", "window_seconds", "used",
+        "reserved", "updated_at",
+    },
+    "quota_reservations": {
+        "id", "attempt_id", "job_id", "scope", "provider", "model", "metric", "window_name",
+        "window_seconds", "amount", "created_at", "state", "expires_at",
+    },
+    "routing_state": {
+        "pool_name", "cursor_index", "weighted_current_json", "disabled_profiles_json", "cooldowns_json",
+        "updated_at",
+    },
+    "job_events": {"at", "kind", "details_json"},
+}
+
+_QUEUE_V2_REQUIRED_NOT_NULL = {
+    "interactive_requests": {
+        "id", "project_slug", "model", "query_sha256", "state", "created_at", "updated_at",
+        "diagnostic_json", "outcome_uncertain",
+    },
+    "interactive_attempts": {
+        "id", "request_id", "attempt_no", "profile", "provider", "model", "started_at",
+        "outcome_uncertain", "status",
+    },
+    "quota_events": {
+        "id", "attempt_id", "request_id", "scope", "provider", "model", "metric", "window_name",
+        "window_seconds", "amount", "created_at", "state", "expires_at",
+    },
+}
+
+_BROKER_REQUIRED_NOT_NULL = {
+    "requests": {
+        "id", "owner", "source", "fingerprint", "operation", "argv", "attempt", "created", "updated",
+        "state", "counts",
+    },
+    "attempts": {"request_id", "attempt", "job_id", "bound", "state", "counts"},
+}
+
+
+def _validate_backup_pair(queue_path: Path, broker_path: Path) -> dict[str, int | str]:
+    """Validate supported application schemas and explicit queue/broker references.
+
+    SQLite integrity is necessary but does not establish application readiness.
+    The broker has no PRAGMA user_version; its accepted version is therefore a
+    structural contract for the current requests/attempts schema plus additive
+    tables that Broker.__init__ can create on startup.
+    """
     queue_path = Path(queue_path)
     broker_path = Path(broker_path)
     queue_db: sqlite3.Connection | None = None
@@ -165,44 +406,152 @@ def _validate_backup_pair(queue_path: Path, broker_path: Path) -> dict[str, int]
         if broker_db.execute("PRAGMA foreign_key_check").fetchone() is not None:
             raise BackupError("Broker snapshot contains broken foreign-key references")
 
-        queue_tables = {
-            row[0]
-            for row in queue_db.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        broker_tables = {
-            row[0]
-            for row in broker_db.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        }
-        if "jobs" not in queue_tables or "requests" not in broker_tables or "attempts" not in broker_tables:
-            raise BackupError("Queue or broker snapshot schema is incomplete")
-        queue_columns = {row[1] for row in queue_db.execute('PRAGMA table_info("jobs")')}
-        broker_columns = {row[1] for row in broker_db.execute('PRAGMA table_info("attempts")')}
-        if "id" not in queue_columns or not {"request_id", "job_id"}.issubset(broker_columns):
-            raise BackupError("Queue or broker snapshot schema is incompatible")
+        queue_tables = _table_names(queue_db)
+        broker_tables = _table_names(broker_db)
+        queue_version = int(queue_db.execute("PRAGMA user_version").fetchone()[0])
+        if queue_version not in {1, 2, 3, 4}:
+            raise BackupError("Queue snapshot schema version is unsupported")
+        for table, columns in _QUEUE_BASE_COLUMNS.items():
+            _require_columns(queue_db, queue_tables, table, columns, label="Queue")
+            _require_not_null(
+                queue_db, table, _QUEUE_REQUIRED_NOT_NULL[table], label="Queue"
+            )
+        if queue_version >= 2:
+            for table, columns in _QUEUE_V2_COLUMNS.items():
+                _require_columns(queue_db, queue_tables, table, columns, label="Queue")
+                _require_not_null(
+                    queue_db, table, _QUEUE_V2_REQUIRED_NOT_NULL[table], label="Queue"
+                )
+            if not queue_db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='view' AND name='quota_ledger'"
+            ).fetchone():
+                raise BackupError("Queue snapshot schema is incomplete or incompatible")
+            _require_unique_key(queue_db, "interactive_requests", ("id",), label="Queue")
+            _require_unique_key(queue_db, "interactive_attempts", ("id",), label="Queue")
+            _require_unique_key(
+                queue_db, "interactive_attempts", ("request_id", "attempt_no"), label="Queue"
+            )
+            _require_unique_key(queue_db, "quota_events", ("id",), label="Queue")
+        if queue_version >= 3:
+            _require_columns(
+                queue_db, queue_tables, "jobs", {"schedule_owner"}, label="Queue"
+            )
+        if queue_version >= 4:
+            _require_columns(
+                queue_db,
+                queue_tables,
+                "cancelled_idempotency_keys",
+                {"idempotency_key", "created_at"},
+                label="Queue",
+            )
+            _require_not_null(
+                queue_db,
+                "cancelled_idempotency_keys",
+                {"idempotency_key", "created_at"},
+                label="Queue",
+            )
+            _require_unique_key(
+                queue_db, "cancelled_idempotency_keys", ("idempotency_key",), label="Queue"
+            )
+        _require_unique_key(queue_db, "jobs", ("id",), label="Queue")
+        _require_unique_key(queue_db, "jobs", ("idempotency_key",), label="Queue")
+        _require_unique_key(queue_db, "job_items", ("id",), label="Queue")
+        _require_unique_key(queue_db, "job_items", ("job_id", "item_key"), label="Queue")
+        _require_unique_key(queue_db, "attempts", ("id",), label="Queue")
+        _require_unique_key(
+            queue_db,
+            "quota_buckets",
+            ("scope", "provider", "model", "metric", "window_name"),
+            label="Queue",
+        )
+        _require_unique_key(queue_db, "quota_reservations", ("id",), label="Queue")
+        _require_unique_key(queue_db, "routing_state", ("pool_name",), label="Queue")
+        _require_unique_key(queue_db, "job_events", ("seq",), label="Queue")
 
+        for table, columns in _BROKER_REQUIRED_COLUMNS.items():
+            _require_columns(broker_db, broker_tables, table, columns, label="Broker")
+            _require_not_null(
+                broker_db, table, _BROKER_REQUIRED_NOT_NULL[table], label="Broker"
+            )
+        _require_unique_key(broker_db, "requests", ("id",), label="Broker")
+        _require_unique_key(
+            broker_db,
+            "requests",
+            ("owner", "source", "fingerprint", "operation"),
+            label="Broker",
+        )
+        _require_unique_key(broker_db, "attempts", ("request_id", "attempt"), label="Broker")
+        _require_unique_key(broker_db, "attempts", ("job_id",), label="Broker")
+
+        # Validate application references explicitly. foreign_key_check is only an
+        # additional guard: it cannot detect an orphan when a legacy table lacks
+        # the corresponding FOREIGN KEY declaration.
+        _require_no_orphans(queue_db, "job_items", "job_id", "jobs", "id", label="Queue")
+        _require_no_orphans(queue_db, "attempts", "job_id", "jobs", "id", label="Queue")
+        _require_no_orphans(queue_db, "attempts", "item_id", "job_items", "id", label="Queue")
+        _require_no_orphans(
+            queue_db, "quota_reservations", "attempt_id", "attempts", "id", label="Queue"
+        )
+        _require_no_orphans(
+            queue_db, "quota_reservations", "job_id", "jobs", "id", label="Queue"
+        )
+        _require_no_orphans(queue_db, "job_events", "job_id", "jobs", "id", label="Queue")
+        if queue_version >= 2:
+            _require_no_orphans(
+                queue_db, "interactive_attempts", "request_id", "interactive_requests", "id",
+                label="Queue",
+            )
+            _require_no_orphans(
+                queue_db, "quota_events", "attempt_id", "interactive_attempts", "id", label="Queue"
+            )
+            _require_no_orphans(
+                queue_db, "quota_events", "request_id", "interactive_requests", "id", label="Queue"
+            )
+
+        request_ids = {row[0] for row in broker_db.execute("SELECT id FROM requests")}
         queue_ids = {row[0] for row in queue_db.execute("SELECT id FROM jobs")}
-        referenced_ids = {
-            row[0]
-            for row in broker_db.execute("SELECT job_id FROM attempts WHERE job_id IS NOT NULL")
-        }
+        attempt_rows = broker_db.execute(
+            "SELECT request_id,job_id FROM attempts"
+        ).fetchall()
+        orphan_requests = {row[0] for row in attempt_rows if row[0] not in request_ids}
+        if orphan_requests:
+            raise BackupError("Broker snapshot contains attempts for missing requests")
+        referenced_ids = {row[1] for row in attempt_rows if row[1] is not None}
+
         optional_references = (
+            ("embed_renewals", "request_id", "requests", "id"),
+            ("embed_renewals", "previous_request_id", "requests", "id"),
+            ("asr_request_meta", "request_id", "requests", "id"),
+            ("asr_operation_slots", "request_id", "requests", "id"),
+            ("project_search_scope", "request_id", "requests", "id"),
+            ("lifecycle_meta", "request_id", "requests", "id"),
+        )
+        for source_table, source_column, target_table, target_column in optional_references:
+            if source_table in broker_tables and source_column in _table_columns(broker_db, source_table):
+                _require_no_orphans(
+                    broker_db, source_table, source_column, target_table, target_column, label="Broker"
+                )
+        optional_job_references = (
             ("embed_renewals", "previous_job_id"),
             ("lifecycle_meta", "parent_job_id"),
         )
-        for table, column in optional_references:
-            if table in broker_tables:
-                columns = {row[1] for row in broker_db.execute(f'PRAGMA table_info("{table}")')}
-                if column in columns:
-                    referenced_ids.update(
-                        row[0]
-                        for row in broker_db.execute(
-                            f'SELECT "{column}" FROM "{table}" WHERE "{column}" IS NOT NULL'
-                        )
+        for table, column in optional_job_references:
+            if table in broker_tables and column in _table_columns(broker_db, table):
+                referenced_ids.update(
+                    row[0]
+                    for row in broker_db.execute(
+                        f'SELECT "{column}" FROM "{table}" WHERE "{column}" IS NOT NULL'
                     )
+                )
         missing = referenced_ids - queue_ids
         if missing:
             raise BackupError("Broker snapshot references jobs missing from the queue snapshot")
-        return {"queue_jobs": len(queue_ids), "broker_job_links": len(referenced_ids)}
+        return {
+            "queue_jobs": len(queue_ids),
+            "broker_job_links": len(referenced_ids),
+            "queue_schema_version": queue_version,
+            "broker_schema_contract": "requests-attempts-v1",
+        }
     except sqlite3.Error:
         raise BackupError("Queue and broker snapshots could not be validated") from None
     finally:
@@ -305,10 +654,10 @@ def _backup_files(
     return queue_files, broker_files, knowledge_files
 
 
-def _write_sha256sums(directory: Path, files: list[Path]) -> Path:
+def _write_sha256sums(directory: Path, files: list[Path], publication_id: str) -> Path:
     lines = [f"{_sha256(path)}  {path.name}" for path in files]
-    sums_path = directory / "SHA256SUMS"
-    _write_atomic(sums_path, ("\n".join(lines) + "\n").encode("utf-8"))
+    sums_path = directory / f"SHA256SUMS-{publication_id}.txt"
+    _write_immutable(sums_path, ("\n".join(lines) + "\n").encode("utf-8"))
     return sums_path
 
 
@@ -455,24 +804,23 @@ def _archive_pair(
             shutil.rmtree(staging)
 
 
-def _preserve_previous_pair(backup_root: Path) -> Path | None:
-    """Keep a verifiable local pair before the worker prunes daily queue snapshots."""
-    root = backup_root.resolve(strict=True)
-    pair_root = root / RECOVERY_PAIRS_DIRECTORY
-    if pair_root.exists() and not pair_root.is_symlink():
-        valid_archives: list[Path] = []
-        for pair_dir in pair_root.iterdir():
-            if not pair_dir.name.startswith("pair-") or pair_dir.is_symlink():
-                continue
-            try:
-                _archive_pair_metadata(pair_dir, root)
-                valid_archives.append(pair_dir)
-            except BackupError:
-                continue
-        if valid_archives:
-            return max(valid_archives, key=lambda path: path.name)
+def _snapshot_freshness_key(name: str, modified_ns: int) -> tuple[str, int, str]:
+    """Sort by snapshot timestamp, using file time to break same-second ties."""
+    match = re.fullmatch(
+        r"(?:daily|preupgrade)-([0-9]{8}T[0-9]{6}Z)-([A-Za-z0-9_.-]+)",
+        Path(name).stem,
+    )
+    if match:
+        return match.group(1), modified_ns, Path(name).stem
+    return "", modified_ns, Path(name).stem
 
-    for manifest_path in sorted(root.glob("manifest-*.json"), reverse=True):
+
+def _preserve_previous_pair(backup_root: Path) -> Path | None:
+    """Archive the freshest verifiable local pair before queue snapshot rotation."""
+    root = backup_root.resolve(strict=True)
+    candidates: list[tuple[tuple[str, int, str], int, str, Path, Path | None, str | None]] = []
+
+    for manifest_path in root.glob("manifest-*.json"):
         if manifest_path.is_symlink() or not manifest_path.is_file():
             continue
         try:
@@ -482,60 +830,134 @@ def _preserve_previous_pair(backup_root: Path) -> Path | None:
         if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), list):
             continue
         entries = manifest["files"]
-        queue_entry = next(
-            (
-                item
-                for item in entries
-                if isinstance(item, dict)
-                and item.get("category") == "queue"
-                and isinstance(item.get("remote_path"), str)
-                and item["remote_path"].startswith("queue/")
-                and item["remote_path"].endswith(".sqlite3")
-            ),
-            None,
-        )
-        broker_entry = next(
-            (
-                item
-                for item in entries
-                if isinstance(item, dict)
-                and item.get("category") == "broker"
-                and isinstance(item.get("remote_path"), str)
-                and item["remote_path"].startswith("broker/")
-                and item["remote_path"].endswith(".sqlite3")
-            ),
-            None,
-        )
+
+        def local_entry(category: str) -> tuple[dict[str, object], str] | None:
+            matches: list[tuple[dict[str, object], str]] = []
+            for item in entries:
+                if not isinstance(item, dict) or item.get("category") != category:
+                    continue
+                remote_path = item.get("remote_path")
+                if not isinstance(remote_path, str):
+                    continue
+                parts = PurePosixPath(remote_path).parts
+                if (
+                    len(parts) not in {2, 3}
+                    or parts[0] != category
+                    or any(part in {"", ".", ".."} for part in parts)
+                    or not parts[-1].endswith(".sqlite3")
+                ):
+                    continue
+                local_name = item.get("local_name", parts[-1])
+                if (
+                    not isinstance(local_name, str)
+                    or Path(local_name).name != local_name
+                    or local_name != parts[-1]
+                ):
+                    continue
+                if category == "queue" and not local_name.startswith(("daily-", "preupgrade-")):
+                    continue
+                matches.append((item, local_name))
+            return matches[0] if len(matches) == 1 else None
+
+        queue_entry = local_entry("queue")
+        broker_entry = local_entry("broker")
         if queue_entry is None or broker_entry is None:
             continue
-        queue_name = Path(queue_entry["remote_path"]).name
-        broker_name = Path(broker_entry["remote_path"]).name
-        if queue_name != queue_entry["remote_path"].removeprefix("queue/") or broker_name != broker_entry[
-            "remote_path"
-        ].removeprefix("broker/"):
-            continue
+        queue_file_entry, queue_name = queue_entry
+        broker_file_entry, broker_name = broker_entry
         queue_snapshot = root / queue_name
         broker_snapshot = root / "broker" / broker_name
         try:
             queue_snapshot = _regular_file(queue_snapshot, root)
             broker_snapshot = _regular_file(broker_snapshot, root)
             if (
-                queue_snapshot.stat().st_size != queue_entry.get("size_bytes")
-                or _sha256(queue_snapshot) != queue_entry.get("sha256")
-                or broker_snapshot.stat().st_size != broker_entry.get("size_bytes")
-                or _sha256(broker_snapshot) != broker_entry.get("sha256")
+                type(queue_file_entry.get("size_bytes")) is not int
+                or type(broker_file_entry.get("size_bytes")) is not int
+                or queue_snapshot.stat().st_size != queue_file_entry["size_bytes"]
+                or _sha256(queue_snapshot) != queue_file_entry.get("sha256")
+                or broker_snapshot.stat().st_size != broker_file_entry["size_bytes"]
+                or _sha256(broker_snapshot) != broker_file_entry.get("sha256")
             ):
                 continue
-            return _archive_pair(
-                root,
+            _validate_backup_pair(queue_snapshot, broker_snapshot)
+        except (BackupError, OSError, sqlite3.Error):
+            continue
+        candidates.append(
+            (
+                _snapshot_freshness_key(queue_name, queue_snapshot.stat().st_mtime_ns),
+                3,
+                queue_name,
                 queue_snapshot,
                 broker_snapshot,
-                publication_verified=False,
-                manifest_name=manifest_path.name,
+                manifest_path.name,
             )
-        except BackupError:
+        )
+
+    # A failure can happen after both snapshots exist but before manifest creation.
+    # Compare these complete raw pairs with manifest-backed copies by snapshot time.
+    for queue_snapshot in [*root.glob("daily-*.sqlite3"), *root.glob("preupgrade-*.sqlite3")]:
+        if queue_snapshot.is_symlink() or not queue_snapshot.is_file():
             continue
-    return None
+        broker_snapshot = root / "broker" / f"{queue_snapshot.stem}-requests.sqlite3"
+        try:
+            queue_snapshot = _regular_file(queue_snapshot, root)
+            broker_snapshot = _regular_file(broker_snapshot, root)
+            if broker_snapshot.parent != (root / "broker").resolve(strict=True):
+                continue
+            _validate_backup_pair(queue_snapshot, broker_snapshot)
+        except (BackupError, OSError, sqlite3.Error):
+            continue
+        candidates.append(
+            (
+                _snapshot_freshness_key(queue_snapshot.name, queue_snapshot.stat().st_mtime_ns),
+                2,
+                queue_snapshot.name,
+                queue_snapshot,
+                broker_snapshot,
+                None,
+            )
+        )
+
+    pair_root = root / RECOVERY_PAIRS_DIRECTORY
+    if pair_root.exists() and not pair_root.is_symlink():
+        for pair_dir in pair_root.iterdir():
+            if not pair_dir.name.startswith("pair-") or pair_dir.is_symlink():
+                continue
+            try:
+                metadata = _archive_pair_metadata(pair_dir, root)
+            except BackupError:
+                continue
+            candidates.append(
+                (
+                    _snapshot_freshness_key(
+                        str(metadata["queue_source"]),
+                        (pair_dir / "pair.json").stat().st_mtime_ns,
+                    ),
+                    1,
+                    pair_dir.name,
+                    pair_dir,
+                    None,
+                    None,
+                )
+            )
+
+    if not candidates:
+        return None
+    _freshness, _priority, _name, first, second, manifest_name = max(
+        candidates,
+        key=lambda candidate: (candidate[0], candidate[1], candidate[2]),
+    )
+    if second is None:
+        return first
+    # _archive_pair rechecks identity and bytes. A conflicting existing archive
+    # aborts the backup before worker rotation; no older pair masks the conflict.
+    return _archive_pair(
+        root,
+        first,
+        second,
+        publication_verified=False,
+        manifest_name=manifest_name,
+    )
 
 
 def _prune_recovery_pairs(backup_root: Path, *, warnings: list[str] | None = None) -> int:
@@ -619,16 +1041,17 @@ def publish_backups(
     queue_files, broker_files, knowledge_files = _backup_files(
         backup_root, queue_snapshot, broker_snapshot
     )
-    broker_dir = backup_root / "broker"
-    knowledge_dir = backup_root / "knowledge"
-    queue_sums = _write_sha256sums(backup_root, queue_files)
-    broker_sums = _write_sha256sums(broker_dir, broker_files)
-    knowledge_sums = _write_sha256sums(knowledge_dir, knowledge_files)
     created = now or datetime.now(timezone.utc)
     if created.tzinfo is None:
         raise BackupError("Manifest timestamp must include a timezone")
     stamp = created.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    manifest_path = backup_root / f"manifest-{stamp}.json"
+    publication_id = f"{stamp}-{uuid.uuid4().hex}"
+    broker_dir = backup_root / "broker"
+    knowledge_dir = backup_root / "knowledge"
+    queue_sums = _write_sha256sums(backup_root, queue_files, publication_id)
+    broker_sums = _write_sha256sums(broker_dir, broker_files, publication_id)
+    knowledge_sums = _write_sha256sums(knowledge_dir, knowledge_files, publication_id)
+    manifest_path = backup_root / f"manifest-{publication_id}.json"
     files: list[dict[str, object]] = []
     for category, paths, sums in (
         ("queue", queue_files, queue_sums),
@@ -636,11 +1059,12 @@ def publish_backups(
         ("knowledge", knowledge_files, knowledge_sums),
     ):
         for path in [*paths, sums]:
-            remote_path = f"{category}/{path.name}"
+            remote_path = f"{category}/{publication_id}/{path.name}"
             files.append(
                 {
                     "category": category,
                     "remote_path": remote_path,
+                    "local_name": path.name,
                     "sha256": _sha256(path),
                     "size_bytes": path.stat().st_size,
                 }
@@ -652,19 +1076,17 @@ def publish_backups(
         "files": files,
     }
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    _write_atomic(manifest_path, manifest_bytes)
+    _write_immutable(manifest_path, manifest_bytes)
 
     with tempfile.TemporaryDirectory(prefix=".publish-", dir=backup_root) as stage_name:
         stage = Path(stage_name)
-        for path in queue_files:
-            _stage_link(path, stage / "queue" / path.name)
-        _stage_link(queue_sums, stage / "queue" / "SHA256SUMS")
-        for path in broker_files:
-            _stage_link(path, stage / "broker" / path.name)
-        _stage_link(broker_sums, stage / "broker" / "SHA256SUMS")
-        for path in knowledge_files:
-            _stage_link(path, stage / "knowledge" / path.name)
-        _stage_link(knowledge_sums, stage / "knowledge" / "SHA256SUMS")
+        for category, paths in (
+            ("queue", [*queue_files, queue_sums]),
+            ("broker", [*broker_files, broker_sums]),
+            ("knowledge", [*knowledge_files, knowledge_sums]),
+        ):
+            for path in paths:
+                _stage_link(path, stage / category / publication_id / path.name)
         _stage_link(manifest_path, stage / "manifests" / manifest_path.name)
         destination.publish_and_verify(stage)
 
