@@ -351,6 +351,67 @@ def test_backup_command_preserves_previous_pair_before_worker_backup_api(
     ] is True
 
 
+def test_failed_publication_keeps_previous_pair_after_worker_rotation(
+    tmp_path: Path,
+    monkeypatch,
+    capsys,
+) -> None:
+    root = tmp_path / "backups"
+    previous_queue, previous_broker = _paired_snapshots(root)
+    _write(root / "knowledge" / "knowledge-test.dump", b"knowledge")
+    with pytest.raises(RuntimeError, match="synthetic destination failure"):
+        publish_backups(
+            root,
+            FailingDestination(),
+            queue_snapshot=previous_queue,
+            broker_snapshot=previous_broker,
+        )
+
+    current_queue = root / "daily-new.sqlite3"
+    _queue_database(current_queue, ("job-new",))
+    broker_source = tmp_path / "live-requests.sqlite3"
+    _broker_database(broker_source, (("req-new", "job-new"),))
+
+    def fake_worker_api(operation: str) -> dict[str, str]:
+        assert operation == "backup"
+        archived = root / "recovery-pairs" / "pair-daily-test"
+        assert archived.is_dir()
+        previous_queue.unlink()
+        return {"backup_path": str(current_queue)}
+
+    monkeypatch.setattr("kiber_analyst.backup.api_call", fake_worker_api)
+    monkeypatch.setattr(
+        "kiber_analyst.backup.RcloneDestination",
+        lambda *_args, **_kwargs: FailingDestination(),
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        main(
+            [
+                "--destination",
+                "archive:bucket/kiber-analyst",
+                "--backup-root",
+                str(root),
+                "--broker-database",
+                str(broker_source),
+                "--rclone-config",
+                str(tmp_path / "rclone.conf"),
+            ]
+        )
+
+    assert exc_info.value.code == 1
+    assert "RuntimeError" in capsys.readouterr().err
+    archived = root / "recovery-pairs" / "pair-daily-test"
+    assert archived.is_dir()
+    metadata = _archive_pair_metadata(archived, root)
+    assert metadata["publication_verified"] is False
+    assert not previous_queue.exists()
+    assert _validate_backup_pair(archived / "queue.sqlite3", archived / "broker.sqlite3") == {
+        "queue_jobs": 1,
+        "broker_job_links": 1,
+    }
+
+
 def test_verified_pair_retention_prunes_only_old_complete_pairs(tmp_path: Path) -> None:
     root = tmp_path / "backups"
     queue_paths: list[Path] = []
