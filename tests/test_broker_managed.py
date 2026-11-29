@@ -148,6 +148,23 @@ def test_project_list_is_filtered_and_create_is_idempotent(control):
         app.handle("client", "project-create", "foreign", "Foreign")
 
 
+def test_created_project_is_granted_without_operator_policy_update(control):
+    app, projects, _jobs, _submitted, _api_calls = control
+    projects["foreign"] = {"slug": "foreign", "title": "Foreign"}
+
+    created = app.handle("client", "project-create", "owner-project", "Owner project")
+
+    assert created["created"] is True
+    assert app._project_granted("client", "owner-project") is True
+    assert {item["slug"] for item in app.project_list("client")["projects"]} == {
+        PROJECT, "owner-project",
+    }
+    registered = app.handle("client", "source-add", GITHUB_SOURCE, "owner-project")
+    assert registered["registered"] is True
+    with pytest.raises(broker.Refused, match="PROJECT_NOT_ALLOWED"):
+        app.handle("client", "source-add", GITHUB_SOURCE, "foreign")
+
+
 def test_sources_are_project_scoped_and_external_registration_is_idempotent(control):
     app, _projects, _jobs, _submitted, _api_calls = control
     with pytest.raises(broker.Refused, match="PROJECT_NOT_ALLOWED"):
