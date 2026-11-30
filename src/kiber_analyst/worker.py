@@ -25,6 +25,7 @@ from typing import Any
 
 from kiber_analyst.config_paths import config_path
 from kiber_analyst.embedding_contract import DIMENSIONS, MODEL, MODEL_KEY
+from kiber_analyst.errors import SAFE_JOB_ERROR_CODES
 from kiber_analyst.jobapi import (
     MAX_REQUEST_BYTES,
     MAX_RESPONSE_BYTES,
@@ -899,9 +900,13 @@ class JobWorker:
                     time.sleep(min(2 ** (attempt-1),4))
                     self.store.update_item(item["id"],"running",checkpoint={"attempt":attempt+1})
                     continue
-                self.store.update_item(item["id"],"failed",checkpoint={
-                    "attempt":attempt,"error_type":type(exc).__name__,
-                })
+                safe_code = getattr(exc, "code", None)
+                checkpoint = {"attempt": attempt, "error_type": type(exc).__name__}
+                if safe_code in SAFE_JOB_ERROR_CODES:
+                    checkpoint["error_code"] = safe_code
+                self.store.update_item(item["id"], "failed", checkpoint=checkpoint)
+                if safe_code in SAFE_JOB_ERROR_CODES:
+                    raise
                 raise JobsError(f"Telegram ingestion failed ({type(exc).__name__})") from exc
             self.store.update_item(item["id"],"done",checkpoint={
                 "attempts":attempt,
@@ -1190,6 +1195,9 @@ class JobWorker:
             )
             category = "transient_database_error" if temporary_database_error else "worker_error"
             error_detail = {"category": category, "type": type(exc).__name__}
+            public_code = getattr(exc, "code", None)
+            if public_code in SAFE_JOB_ERROR_CODES:
+                error_detail["code"] = public_code
             connector_code = getattr(exc, "code", None)
             if job.operation == "external_ingest" and isinstance(
                 connector_code, str

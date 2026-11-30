@@ -33,6 +33,12 @@ class TelegramScopeConflict(LoadError):
     """A Telegram group/topic scope would overlap existing imported data."""
 
 
+class TelegramServiceEventScopeConflict(TelegramScopeConflict):
+    """An existing service event is already assigned to a different topic."""
+
+    code = "TELEGRAM_SERVICE_EVENT_SCOPE_CONFLICT"
+
+
 def document_title_for(topic_id: str | None, topic_title: str | None) -> str | None:
     return topic_title if topic_id is not None else NO_TOPIC_TITLE
 
@@ -89,6 +95,8 @@ def _connect(config: dict[str, str]) -> Any:
 def _safe_error(exc: Exception, config: dict[str, str] | None) -> str:
     if isinstance(exc, TelegramProjectConflict):
         return "TELEGRAM_PROJECT_CONFLICT"
+    if isinstance(exc, TelegramServiceEventScopeConflict):
+        return exc.code
     if isinstance(exc, TelegramScopeConflict):
         return "TELEGRAM_SCOPE_CONFLICT"
     state = getattr(exc, "sqlstate", None)
@@ -507,7 +515,9 @@ def _upsert_service_event(
         )
         old_topic = cursor.fetchone()
         if old_topic is not None and str(old_topic[0]) != topic_id:
-            raise TelegramScopeConflict("Telegram service event identity changed topic scope")
+            raise TelegramServiceEventScopeConflict(
+                "Telegram service event identity changed topic scope"
+            )
         if str(old_snapshot) == snapshot_id and old_sha == event_sha256 and old_provenance == provenance:
             return "skipped"
         cursor.execute(
@@ -1052,6 +1062,8 @@ def load_job(
             "error": safe_error,
         }
         write_json_atomic(paths["manifest"], manifest)
+        if isinstance(exc, TelegramServiceEventScopeConflict):
+            raise TelegramServiceEventScopeConflict(safe_error) from exc
         raise LoadError(safe_error) from exc
 
     result = {

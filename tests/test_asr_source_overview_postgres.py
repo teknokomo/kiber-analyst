@@ -24,6 +24,13 @@ def _connect(credentials: dict[str, str]):
     return connect_validated_postgres(credentials, psycopg.connect)
 
 
+def _use_disposable_asr_database(monkeypatch: pytest.MonkeyPatch, credentials: dict[str, str]) -> None:
+    from kiber_analyst import asr_embed
+
+    monkeypatch.setattr(asr_embed, '_required_env', lambda _path: credentials)
+    monkeypatch.setattr(asr_embed, '_connect', lambda _config: _connect(credentials))
+
+
 def test_asr_overview_counts_current_model_vectors_read_only(
     disposable_postgres_credentials: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
@@ -154,11 +161,13 @@ def test_asr_overview_counts_current_model_vectors_read_only(
 
 def test_asr_embed_retry_reuses_model_scoped_checkpoint_without_resending_vectors(
     disposable_postgres_credentials: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
 ):
     from kiber_analyst.asr_embed import _scope_key, embed_asr
     from kiber_analyst.embedding_contract import DIMENSIONS, MODEL_KEY
 
     assert TEST_ENV is not None
+    _use_disposable_asr_database(monkeypatch, disposable_postgres_credentials)
     project = f'asr-embed-retry-{uuid.uuid4().hex[:12]}'
     chat_id = f'-100{uuid.uuid4().int % 10**12 + 1}'
     source_id = f'telegram:{chat_id}:topic:17'
@@ -376,10 +385,12 @@ def test_asr_overview_uses_one_repeatable_read_snapshot(
 
 def test_asr_embedding_scope_separates_chats_with_same_topic_id(
     disposable_postgres_credentials: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
 ):
     from kiber_analyst.asr_embed import embed_asr
 
     assert TEST_ENV is not None
+    _use_disposable_asr_database(monkeypatch, disposable_postgres_credentials)
     project = f'asr-chat-scope-{uuid.uuid4().hex[:12]}'
     chats = ['-100' + str(uuid.uuid4().int % 10**12 + 1),
              '-200' + str(uuid.uuid4().int % 10**12 + 1)]
@@ -448,3 +459,169 @@ def test_asr_embedding_scope_separates_chats_with_same_topic_id(
             )
             assert result['inserted'] == 1
             assert calls[before:] == [f'{scope_name} transcript from chat {chat_index}']
+
+
+def test_partial_asr_embeddings_only_ready_segments_and_resume_idempotently(
+    disposable_postgres_credentials: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from kiber_analyst import asr_embed, load
+    from kiber_analyst.asr_embed import ASREmbedError, embed_asr
+    from kiber_analyst.asr_source_overview import asr_source_overview
+    from kiber_analyst.embedding_contract import DIMENSIONS, MODEL_KEY
+
+    assert TEST_ENV is not None
+    monkeypatch.setattr(load, 'ENV_PATH', Path(TEST_ENV))
+    _use_disposable_asr_database(monkeypatch, disposable_postgres_credentials)
+    project = f'asr-partial-embed-{uuid.uuid4().hex[:12]}'
+    chat_id = f'-100{uuid.uuid4().int % 10**12 + 1}'
+    source_id = f'telegram:{chat_id}:topic:17'
+    external_refs = [f'tg:{chat_id}:{900 + index}' for index in range(3)]
+    with _connect(disposable_postgres_credentials) as conn, conn.transaction():
+        project_id = conn.execute(
+            'INSERT INTO projects(slug,title) VALUES(%s,%s) RETURNING id',
+            (project, 'Synthetic partial ASR embedding'),
+        ).fetchone()[0]
+        source_db_id = conn.execute(
+            "INSERT INTO sources(project_id,kind,external_id) "
+            "VALUES(%s,'telegram',%s) RETURNING id",
+            (project_id, chat_id),
+        ).fetchone()[0]
+        document_id = conn.execute(
+            "INSERT INTO documents(source_id,doc_type,meta) "
+            "VALUES(%s,'export',%s::jsonb) RETURNING id",
+            (source_db_id, json.dumps({'export_scope': 'topic', 'topic_id': 17})),
+        ).fetchone()[0]
+        for index, external_ref in enumerate(external_refs):
+            conn.execute(
+                'INSERT INTO segments(document_id,seq,text,external_ref,meta) '
+                'VALUES(%s,%s,%s,%s,%s::jsonb)',
+                (document_id, index + 1, f'audio message {index}', external_ref,
+                 json.dumps({'topic_id': 17, 'media_type': 'voice_message',
+                             'media_path': f'media/{900 + index}/voice.ogg',
+                             'media_export': {'size': 4096}})),
+            )
+        pilot_run_id = conn.execute(
+            "INSERT INTO asr_runs(project_id,run_key,provider,model,language,status,finished_at) "
+            "VALUES(%s,%s,'groq','whisper-large-v3-turbo','ru','done',now()) RETURNING id",
+            (project_id, f'pilot-{uuid.uuid4().hex}'),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO asr_results(run_id,external_ref,audio_sha256,status,text) "
+            "VALUES(%s,%s,%s,'complete','pilot transcript')",
+            (pilot_run_id, external_refs[0], 'a' * 64),
+        )
+        pilot_segment_ids = []
+        pilot_texts = [f'pilot transcript segment {index}' for index in range(120)]
+        pilot_texts[20] = '   '
+        pilot_texts[55] = '\t\n'
+        pilot_texts[91] = '\n'
+        for index, text in enumerate(pilot_texts):
+            pilot_segment_ids.append(conn.execute(
+                'INSERT INTO asr_segments(run_id,external_ref,segment_no,start_ms,end_ms,text) '
+                'VALUES(%s,%s,%s,%s,%s,%s) RETURNING id',
+                (pilot_run_id, external_refs[0], index, index * 100, index * 100 + 100, text),
+            ).fetchone()[0])
+
+    overview = asr_source_overview(source_id, project)
+    assert (overview['files_total'], overview['files_done'], overview['files_pending']) == (3, 1, 2)
+    assert (overview['segments'], overview['empty']) == (120, 3)
+    assert (overview['embedding_segments_total'], overview['embedding_segments_pending']) == (117, 117)
+
+    # Keep the test isolated while making the embedding function use the same
+    # guarded disposable connection path as the rest of this integration suite.
+    provider_inputs: list[str] = []
+    calls = 0
+
+    def fail_after_one_batch(texts: list[str]):
+        nonlocal calls
+        calls += 1
+        provider_inputs.extend(texts)
+        if calls == 2:
+            raise ASREmbedError('synthetic partial provider failure')
+        return [[0.0] * DIMENSIONS for _ in texts], len(texts)
+
+    with pytest.raises(ASREmbedError, match='synthetic partial provider failure'):
+        embed_asr(
+            project=project, all_runs=True, source_id=source_id,
+            env_path=Path(TEST_ENV), embedding_call=fail_after_one_batch,
+        )
+    assert calls == 2
+    assert len(provider_inputs) == 117
+    assert set(provider_inputs) == {text for text in pilot_texts if text.strip()}
+
+    with _connect(disposable_postgres_credentials) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM embeddings WHERE project_id=%s "
+            "AND owner_table='asr_segments' AND model=%s",
+            (project_id, MODEL_KEY),
+        ).fetchone()[0] == asr_embed.BATCH_SIZE
+        assert conn.execute(
+            "SELECT count(*) FROM embeddings WHERE owner_table='asr_segments' "
+            "AND owner_id = ANY(%s)",
+            ([str(pilot_segment_ids[index]) for index, text in enumerate(pilot_texts)
+              if not text.strip()],),
+        ).fetchone()[0] == 0
+
+    retry_inputs: list[str] = []
+
+    def retry_embedding(texts: list[str]):
+        retry_inputs.extend(texts)
+        return [[0.0] * DIMENSIONS for _ in texts], len(texts)
+
+    retried = embed_asr(
+        project=project, all_runs=True, source_id=source_id,
+        env_path=Path(TEST_ENV), embedding_call=retry_embedding,
+    )
+    assert retried['selected'] == 117 - asr_embed.BATCH_SIZE
+    assert retried['inserted'] == 117
+    assert retried['skipped_existing'] == asr_embed.BATCH_SIZE
+    assert retried['skipped_empty'] == 3
+    assert len(retry_inputs) == 117 - asr_embed.BATCH_SIZE
+    with _connect(disposable_postgres_credentials) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM embeddings WHERE project_id=%s "
+            "AND owner_table='asr_segments' AND model=%s",
+            (project_id, MODEL_KEY),
+        ).fetchone()[0] == 117
+
+    # Completing ASR for the other two files creates a new embedding backlog;
+    # the already-indexed pilot segments remain untouched and are not resent.
+    with _connect(disposable_postgres_credentials) as conn, conn.transaction():
+        for index, external_ref in enumerate(external_refs[1:], start=1):
+            conn.execute(
+                "INSERT INTO asr_results(run_id,external_ref,audio_sha256,status,text) "
+                "VALUES(%s,%s,%s,'complete',%s)",
+                (pilot_run_id, external_ref, f'{index + 1:x}' * 64, f'transcript {index}'),
+            )
+            for segment_no, text in enumerate((f'new file {index} transcript', '  ')):
+                conn.execute(
+                    'INSERT INTO asr_segments(run_id,external_ref,segment_no,start_ms,end_ms,text) '
+                    'VALUES(%s,%s,%s,%s,%s,%s)',
+                    (pilot_run_id, external_ref, segment_no, segment_no * 100,
+                     segment_no * 100 + 100, text),
+                )
+
+    finished = asr_source_overview(source_id, project)
+    assert (finished['files_done'], finished['files_pending']) == (3, 0)
+    assert (finished['embedding_segments_done'], finished['embedding_segments_pending']) == (117, 2)
+    later_inputs: list[str] = []
+    later = embed_asr(
+        project=project, all_runs=True, source_id=source_id, env_path=Path(TEST_ENV),
+        embedding_call=lambda texts: (
+            later_inputs.extend(texts) or [[0.0] * DIMENSIONS for _ in texts], len(texts),
+        ),
+    )
+    assert later['selected'] == later['inserted'] == 2
+    assert set(later_inputs) == {'new file 1 transcript', 'new file 2 transcript'}
+    repeated = embed_asr(
+        project=project, all_runs=True, source_id=source_id, env_path=Path(TEST_ENV),
+        embedding_call=lambda texts: pytest.fail(f'unexpected provider call for {len(texts)} items'),
+    )
+    assert repeated['selected'] == 0
+    with _connect(disposable_postgres_credentials) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM embeddings WHERE project_id=%s "
+            "AND owner_table='asr_segments' AND model=%s",
+            (project_id, MODEL_KEY),
+        ).fetchone()[0] == 119

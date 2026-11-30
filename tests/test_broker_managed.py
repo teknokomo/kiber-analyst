@@ -367,6 +367,36 @@ def test_telegram_prepared_export_has_hash_checked_dry_run_and_ingest(control, t
             for path in export_dir.iterdir() if path.is_file()} == before
 
 
+@pytest.mark.parametrize(
+    ("worker_code", "expected_code"),
+    [
+        ("TELEGRAM_SERVICE_EVENT_SCOPE_CONFLICT", "TELEGRAM_SERVICE_EVENT_SCOPE_CONFLICT"),
+        ("private/path/raw-message", "JOB_FAILED"),
+    ],
+)
+def test_telegram_ingest_status_exposes_only_allowlisted_worker_error_code(
+    control, tmp_path, worker_code, expected_code,
+):
+    app, _projects, jobs, _submitted, _api_calls = control
+    _telegram_export(tmp_path)
+    app.handle("client", "source-add", TELEGRAM_SOURCE, PROJECT)
+    request = app.handle("client", "ingest-dry-run", TELEGRAM_SOURCE, PROJECT)
+    jobs[request["job_id"]].update(
+        state="failed",
+        result={"status": "failed", "error": {
+            "category": "worker_error", "type": "LoadError",
+            "code": worker_code,
+            "message": "private path and database details",
+        }},
+    )
+
+    status = app.handle("client", "job-status", request["request_id"])
+
+    assert status["error_code"] == expected_code
+    assert status["last_error_code"] == expected_code
+    assert "private path" not in json.dumps(status)
+
+
 def test_large_telegram_media_is_registered_staged_and_ingest_ready(control, tmp_path):
     app, _projects, _jobs, submitted, _api_calls = control
     export_dir = _telegram_export(tmp_path)

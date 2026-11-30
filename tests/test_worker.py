@@ -131,6 +131,48 @@ def test_root_control_does_not_require_media_account_lookup(tmp_path: Path, monk
         worker.handle(1001, {"action": "project-catalog", "mode": "list"})
 
 
+def test_telegram_service_event_scope_code_survives_worker_failure_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kiber_analyst.load import TelegramServiceEventScopeConflict
+
+    store = JobStore(tmp_path / "queue", require_mount=False)
+    store.initialize()
+    source_dir = tmp_path / "source"
+    source_dir.mkdir(mode=0o700)
+    job, _created = store.create_job(
+        operation="telegram_ingest",
+        command={"params": {
+            "job_dir": str(source_dir), "project": "sample-project", "dry_run": True,
+            "import_key": "a" * 64, "messages_sha256": "b" * 64,
+            "services_sha256": "c" * 64,
+        }},
+        fingerprint="d" * 64,
+        idempotency_key="telegram-scope-diagnostic",
+    )
+    claimed = store.claim()
+    assert claimed and claimed.id == job.id
+    worker = JobWorker(store=store, pools={})
+
+    def fail_with_scope_conflict(*_args, **_kwargs):
+        raise TelegramServiceEventScopeConflict("private database details")
+
+    monkeypatch.setattr(
+        "kiber_analyst.telegram_ingest.load_telegram_export", fail_with_scope_conflict,
+    )
+    worker.process(claimed)
+
+    result = store.result(job.id)
+    assert result["error"] == {
+        "category": "worker_error",
+        "type": "TelegramServiceEventScopeConflict",
+        "code": "TELEGRAM_SERVICE_EVENT_SCOPE_CONFLICT",
+    }
+    assert "private database details" not in json.dumps(result)
+    item = store.job_items(job.id)[0]
+    assert item["checkpoint"]["error_code"] == "TELEGRAM_SERVICE_EVENT_SCOPE_CONFLICT"
+
+
 def test_worker_cancels_broker_submission_by_idempotency_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
