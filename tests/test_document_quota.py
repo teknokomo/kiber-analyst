@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import fcntl
 import os
 import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,6 +25,7 @@ def _root(path: Path) -> Path:
     path.chmod(0o700)
     (path / "document-uploads").mkdir(mode=0o700)
     (path / "document-store").mkdir(mode=0o700)
+    (path / "document-work").mkdir(mode=0o700)
     return path
 
 
@@ -56,6 +59,79 @@ def test_shared_quota_serializes_concurrent_reservations_and_release(tmp_path: P
     release(root, next_lease)
 
 
+def test_document_work_counts_toward_quota_before_another_reservation(tmp_path: Path) -> None:
+    root = _root(tmp_path / "data")
+    publish_policy(root, storage_limit_bytes=10, min_free_bytes=0)
+    work = root / "document-work" / "0123456789abcdef0123456789abcdef"
+    work.mkdir(mode=0o700)
+    (work / "orphaned.partial").write_bytes(b"1234567")
+    (work / "orphaned.partial").chmod(0o600)
+
+    with pytest.raises(DocumentQuotaError) as full:
+        reserve(root, 4, storage_limit_bytes=10, min_free_bytes=0, excluded_paths=[])
+
+    assert full.value.code == "DOCUMENT_STORAGE_QUOTA_EXCEEDED"
+    assert (work / "orphaned.partial").read_bytes() == b"1234567"
+
+
+def test_active_workspace_is_reserved_and_growth_beyond_lease_fails_closed(
+    tmp_path: Path,
+) -> None:
+    root = _root(tmp_path / "data")
+    work_rel = "document-work/0123456789abcdef0123456789abcdef"
+    work = root / work_rel
+    lease = reserve(
+        root, 8, storage_limit_bytes=10, min_free_bytes=0,
+        excluded_paths=[], cleanup_paths=[work_rel],
+    )
+    work.mkdir(mode=0o700)
+    (work / "segments.jsonl").write_bytes(b"1234567")
+    (work / "segments.jsonl").chmod(0o600)
+
+    with pytest.raises(DocumentQuotaError) as concurrent:
+        reserve(
+            root, 3, storage_limit_bytes=10, min_free_bytes=0, excluded_paths=[],
+        )
+    assert concurrent.value.code == "DOCUMENT_STORAGE_QUOTA_EXCEEDED"
+
+    (work / "segments.jsonl").write_bytes(b"123456789")
+    with pytest.raises(DocumentQuotaError) as overrun:
+        reserve(root, 1, storage_limit_bytes=10, min_free_bytes=0, excluded_paths=[])
+    assert overrun.value.code == "DOCUMENT_STORAGE_QUOTA_EXCEEDED"
+    assert (work / "segments.jsonl").exists()
+
+    (work / "segments.jsonl").unlink()
+    work.rmdir()
+    release(root, lease)
+
+
+def test_concurrent_workspace_reservations_are_atomic(tmp_path: Path) -> None:
+    root = _root(tmp_path / "data")
+    publish_policy(root, storage_limit_bytes=10, min_free_bytes=0)
+    barrier = threading.Barrier(2)
+
+    def reserve_workspace(index: int) -> str:
+        barrier.wait(timeout=5)
+        return reserve(
+            root, 6, storage_limit_bytes=10, min_free_bytes=0,
+            excluded_paths=[],
+            cleanup_paths=[f"document-work/{index:032x}"],
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(reserve_workspace, index) for index in (1, 2)]
+        outcomes = []
+        for future in futures:
+            try:
+                outcomes.append(future.result(timeout=10))
+            except DocumentQuotaError as exc:
+                outcomes.append(exc.code)
+    leases = [item for item in outcomes if len(item) == 32 and item.isalnum()]
+    failures = [item for item in outcomes if item == "DOCUMENT_STORAGE_QUOTA_EXCEEDED"]
+    assert len(leases) == len(failures) == 1
+    release(root, leases[0])
+
+
 def test_abandoned_reservation_cleans_only_its_marked_worktree(tmp_path: Path) -> None:
     root = _root(tmp_path / "data")
     relative = "document-work/0123456789abcdef0123456789abcdef"
@@ -67,7 +143,9 @@ from kiber_analyst.document_quota import reserve
 root = Path(sys.argv[1])
 work = root / sys.argv[2]
 work.mkdir(mode=0o700, parents=True)
-(work / 'segments.jsonl').write_text('incomplete', encoding='utf-8')
+artifact = work / 'segments.jsonl'
+artifact.write_text('incomplete', encoding='utf-8')
+artifact.chmod(0o600)
 reserve(root, 5, storage_limit_bytes=100, min_free_bytes=0,
         excluded_paths=[], cleanup_paths=[sys.argv[2]])
 """
@@ -103,6 +181,24 @@ def test_unrecognized_or_symlinked_storage_is_not_counted_or_removed(tmp_path: P
     assert (external / "keep.txt").read_text(encoding="utf-8") == "keep"
 
 
+def test_quota_refusal_preserves_unrecognized_work_and_file_descriptors(tmp_path: Path) -> None:
+    root = _root(tmp_path / "data")
+    publish_policy(root, storage_limit_bytes=1, min_free_bytes=0)
+    unrecognized = root / "document-work" / "unknown"
+    unrecognized.mkdir(mode=0o700)
+    sentinel = unrecognized / "keep.bin"
+    sentinel.write_bytes(b"preserve")
+    sentinel.chmod(0o600)
+    before = len(os.listdir("/proc/self/fd"))
+
+    with pytest.raises(DocumentQuotaError) as full:
+        reserve(root, 1, storage_limit_bytes=1, min_free_bytes=0, excluded_paths=[])
+
+    assert full.value.code == "DOCUMENT_STORAGE_QUOTA_EXCEEDED"
+    assert sentinel.read_bytes() == b"preserve"
+    assert len(os.listdir("/proc/self/fd")) == before
+
+
 def test_lock_failure_closes_each_open_descriptor(tmp_path: Path, monkeypatch) -> None:
     root = _root(tmp_path / "data")
     before = len(os.listdir("/proc/self/fd"))
@@ -117,3 +213,42 @@ def test_lock_failure_closes_each_open_descriptor(tmp_path: Path, monkeypatch) -
         assert unavailable.value.code == "DOCUMENT_STORAGE_QUOTA_UNAVAILABLE"
 
     assert len(os.listdir("/proc/self/fd")) == before
+
+
+def test_quota_lock_wait_is_bounded_and_closes_its_descriptor(tmp_path: Path, monkeypatch) -> None:
+    root = _root(tmp_path / "data")
+    monkeypatch.setattr(document_quota, "LOCK_WAIT_SECONDS", 0.03)
+    before = len(os.listdir("/proc/self/fd"))
+    holder = os.open(root / ".document-quota.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        with pytest.raises(DocumentQuotaError) as busy:
+            reserve(root, 1, storage_limit_bytes=10, min_free_bytes=0, excluded_paths=[])
+        assert busy.value.code == "DOCUMENT_STORAGE_QUOTA_UNAVAILABLE"
+        assert len(os.listdir("/proc/self/fd")) == before + 1
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+    assert len(os.listdir("/proc/self/fd")) == before
+
+
+def test_sparse_reserved_file_uses_actual_allocated_blocks(tmp_path: Path, monkeypatch) -> None:
+    root = _root(tmp_path / "data")
+    sparse = root / "document-uploads" / "sparse.partial"
+    with sparse.open("wb") as stream:
+        stream.truncate(1_000_000)
+    sparse.chmod(0o600)
+    if sparse.stat().st_blocks != 0:
+        pytest.skip("filesystem allocates blocks for sparse files")
+    monkeypatch.setattr(
+        document_quota.shutil, "disk_usage",
+        lambda _path: SimpleNamespace(total=100, used=90, free=10),
+    )
+
+    with pytest.raises(DocumentQuotaError) as full:
+        reserve(
+            root, 8, storage_limit_bytes=100, min_free_bytes=5,
+            excluded_paths=["document-uploads/sparse.partial"],
+        )
+
+    assert full.value.code == "DOCUMENT_STORAGE_QUOTA_EXCEEDED"

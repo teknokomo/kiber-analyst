@@ -24,11 +24,13 @@ MAX_RESPONSE_BYTES = 128 * 1024
 MAX_WORKER_MEMORY_BYTES = 1024**3
 MAX_WORKER_FILE_BYTES = MAX_EXTRACTED_TEXT_BYTES + 16 * 1024**2
 _REQUEST_LIMIT = 16 * 1024
+_UNSHARE_BINARY = Path("/usr/bin/unshare")
 
 
 def apply_worker_limits() -> None:
     """Apply hard CPU, address-space, output-file, and descriptor limits."""
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    # CPU and wall limits are independent; the lower CPU budget may end first.
     resource.setrlimit(resource.RLIMIT_CPU, (90, 90))
     resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_WORKER_FILE_BYTES, MAX_WORKER_FILE_BYTES))
     resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
@@ -38,7 +40,7 @@ def apply_worker_limits() -> None:
 
 
 def install_no_network_filter() -> None:
-    """Deny socket, process creation, and exec syscalls using Linux seccomp."""
+    """Deny network, cross-process, metadata-mutation, and namespace syscalls."""
     if sys.platform != "linux":
         raise RuntimeError("document isolation requires Linux seccomp")
 
@@ -46,23 +48,38 @@ def install_no_network_filter() -> None:
     tables = {
         "x86_64": {
             "arch": 0xC000003E,
-            "socket": (41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
-                       288, 299, 307, 425, 426, 435, 56, 57, 58, 59, 322),
+            "denied": (41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
+                       56, 57, 58, 59, 62, 90, 91, 92, 93, 94, 101, 129, 132,
+                       155, 165, 166, 188, 189, 190, 197, 198, 199, 200, 216,
+                       234, 235, 260, 261, 268, 272, 280, 288, 297, 299, 303,
+                       304, 307, 308, 310, 311, 322, 425, 426, 435, 442, 452,
+                       463, 466),
         },
         "amd64": {
             "arch": 0xC000003E,
-            "socket": (41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
-                       288, 299, 307, 425, 426, 435, 56, 57, 58, 59, 322),
+            "denied": (41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55,
+                       56, 57, 58, 59, 62, 90, 91, 92, 93, 94, 101, 129, 132,
+                       155, 165, 166, 188, 189, 190, 197, 198, 199, 200, 216,
+                       234, 235, 260, 261, 268, 272, 280, 288, 297, 299, 303,
+                       304, 307, 308, 310, 311, 322, 425, 426, 435, 442, 452,
+                       463, 466),
         },
         "aarch64": {
             "arch": 0xC00000B7,
-            "socket": (198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209,
-                       210, 211, 212, 242, 243, 269, 425, 426, 435, 220, 221, 281),
+            "denied": (5, 6, 7, 14, 15, 16, 39, 40, 41, 52, 53, 54, 55, 88, 97, 117,
+                       138, 143, 144, 145, 146, 147, 149, 151, 152, 198, 199,
+                       200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210,
+                       211, 212, 220, 221, 240, 242, 243, 264, 265, 268, 269,
+                       270, 271, 281, 412, 424, 425, 426, 435, 442, 452, 463, 466),
         },
         "arm64": {
             "arch": 0xC00000B7,
-            "socket": (198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209,
-                       210, 211, 212, 242, 243, 269, 425, 426, 435, 220, 221, 281),
+            "denied": (39, 40, 41, 52, 53, 54, 55, 88, 97, 117, 129, 130, 131,
+                       138, 143, 144, 145, 146, 147, 149, 151, 152, 198, 199,
+                       200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210,
+                       211, 212, 220, 221, 240, 242, 243, 264, 265, 268, 269,
+                       270, 271, 281, 282, 283, 284, 285, 286, 287, 288, 425,
+                       426, 435, 442, 452, 412, 463, 466),
         },
     }
     policy = tables.get(machine)
@@ -86,7 +103,7 @@ def install_no_network_filter() -> None:
         (0x06, 0, 0, 0x80000000),         # SECCOMP_RET_KILL_PROCESS on mismatch
         (0x20, 0, 0, 0),                  # seccomp_data.nr
     ]
-    for syscall_number in sorted(set(policy["socket"])):
+    for syscall_number in sorted(set(policy["denied"])):
         instructions.extend([
             (0x15, 0, 1, syscall_number),
             (0x06, 0, 0, 0x00050000 | 1), # SECCOMP_RET_ERRNO | EPERM
@@ -171,7 +188,7 @@ def install_filesystem_filter(site_dir: str, output_dir: str | None) -> int:
     open_fds: list[int] = []
     try:
         for path, access in rules.items():
-            path_fd = os.open(path, getattr(os, "O_PATH", 0o10000000) | os.O_CLOEXEC)
+            path_fd = os.open(path, _opath_flag() | os.O_CLOEXEC)
             open_fds.append(path_fd)
             rule = PathBeneathAttr(access, path_fd, 0)
             if libc.syscall(add_nr, ruleset_fd, 1, ctypes.byref(rule), 0) != 0:
@@ -195,6 +212,16 @@ class DocumentSandboxError(ValueError):
         self.code = code
 
 
+def _opath_flag() -> int:
+    """Return Python's Linux O_PATH flag or fail closed if it is unavailable."""
+    value = getattr(os, "O_PATH", None)
+    if type(value) is not int or value <= 0:
+        raise DocumentSandboxError(
+            "SANDBOX_UNAVAILABLE", "Required filesystem isolation flag is unavailable",
+        )
+    return value
+
+
 def _private_regular_file(path: Path) -> os.stat_result:
     try:
         info = path.lstat()
@@ -215,6 +242,30 @@ def _worker_path() -> Path:
     if not stat.S_ISREG(info.st_mode) or info.st_uid not in {0, os.geteuid()} or resolved != path:
         raise DocumentSandboxError("SANDBOX_UNAVAILABLE", "Document sandbox is unavailable")
     return path
+
+
+def _namespace_launcher() -> Path:
+    """Require the system-owned util-linux launcher used for process isolation."""
+    try:
+        info = _UNSHARE_BINARY.lstat()
+        resolved = _UNSHARE_BINARY.resolve(strict=True)
+    except OSError as exc:
+        raise DocumentSandboxError(
+            "SANDBOX_UNAVAILABLE", "Required process namespace launcher is unavailable",
+        ) from exc
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) & 0o022 or resolved != _UNSHARE_BINARY):
+        raise DocumentSandboxError(
+            "SANDBOX_UNAVAILABLE", "Required process namespace launcher is unsafe",
+        )
+    return _UNSHARE_BINARY
+
+
+def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 def _request_bytes(
@@ -247,7 +298,8 @@ def _run_worker(
     if not isinstance(site_dir, str) or not Path(site_dir).is_absolute():
         raise DocumentSandboxError("SANDBOX_UNAVAILABLE", "Document sandbox is unavailable")
     command = [
-        sys.executable, "-I", "-S", str(_worker_path()),
+        str(_namespace_launcher()), "--user", "--map-root-user", "--pid", "--fork",
+        "--net", "--kill-child", "--", sys.executable, "-I", "-S", str(_worker_path()),
         "--site-dir", site_dir, *args,
     ]
     try:
@@ -255,6 +307,8 @@ def _run_worker(
             command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
+            # Parser stderr can contain document text or local paths; expose
+            # only the structured, size-bounded error response on stdout.
             stderr=subprocess.DEVNULL,
             cwd="/",
             env={"HOME": "/nonexistent", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PATH": "/usr/bin:/bin"},
@@ -296,15 +350,15 @@ def _run_worker(
             raise TimeoutError
         process.wait(timeout=remaining)
     except TimeoutError:
-        process.kill()
+        _kill_process_group(process)
         process.wait()
         raise DocumentSandboxError("EXTRACTION_TIMEOUT", "Document extraction exceeded its time limit") from None
     except DocumentSandboxError:
-        process.kill()
+        _kill_process_group(process)
         process.wait()
         raise
     except (OSError, subprocess.TimeoutExpired) as exc:
-        process.kill()
+        _kill_process_group(process)
         process.wait()
         raise DocumentSandboxError("SANDBOX_UNAVAILABLE", "Document sandbox I/O failed") from exc
     finally:
@@ -314,6 +368,10 @@ def _run_worker(
         if process.stdout is not None:
             process.stdout.close()
     raw_stdout = bytes(stdout)
+    if not raw_stdout and process.returncode not in {0, -signal.SIGXCPU, -signal.SIGKILL}:
+        raise DocumentSandboxError(
+            "SANDBOX_UNAVAILABLE", "Required process isolation could not be established",
+        )
     try:
         response = json.loads(raw_stdout)
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -488,7 +546,8 @@ def extract_isolated(
         if report["source_sha256"] != expected_sha256:
             raise DocumentSandboxError("HASH_MISMATCH", "Document hash does not match the receipt")
         report["sandbox"] = {
-            "process_isolated": True, "network": "disabled", "filesystem": "landlock",
+            "process_isolated": True, "user_namespace": True, "pid_namespace": True,
+            "network_namespace": True, "network": "disabled", "filesystem": "landlock",
         }
         return report
     except OSError as exc:
@@ -497,7 +556,35 @@ def extract_isolated(
         os.close(descriptor)
 
 
-def sandbox_probe() -> dict[str, Any]:
+def sandbox_probe(
+    *, signal_pid: int | None = None, chmod_target: Path | None = None,
+) -> dict[str, Any]:
     """Run a harmless child probe used to verify the configured isolation boundary."""
-    response = _run_worker(["--sandbox-probe"], b"", timeout=10)
+    args = ["--sandbox-probe"]
+    if signal_pid is not None or chmod_target is not None:
+        if (type(signal_pid) is not int or signal_pid <= 0 or chmod_target is None
+                or not chmod_target.is_absolute()):
+            raise DocumentSandboxError("SANDBOX_REQUEST_INVALID", "Sandbox probe request is invalid")
+        args.extend(["--signal-pid", str(signal_pid), "--chmod-target", str(chmod_target)])
+    response = _run_worker(args, b"", timeout=10)
+    try:
+        child_ids = response.get("namespace_ids")
+        current_ids = {
+            name: os.readlink(f"/proc/self/ns/{name}") for name in ("user", "pid", "net")
+        }
+    except (AttributeError, OSError):
+        raise DocumentSandboxError(
+            "SANDBOX_UNAVAILABLE", "Process namespace isolation could not be verified",
+        ) from None
+    if (not isinstance(child_ids, dict)
+            or any(not isinstance(child_ids.get(name), str) for name in current_ids)):
+        raise DocumentSandboxError(
+            "SANDBOX_UNAVAILABLE", "Process namespace isolation could not be verified",
+        )
+    isolation = {name: child_ids[name] != current_ids[name] for name in current_ids}
+    if not all(isolation.values()):
+        raise DocumentSandboxError(
+            "SANDBOX_UNAVAILABLE", "Required process namespaces are not isolated",
+        )
+    response["namespace_isolated"] = isolation
     return response

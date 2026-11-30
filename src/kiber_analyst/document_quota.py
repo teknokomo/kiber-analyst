@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import stat
+import time
 import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -18,6 +19,9 @@ class DocumentQuotaError(ValueError):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
+
+
+LOCK_WAIT_SECONDS = 10.0
 
 
 def _fail(code: str) -> None:
@@ -47,7 +51,16 @@ def _lock(root: Path) -> int:
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
                 or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
             _fail("DOCUMENT_STORAGE_UNSAFE")
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        deadline = time.monotonic() + LOCK_WAIT_SECONDS
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _fail("DOCUMENT_STORAGE_QUOTA_UNAVAILABLE")
+                time.sleep(min(0.05, remaining))
         return descriptor
     except DocumentQuotaError:
         if descriptor >= 0:
@@ -152,6 +165,8 @@ def load_policy(root: Path) -> dict[str, int]:
 def _process_start_ticks(pid: int) -> int | None:
     try:
         raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        # `comm` is parenthesized and may contain spaces or `)`; field 22
+        # (`starttime`) is index 19 after the closing `)` and state field.
         tail = raw[raw.rfind(")") + 2 :].split()
         return int(tail[19])
     except FileNotFoundError:
@@ -169,6 +184,28 @@ def _safe_relative(value: Any) -> PurePosixPath:
             or "\\" in value):
         _fail("DOCUMENT_STORAGE_UNSAFE")
     return path
+
+
+def _work_cleanup_target(root: Path, value: Any) -> tuple[str, Path]:
+    """Accept cleanup authority only for one generated private work directory."""
+    relative = _safe_relative(value)
+    if (len(relative.parts) != 2 or relative.parts[0] != "document-work"
+            or len(relative.parts[1]) != 32
+            or any(char not in "0123456789abcdef" for char in relative.parts[1])):
+        _fail("DOCUMENT_STORAGE_UNSAFE")
+    current = root
+    for index, component in enumerate(relative.parts):
+        current = current / component
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            break
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            _fail("DOCUMENT_STORAGE_UNSAFE")
+        if index == 0 and current.name != "document-work":
+            _fail("DOCUMENT_STORAGE_UNSAFE")
+    return str(relative), root.joinpath(*relative.parts)
 
 
 def _reservation_directory(root: Path) -> Path:
@@ -211,28 +248,21 @@ def _read_active(root: Path) -> list[dict[str, Any]]:
                 or not isinstance(value["cleanup_paths"], list)):
             _fail("DOCUMENT_STORAGE_QUOTA_UNAVAILABLE")
         normalized = [str(_safe_relative(item)) for item in value["paths"]]
-        cleanup_paths = [str(_safe_relative(item)) for item in value["cleanup_paths"]]
+        cleanup_targets = [_work_cleanup_target(root, item) for item in value["cleanup_paths"]]
+        cleanup_paths = [item[0] for item in cleanup_targets]
         if len(set(normalized)) != len(normalized):
             _fail("DOCUMENT_STORAGE_QUOTA_UNAVAILABLE")
         value["paths"] = normalized
         value["cleanup_paths"] = cleanup_paths
         if _process_start_ticks(value["pid"]) != value["process_start_ticks"]:
             stale.append(path)
-            for cleanup_path in cleanup_paths:
-                relative = _safe_relative(cleanup_path)
-                if (len(relative.parts) != 2 or relative.parts[0] != "document-work"
-                        or len(relative.parts[1]) != 32
-                        or any(char not in "0123456789abcdef" for char in relative.parts[1])):
-                    _fail("DOCUMENT_STORAGE_UNSAFE")
-                target = root.joinpath(*relative.parts)
+            for _cleanup_path, target in cleanup_targets:
                 try:
-                    info = target.lstat()
+                    target.lstat()
                 except FileNotFoundError:
                     continue
-                if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
-                        or stat.S_IMODE(info.st_mode) != 0o700):
-                    _fail("DOCUMENT_STORAGE_UNSAFE")
                 shutil.rmtree(target)
+                _sync_directory(target.parent)
         else:
             records.append(value)
     for path in stale:
@@ -242,9 +272,51 @@ def _read_active(root: Path) -> list[dict[str, Any]]:
     return records
 
 
-def _tree_size(root: Path, excluded: set[str]) -> int:
+def _directory_usage(path: Path) -> tuple[int, int]:
+    """Measure a private work tree once, including temporary hardlinks."""
+    try:
+        root_info = path.lstat()
+    except FileNotFoundError:
+        return 0, 0
+    if (not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != os.geteuid()
+            or stat.S_IMODE(root_info.st_mode) != 0o700):
+        _fail("DOCUMENT_STORAGE_UNSAFE")
+    pending = [path]
+    files: dict[tuple[int, int], tuple[int, int, int]] = {}
+    occurrences: dict[tuple[int, int], int] = {}
+    while pending:
+        current = pending.pop()
+        for child in current.iterdir():
+            info = child.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                if (info.st_uid != os.geteuid()
+                        or stat.S_IMODE(info.st_mode) != 0o700):
+                    _fail("DOCUMENT_STORAGE_UNSAFE")
+                pending.append(child)
+            elif (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                  and not stat.S_IMODE(info.st_mode) & 0o077):
+                inode = (info.st_dev, info.st_ino)
+                occurrences[inode] = occurrences.get(inode, 0) + 1
+                allocated = getattr(info, "st_blocks", None)
+                files[inode] = (
+                    info.st_size,
+                    info.st_size if allocated is None else allocated * 512,
+                    info.st_nlink,
+                )
+            else:
+                _fail("DOCUMENT_STORAGE_UNSAFE")
+    logical = allocated = 0
+    for inode, (size, blocks, links) in files.items():
+        if links != occurrences[inode]:
+            _fail("DOCUMENT_STORAGE_UNSAFE")
+        logical += size
+        allocated += blocks or size
+    return logical, allocated
+
+
+def _tree_size(root: Path, excluded: set[str], excluded_subtrees: set[str]) -> int:
     total = 0
-    for name in ("document-uploads", "document-store"):
+    for name in ("document-uploads", "document-store", "document-work"):
         start = root / name
         try:
             start.lstat()
@@ -257,6 +329,9 @@ def _tree_size(root: Path, excluded: set[str]) -> int:
             if stat.S_ISDIR(info.st_mode):
                 if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
                     _fail("DOCUMENT_STORAGE_UNSAFE")
+                relative = current.relative_to(root).as_posix()
+                if relative in excluded_subtrees:
+                    continue
                 pending.extend(current.iterdir())
             elif (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
                   and info.st_nlink == 1 and not stat.S_IMODE(info.st_mode) & 0o077):
@@ -291,7 +366,8 @@ def _allocated_excluded(root: Path, paths: list[str]) -> int:
         inode = (info.st_dev, info.st_ino)
         if inode not in seen:
             seen.add(inode)
-            allocated += getattr(info, "st_blocks", 0) * 512 or info.st_size
+            blocks = getattr(info, "st_blocks", None)
+            allocated += info.st_size if blocks is None else blocks * 512
     return allocated
 
 
@@ -312,15 +388,36 @@ def reserve(
             or min_free_bytes >= storage_limit_bytes):
         _fail("DOCUMENT_TRANSFER_CONFIG_INVALID")
     normalized = [str(_safe_relative(path)) for path in excluded_paths]
+    cleanup = [_work_cleanup_target(root, path)[0] for path in (cleanup_paths or [])]
     if len(set(normalized)) != len(normalized):
+        _fail("DOCUMENT_STORAGE_UNSAFE")
+    if len(set(cleanup)) != len(cleanup):
         _fail("DOCUMENT_STORAGE_UNSAFE")
     descriptor = _lock(root)
     try:
         active = _read_active(root)
         excluded = {path for item in active for path in item["paths"]} | set(normalized)
-        used = _tree_size(root, excluded)
+        workspaces: dict[str, int] = {}
+        workspace_allocated = 0
+        for item in active:
+            for cleanup_path in item["cleanup_paths"]:
+                workspaces[cleanup_path] = workspaces.get(cleanup_path, 0) + item["size_bytes"]
+        for cleanup_path, reserved_bytes in workspaces.items():
+            logical, allocated_bytes = _directory_usage(root / cleanup_path)
+            if logical > reserved_bytes:
+                _fail("DOCUMENT_STORAGE_QUOTA_EXCEEDED")
+            workspace_allocated += allocated_bytes
+        excluded_subtrees = set(workspaces)
+        used = _tree_size(root, excluded, excluded_subtrees)
         reserved = sum(item["size_bytes"] for item in active)
-        allocated = sum(_allocated_excluded(root, item["paths"]) for item in active)
+        allocated = workspace_allocated
+        for item in active:
+            external_paths = [
+                path for path in item["paths"]
+                if not any(path == subtree or path.startswith(subtree + "/")
+                           for subtree in excluded_subtrees)
+            ]
+            allocated += _allocated_excluded(root, external_paths)
         own_allocated = _allocated_excluded(root, normalized)
         free = shutil.disk_usage(root).free
         if (used + reserved + size_bytes > storage_limit_bytes
@@ -336,7 +433,7 @@ def reserve(
             "pid": os.getpid(),
             "process_start_ticks": _process_start_ticks(os.getpid()),
             "paths": normalized,
-            "cleanup_paths": [str(_safe_relative(path)) for path in (cleanup_paths or [])],
+            "cleanup_paths": cleanup,
         }
         if value["process_start_ticks"] is None:
             _fail("DOCUMENT_STORAGE_QUOTA_UNAVAILABLE")

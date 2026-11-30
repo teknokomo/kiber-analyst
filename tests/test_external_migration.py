@@ -98,9 +98,11 @@ def test_document_revision_migration_is_source_scoped_and_immutable() -> None:
 
 def test_markdown_parser_identity_is_added_by_a_forward_migration() -> None:
     migration = Path(__file__).parents[1] / "migrations" / "0011_markdown_extractions.sql"
-    sql = migration.read_text(encoding="utf-8").lower()
+    sql = " ".join(migration.read_text(encoding="utf-8").lower().split())
     assert "drop constraint document_extractions_parser_name_check" in sql
     assert "'utf8-markdown'" in sql
+    assert "check (parser_name in ('utf8-text', 'utf8-markdown', 'pypdf', 'python-docx')) not valid" in sql
+    assert "validate constraint document_extractions_parser_name_check" in sql
     assert "insert into schema_migrations(version) values ('0011_markdown_extractions')" in sql
 
 

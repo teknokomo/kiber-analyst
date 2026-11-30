@@ -8,10 +8,12 @@ from pathlib import Path
 
 import pytest
 
+from kiber_analyst import document_sandbox
 from kiber_analyst.document_extract import (
     DocumentExtractionError,
     extract_document,
 )
+from kiber_analyst.document_sandbox import DocumentSandboxError
 
 
 def _rows(path: Path) -> list[dict]:
@@ -42,6 +44,15 @@ def test_utf8_text_streams_exact_unicode_chunks_and_stable_locators(tmp_path: Pa
     }
     assert rows[-1]["locator"]["line_start"] == 2
     assert not list(output.parent.glob("*.partial"))
+
+
+def test_filesystem_sandbox_fails_closed_without_linux_opath(monkeypatch) -> None:
+    monkeypatch.setattr(document_sandbox.os, "O_PATH", None, raising=False)
+
+    with pytest.raises(DocumentSandboxError) as unavailable:
+        document_sandbox._opath_flag()
+
+    assert unavailable.value.code == "SANDBOX_UNAVAILABLE"
 
 
 def test_empty_text_is_reported_as_partial_and_keeps_original(tmp_path: Path) -> None:
@@ -88,6 +99,54 @@ def test_markdown_keeps_empty_sections_and_structured_locators(tmp_path: Path) -
     assert all("byte_start" in row["locator"] and "byte_end" in row["locator"] for row in rows)
 
 
+def test_markdown_setext_headings_keep_section_paths_without_promoting_rules(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "setext.md"
+    source.write_bytes(
+        b"Top title\n=====\n\nSub title\n----\n\n"
+        b"Ordinary paragraph\ncontinued paragraph\n\n----\n\nText ----\n"
+    )
+    output = tmp_path / "setext.jsonl"
+
+    extract_document(source, output)
+
+    rows = _rows(output)
+    headings = [row for row in rows if row["locator"]["kind"] == "markdown_heading"]
+    assert [row["text"] for row in headings] == ["Top title\n", "Sub title\n"]
+    assert headings[0]["locator"]["section_path"] == ["Top title"]
+    assert headings[1]["locator"]["section_path"] == ["Top title", "Sub title"]
+    assert any(row["text"].startswith("Ordinary paragraph")
+               and row["locator"]["kind"] == "markdown_paragraph" for row in rows)
+    assert any(row["text"].startswith("----")
+               and row["locator"]["kind"] != "markdown_heading" for row in rows)
+    assert any(row["text"].startswith("Text ----")
+               and row["locator"]["kind"] == "markdown_paragraph" for row in rows)
+
+
+def test_markdown_utf8_bom_offsets_point_to_original_bytes_and_keep_codepoints(
+    tmp_path: Path,
+) -> None:
+    text = "Привет 🌍\n"
+    prefix = "# Заголовок\n\n".encode("utf-8")
+    source_bytes = b"\xef\xbb\xbf" + prefix + text.encode("utf-8")
+    source = tmp_path / "bom.md"
+    source.write_bytes(source_bytes)
+    output = tmp_path / "bom.jsonl"
+
+    extract_document(source, output)
+
+    rows = _rows(output)
+    row = next(item for item in rows if item["text"] == text)
+    locator = row["locator"]
+    assert locator["start"] == 0
+    assert locator["end"] == len(text)
+    assert source_bytes[locator["byte_start"]:locator["byte_end"]] == text.encode("utf-8")
+    heading = next(item for item in rows if item["text"] == "# Заголовок\n")
+    assert heading["locator"]["byte_start"] == 3
+    assert heading["locator"]["start"] == 0
+
+
 def test_docx_unextracted_elements_are_reported_as_partial(tmp_path: Path) -> None:
     docx = pytest.importorskip("docx")
     document = docx.Document()
@@ -117,6 +176,54 @@ def test_docx_unextracted_elements_are_reported_as_partial(tmp_path: Path) -> No
     assert report["status"] == "partial"
     assert {"headers_not_extracted", "footers_not_extracted", "comments_not_extracted",
             "list_numbering_not_extracted", "tracked_changes_not_extracted"} <= reasons
+
+
+def test_docx_content_control_text_is_explicitly_reported_as_partial(tmp_path: Path) -> None:
+    docx = pytest.importorskip("docx")
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from lxml import etree
+
+    document = docx.Document()
+    document.add_paragraph("Before content control")
+    document.add_paragraph("Visible controlled text")
+    document.add_paragraph("After content control")
+    source = tmp_path / "content-control.docx"
+    document.save(source)
+    rewritten = tmp_path / "rewritten-content-control.docx"
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(rewritten, "w") as result:
+        for info in original.infolist():
+            content = original.read(info.filename)
+            if info.filename == "word/document.xml":
+                root = etree.fromstring(content)
+                body = root.find(f".//{qn('w:body')}")
+                assert body is not None
+                paragraphs = body.findall(qn("w:p"))
+                controlled = next(
+                    paragraph for paragraph in paragraphs
+                    if "Visible controlled text" in "".join(paragraph.itertext())
+                )
+                index = body.index(controlled)
+                body.remove(controlled)
+                sdt = OxmlElement("w:sdt")
+                content_control = OxmlElement("w:sdtContent")
+                content_control.append(controlled)
+                sdt.append(content_control)
+                body.insert(index, sdt)
+                content = etree.tostring(root, xml_declaration=True, encoding="UTF-8")
+            result.writestr(info, content)
+    rewritten.replace(source)
+
+    report = extract_document(source, tmp_path / "content-control.jsonl")
+    rows = _rows(tmp_path / "content-control.jsonl")
+
+    assert report["status"] == "partial"
+    assert {warning["reason"] for warning in report["warnings"]} >= {
+        "content_controls_not_extracted",
+    }
+    assert [row["text"] for row in rows if row["locator"]["kind"] == "docx_paragraph"] == [
+        "Before content control", "After content control",
+    ]
 
 
 def test_rejects_wrong_hash_size_limit_symlink_and_format(tmp_path: Path) -> None:
@@ -277,17 +384,45 @@ def test_extraction_runs_in_separate_no_network_resource_limited_process(
 
     assert report["status"] == "complete"
     assert report["sandbox"] == {
-        "process_isolated": True, "network": "disabled", "filesystem": "landlock",
+        "process_isolated": True, "user_namespace": True, "pid_namespace": True,
+        "network_namespace": True, "network": "disabled", "filesystem": "landlock",
     }
     assert probe["pid"] != os.getpid()
     assert probe["seccomp"] == 2
     assert probe["socket_denied"] is True
+    assert probe["namespace_isolated"] == {
+        "user": True, "pid": True, "net": True,
+    }
     assert probe["landlock_abi"] >= 1
     assert probe["filesystem_denied"] is True
     assert probe["inherited_test_secret"] is False
     assert probe["memory_limit_bytes"] == 1024**3
     assert probe["cpu_limit_seconds"] == 90
     assert probe["file_limit_bytes"] > 512 * 1024 * 1024
+
+
+def test_sandbox_child_cannot_signal_service_uid_or_change_file_metadata(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from kiber_analyst.document_sandbox import sandbox_probe
+
+    victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    output = tmp_path / "sandbox-output"
+    output.mkdir(mode=0o700)
+    target = output / "protected.txt"
+    target.write_text("protected", encoding="utf-8")
+    target.chmod(0o600)
+    try:
+        probe = sandbox_probe(signal_pid=victim.pid, chmod_target=target)
+
+        assert probe["signal_denied"] is True
+        assert probe["metadata_change_denied"] is True
+        assert victim.poll() is None
+        assert target.stat().st_mode & 0o777 == 0o600
+    finally:
+        victim.terminate()
+        victim.wait(timeout=5)
 
 
 def test_sandbox_launch_and_timeout_fail_safely(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -315,6 +450,15 @@ def test_sandbox_launch_and_timeout_fail_safely(tmp_path: Path, monkeypatch: pyt
         extract_document(source, output)
     assert timed_out.value.code == "EXTRACTION_TIMEOUT"
     assert not output.exists()
+
+
+def test_missing_namespace_launcher_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import kiber_analyst.document_sandbox as sandbox
+
+    monkeypatch.setattr(sandbox, "_UNSHARE_BINARY", Path("/missing/unshare"))
+    with pytest.raises(sandbox.DocumentSandboxError) as unavailable:
+        sandbox.sandbox_probe()
+    assert unavailable.value.code == "SANDBOX_UNAVAILABLE"
 
 
 def test_sandbox_timeout_kills_and_reaps_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -28,6 +28,7 @@ from kiber_analyst.document_quota import (
 from kiber_analyst.document_quota import (
     reserve as reserve_quota,
 )
+from kiber_analyst.document_sandbox import MAX_WORKER_FILE_BYTES
 from kiber_analyst.load import _connect, _required_env
 from kiber_analyst.project_access import has_project_access, valid_principal
 from kiber_analyst.project_catalog import read_project_access_policy
@@ -461,10 +462,25 @@ def ingest_document(
     source_sha256, source_size, _source_stat = _hash_path(safe_upload)
     work_root = root / "document-work"
     work_dir = work_root / uuid.uuid4().hex
-    _ensure_private_directory(work_dir, root=root)
     extraction_path = work_dir / "segments.jsonl"
+    workspace_reservation_id: str | None = None
     quota_reservation_id: str | None = None
     try:
+        try:
+            quota_policy = load_quota_policy(root)
+            workspace_reservation_id = reserve_quota(
+                root,
+                MAX_WORKER_FILE_BYTES + source_size,
+                storage_limit_bytes=quota_policy["storage_limit_bytes"],
+                min_free_bytes=quota_policy["min_free_bytes"],
+                excluded_paths=[],
+                cleanup_paths=[work_dir.relative_to(root).as_posix()],
+            )
+        except DocumentQuotaError as exc:
+            raise DocumentImportError(
+                exc.code, "Document storage quota is unavailable or exhausted"
+            ) from exc
+        _ensure_private_directory(work_dir, root=root)
         extraction = extract_document(
             safe_upload,
             extraction_path,
@@ -619,7 +635,6 @@ def ingest_document(
                     source_uuid = str(uuid.uuid4())
                     storage_key = f"{project_uuid}/{source_uuid}/{version_uuid}.blob"
                 object_path = root / "document-store" / storage_key
-                quota_policy = load_quota_policy(root)
                 temporary_object = work_dir / f"original-{uuid.uuid4().hex}.partial"
                 try:
                     quota_reservation_id = reserve_quota(
@@ -627,11 +642,7 @@ def ingest_document(
                         source_size,
                         storage_limit_bytes=quota_policy["storage_limit_bytes"],
                         min_free_bytes=quota_policy["min_free_bytes"],
-                        excluded_paths=[
-                            object_path.relative_to(root).as_posix(),
-                            temporary_object.relative_to(root).as_posix(),
-                        ],
-                        cleanup_paths=[work_dir.relative_to(root).as_posix()],
+                        excluded_paths=[object_path.relative_to(root).as_posix()],
                     )
                 except DocumentQuotaError as exc:
                     raise DocumentImportError(
@@ -831,4 +842,11 @@ def ingest_document(
             except DocumentQuotaError as exc:
                 raise DocumentImportError(
                     exc.code, "Document storage reservation could not be released"
+                ) from exc
+        if workspace_reservation_id is not None:
+            try:
+                release_quota(root, workspace_reservation_id)
+            except DocumentQuotaError as exc:
+                raise DocumentImportError(
+                    exc.code, "Document workspace reservation could not be released"
                 ) from exc

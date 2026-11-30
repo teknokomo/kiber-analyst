@@ -24,7 +24,10 @@ def _write(value: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
-def _probe(landlock_abi: int) -> int:
+def _probe(
+    landlock_abi: int, *, namespace_ids: dict[str, str],
+    signal_pid: int | None = None, chmod_target: str | None = None,
+) -> int:
     import ctypes
     import errno
     import socket
@@ -47,6 +50,22 @@ def _probe(landlock_abi: int) -> int:
         filesystem_denied = exc.errno in {errno.EACCES, errno.EPERM}
     else:
         filesystem_denied = False
+    signal_denied: bool | None = None
+    if signal_pid is not None:
+        try:
+            os.kill(signal_pid, 15)
+        except OSError as exc:
+            signal_denied = exc.errno == errno.EPERM
+        else:
+            signal_denied = False
+    metadata_change_denied: bool | None = None
+    if chmod_target is not None:
+        try:
+            os.chmod(chmod_target, 0o644)
+        except OSError as exc:
+            metadata_change_denied = exc.errno == errno.EPERM
+        else:
+            metadata_change_denied = False
     libc = ctypes.CDLL(None, use_errno=True)
     seccomp_mode = int(libc.prctl(21, 0, 0, 0, 0))
     _write({
@@ -56,7 +75,10 @@ def _probe(landlock_abi: int) -> int:
             "seccomp": seccomp_mode,
             "socket_denied": socket_denied,
             "filesystem_denied": filesystem_denied,
+            "signal_denied": signal_denied,
+            "metadata_change_denied": metadata_change_denied,
             "landlock_abi": landlock_abi,
+            "namespace_ids": namespace_ids,
             "memory_limit_bytes": MAX_WORKER_MEMORY_BYTES,
             "cpu_limit_seconds": resource.getrlimit(resource.RLIMIT_CPU)[0],
             "file_limit_bytes": MAX_WORKER_FILE_BYTES,
@@ -89,11 +111,34 @@ def main() -> int:
     except Exception:
         _write({"ok": False, "code": "SANDBOX_UNAVAILABLE"})
         return 1
+    try:
+        namespace_ids = {
+            name: os.readlink(f"/proc/self/ns/{name}") for name in ("user", "pid", "net")
+        }
+    except OSError:
+        _write({"ok": False, "code": "SANDBOX_UNAVAILABLE"})
+        return 1
 
     if remaining == ["--sandbox-probe"]:
         try:
             abi = install_filesystem_filter(site_dir, None)
-            return _probe(abi)
+            return _probe(abi, namespace_ids=namespace_ids)
+        except Exception:
+            _write({"ok": False, "code": "SANDBOX_PROBE_FAILED"})
+            return 1
+    if (len(remaining) == 5 and remaining[0] == "--sandbox-probe"
+            and remaining[1] == "--signal-pid" and remaining[3] == "--chmod-target"):
+        try:
+            signal_pid = int(remaining[2])
+            chmod_target = Path(remaining[4])
+            if (signal_pid <= 0 or not chmod_target.is_absolute()
+                    or chmod_target.parent == chmod_target):
+                raise ValueError
+            abi = install_filesystem_filter(site_dir, str(chmod_target.parent))
+            return _probe(
+                abi, namespace_ids=namespace_ids,
+                signal_pid=signal_pid, chmod_target=str(chmod_target),
+            )
         except Exception:
             _write({"ok": False, "code": "SANDBOX_PROBE_FAILED"})
             return 1

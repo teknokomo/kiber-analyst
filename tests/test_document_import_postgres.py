@@ -5,18 +5,23 @@ import io
 import os
 import stat
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from kiber_analyst import broker, document_control, document_import, document_transfer
 from kiber_analyst.document_import import DocumentImportError
+from kiber_analyst.document_sandbox import MAX_WORKER_FILE_BYTES
 from kiber_analyst.migrate import run_migrations
 from kiber_analyst.search_core import execute_search
 
 ROOT = Path(__file__).parents[1]
 BASELINE_SQL = ROOT / "tests/fixtures/migration_runner_baseline.sql"
 ADMIN_DSN = os.environ.get("KIBER_ANALYST_MIGRATION_TEST_ADMIN_DSN")
+TEST_STORAGE_LIMIT_BYTES = max(
+    4_000_000_000, 3 * MAX_WORKER_FILE_BYTES + 16 * 1024 * 1024,
+)
 pytestmark = [
     pytest.mark.skipif(
         not ADMIN_DSN,
@@ -68,6 +73,7 @@ def test_document_import_versions_idempotency_dry_run_and_project_isolation(
                 "INSERT INTO project_access(project_id,principal,role,grant_source) VALUES "
                 "('00000000-0000-0000-0000-000000000101','owner-a','owner','delegation'),"
                 "('00000000-0000-0000-0000-000000000102','owner-a','manager','delegation'),"
+                "('00000000-0000-0000-0000-000000000102','owner-b','owner','delegation'),"
                 "('00000000-0000-0000-0000-000000000103','owner-b','owner','delegation')"
             )
 
@@ -80,6 +86,11 @@ def test_document_import_versions_idempotency_dry_run_and_project_isolation(
         monkeypatch.setattr(document_import, "_connect", app_connection)
         monkeypatch.setattr(document_import, "_required_env", lambda _path: {})
         monkeypatch.setattr(document_import, "read_project_access_policy", lambda _path: None)
+        from kiber_analyst import document_embed
+
+        monkeypatch.setattr(document_embed, "_connect", app_connection)
+        monkeypatch.setattr(document_embed, "_required_env", lambda _path: {})
+        monkeypatch.setattr(document_embed, "read_project_access_policy", lambda _path: None)
 
         data_root = tmp_path / "private-data"
         data_root.mkdir(mode=0o700)
@@ -90,21 +101,24 @@ def test_document_import_versions_idempotency_dry_run_and_project_isolation(
                 "version": 1, "socket_path": str(transfer_socket),
                 "data_root": str(data_root), "broker_socket": str(tmp_path / "broker.sock"),
                 "allowed_uids": [os.getuid()], "socket_gid": os.getgid(),
-                "storage_limit_bytes": 16 * 1024 * 1024, "min_free_bytes": 0,
+                "storage_limit_bytes": TEST_STORAGE_LIMIT_BYTES, "min_free_bytes": 0,
             },
             lambda project, source_id: (
-                project in {"project-a", "project-b"} and source_id == "document:manual"
+                project in {"project-a", "project-b"} and source_id.startswith("document:")
             ),
         )
         os.chmod(transfer_socket, 0o660)
         transfer_thread = threading.Thread(target=transfer_server.serve_forever, daemon=True)
         transfer_thread.start()
 
-        def receive_upload(text: str, project: str = "project-a") -> tuple[Path, str, int]:
+        def receive_upload(
+            text: str, project: str = "project-a", source_id: str = "document:manual",
+            title: str = "Manual",
+        ) -> tuple[Path, str, int]:
             payload = text.encode("utf-8")
             digest = hashlib.sha256(payload).hexdigest()
             response = document_control.execute(
-                ["upload", project, "document:manual", "Manual", "txt",
+                ["upload", project, source_id, title, "txt",
                  str(len(payload)), digest],
                 stream=io.BytesIO(payload), socket_path=str(transfer_socket),
             )
@@ -198,12 +212,102 @@ def test_document_import_versions_idempotency_dry_run_and_project_isolation(
             project="project-b",
             source_id="document:manual",
             title="Manual",
-            principal="owner-a",
+            principal="owner-b",
             data_root=data_root,
         )
         assert same_bytes_other_project["version"] == 1
         assert same_bytes_other_project["version_id"] != first["version_id"]
         assert same_bytes_other_project["storage_key"] != first["storage_key"]
+
+        parallel_text = "Concurrent shared payload for separate owners.\n"
+        upload_a, _parallel_hash_a, _parallel_size_a = receive_upload(
+            parallel_text, project="project-a", source_id="document:parallel",
+            title="Parallel",
+        )
+        upload_b, _parallel_hash_b, _parallel_size_b = receive_upload(
+            parallel_text, project="project-b", source_id="document:parallel",
+            title="Parallel",
+        )
+        barrier = threading.Barrier(2)
+
+        def import_parallel(upload: Path, project: str, principal: str) -> dict:
+            barrier.wait(timeout=10)
+            return document_import.ingest_document(
+                upload, project=project, source_id="document:parallel", title="Parallel",
+                principal=principal, data_root=data_root,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            future_a = executor.submit(import_parallel, upload_a, "project-a", "owner-a")
+            future_b = executor.submit(import_parallel, upload_b, "project-b", "owner-b")
+            parallel_a = future_a.result(timeout=60)
+            parallel_b = future_b.result(timeout=60)
+        assert parallel_a["version"] == parallel_b["version"] == 1
+        assert parallel_a["document_id"] != parallel_b["document_id"]
+        assert parallel_a["version_id"] != parallel_b["version_id"]
+        assert parallel_a["storage_key"] != parallel_b["storage_key"]
+        assert document_import.ingest_document(
+            upload_a, project="project-a", source_id="document:parallel",
+            title="Parallel", principal="owner-a", data_root=data_root,
+        )["status"] == "idempotent"
+        assert document_import.ingest_document(
+            upload_b, project="project-b", source_id="document:parallel",
+            title="Parallel", principal="owner-b", data_root=data_root,
+        )["status"] == "idempotent"
+
+        from kiber_analyst.document_embed import embed_document
+
+        def shared_embedding_call(texts: list[str]):
+            return [[0.0] * 1536 for _ in texts], None
+
+        embedded_a = embed_document(
+            "document:parallel", project="project-a", principal="owner-a",
+            embedding_call=shared_embedding_call,
+        )
+        embedded_b = embed_document(
+            "document:parallel", project="project-b", principal="owner-b",
+            embedding_call=shared_embedding_call,
+        )
+        assert embedded_a["inserted"] == embedded_b["inserted"] == 1
+        repeated_a = embed_document(
+            "document:parallel", project="project-a", principal="owner-a",
+            embedding_call=shared_embedding_call,
+        )
+        repeated_b = embed_document(
+            "document:parallel", project="project-b", principal="owner-b",
+            embedding_call=shared_embedding_call,
+        )
+        assert repeated_a["inserted"] == repeated_b["inserted"] == 0
+
+        with psycopg.connect(dsn) as conn:
+            def parallel_search(project: str, principal: str) -> list[dict]:
+                return execute_search(
+                    conn, "Concurrent shared payload", project=project, vector=None,
+                    source="document", source_id="document:parallel", principal=principal,
+                )["results"]
+
+            results_a_before_revoke = parallel_search("project-a", "owner-a")
+            results_b_before_revoke = parallel_search("project-b", "owner-b")
+            assert len(results_a_before_revoke) == len(results_b_before_revoke) == 1
+            assert results_a_before_revoke[0]["segment_id"] != results_b_before_revoke[0]["segment_id"]
+            conn.execute(
+                "DELETE FROM project_access WHERE principal='owner-a' "
+                "AND project_id='00000000-0000-0000-0000-000000000101'"
+            )
+            assert parallel_search("project-a", "owner-a") == []
+            assert parallel_search("project-b", "owner-b") == results_b_before_revoke
+            assert conn.execute(
+                "SELECT count(*) FROM embeddings e JOIN document_segments ds "
+                "ON e.owner_id=ds.id::text JOIN document_extractions x ON x.id=ds.extraction_id "
+                "JOIN document_versions v ON v.id=x.version_id "
+                "JOIN documents d ON d.id=v.document_id JOIN sources s ON s.id=d.source_id "
+                "JOIN projects p ON p.id=s.project_id WHERE s.external_id='parallel' "
+                "AND e.owner_table='document_segments' AND p.slug='project-b'"
+            ).fetchone()[0] == 1
+            conn.execute(
+                "INSERT INTO project_access(project_id,principal,role,grant_source) "
+                "VALUES('00000000-0000-0000-0000-000000000101','owner-a','owner','delegation')"
+            )
 
         with psycopg.connect(dsn) as conn:
             # A missing historical status event remains visible and is
@@ -220,7 +324,7 @@ def test_document_import_versions_idempotency_dry_run_and_project_isolation(
                 source="document",
                 source_id="document:manual",
                 document_status="undetermined",
-                principal="owner-a",
+            principal="owner-b",
             )["results"]
             assert len(missing_status) == 1
             assert missing_status[0]["document_status"] == "undetermined"
@@ -660,11 +764,11 @@ def test_document_import_versions_idempotency_dry_run_and_project_isolation(
         assert reactivated_replay["version_id"] == first["version_id"]
 
         with psycopg.connect(dsn) as conn:
-            assert conn.execute("SELECT count(*) FROM sources WHERE kind='document'").fetchone()[0] == 2
-            assert conn.execute("SELECT count(*) FROM documents WHERE meta->>'kiber_document'='true'").fetchone()[0] == 2
-            assert conn.execute("SELECT count(*) FROM document_versions").fetchone()[0] == 4
-            assert conn.execute("SELECT count(*) FROM document_extractions").fetchone()[0] == 4
-            assert conn.execute("SELECT count(*) FROM document_status_events").fetchone()[0] == 5
+            assert conn.execute("SELECT count(*) FROM sources WHERE kind='document'").fetchone()[0] == 4
+            assert conn.execute("SELECT count(*) FROM documents WHERE meta->>'kiber_document'='true'").fetchone()[0] == 4
+            assert conn.execute("SELECT count(*) FROM document_versions").fetchone()[0] == 6
+            assert conn.execute("SELECT count(*) FROM document_extractions").fetchone()[0] == 6
+            assert conn.execute("SELECT count(*) FROM document_status_events").fetchone()[0] == 7
             assert conn.execute(
                 "SELECT version_number FROM document_versions v JOIN documents d ON d.id=v.document_id "
                 "JOIN sources s ON s.id=d.source_id JOIN projects p ON p.id=s.project_id "
@@ -679,7 +783,7 @@ def test_document_import_versions_idempotency_dry_run_and_project_isolation(
             assert conn.execute("SELECT count(*) FROM embeddings").fetchone()[0] == (
                 embeddings_before_reactivation
             )
-            assert conn.execute("SELECT count(*) FROM project_access").fetchone()[0] == 3
+            assert conn.execute("SELECT count(*) FROM project_access").fetchone()[0] == 4
     finally:
         if transfer_server is not None:
             transfer_server.shutdown()
@@ -795,7 +899,7 @@ def test_markdown_pdf_and_docx_full_import_search_and_citation_path(
                 "version": 1, "socket_path": str(transfer_socket),
                 "data_root": str(data_root), "broker_socket": str(tmp_path / "broker.sock"),
                 "allowed_uids": [os.getuid()], "socket_gid": os.getgid(),
-                "storage_limit_bytes": 16 * 1024 * 1024, "min_free_bytes": 0,
+                "storage_limit_bytes": TEST_STORAGE_LIMIT_BYTES, "min_free_bytes": 0,
             },
             lambda project, source_id: (
                 project == "format-project" and source_id.startswith("document:")
@@ -837,7 +941,28 @@ def test_markdown_pdf_and_docx_full_import_search_and_citation_path(
                 from kiber_analyst.document_quota import publish_policy
 
                 publish_policy(
-                    data_root, storage_limit_bytes=len(payload) * 2 - 1, min_free_bytes=0,
+                    data_root,
+                    storage_limit_bytes=MAX_WORKER_FILE_BYTES + len(payload) * 2 - 1,
+                    min_free_bytes=0,
+                )
+                with pytest.raises(DocumentImportError) as no_workspace_budget:
+                    document_import.ingest_document(
+                        staged_path, project="format-project", source_id=source_id,
+                        title=slug.title(), principal="format-owner", data_root=data_root,
+                    )
+                assert no_workspace_budget.value.code == "DOCUMENT_STORAGE_QUOTA_EXCEEDED"
+                assert staged_path.read_bytes() == payload
+                work_root = data_root / "document-work"
+                assert not work_root.exists() or not any(work_root.iterdir())
+                with psycopg.connect(dsn) as conn:
+                    assert conn.execute(
+                        "SELECT count(*) FROM sources WHERE kind='document'"
+                    ).fetchone()[0] == 0
+
+                publish_policy(
+                    data_root,
+                    storage_limit_bytes=MAX_WORKER_FILE_BYTES + len(payload) * 3 - 1,
+                    min_free_bytes=0,
                 )
                 with pytest.raises(DocumentImportError) as no_copy_budget:
                     document_import.ingest_document(
@@ -847,12 +972,13 @@ def test_markdown_pdf_and_docx_full_import_search_and_citation_path(
                 assert no_copy_budget.value.code == "DOCUMENT_STORAGE_QUOTA_EXCEEDED"
                 assert staged_path.read_bytes() == payload
                 assert not list((data_root / "document-store").rglob("*.blob"))
+                assert not work_root.exists() or not any(work_root.iterdir())
                 with psycopg.connect(dsn) as conn:
                     assert conn.execute(
                         "SELECT count(*) FROM sources WHERE kind='document'"
                     ).fetchone()[0] == 0
                 publish_policy(
-                    data_root, storage_limit_bytes=16 * 1024 * 1024, min_free_bytes=0,
+                    data_root, storage_limit_bytes=TEST_STORAGE_LIMIT_BYTES, min_free_bytes=0,
                 )
             dry_run = document_import.ingest_document(
                 staged_path, project="format-project", source_id=source_id,

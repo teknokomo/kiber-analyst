@@ -154,7 +154,7 @@ def _text_blocks(stream: BinaryIO) -> Iterator[_Block]:
 
 def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
     """Stream Markdown blocks with section-aware locators, including empty headings."""
-    decoder = codecs.getincrementaldecoder("utf-8-sig")("strict")
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
     heading_path: list[tuple[int, str]] = []
     line_number = 1
     byte_offset = 0
@@ -168,28 +168,78 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
     code_fence: tuple[str, int] | None = None
     current_line: dict[str, Any] | None = None
     line_start = True
+    first_chunk = True
+    pending_raw: bytes | None = None
+    skip_setext_underline = False
 
     heading_re = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$).*$")
     list_re = re.compile(r"^ {0,3}(?:[-+*][ \t]+|[0-9]{1,9}[.)][ \t]+).*$")
     fence_re = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
     table_re = re.compile(r"^ {0,3}.*\|.*$")
+    setext_re = re.compile(rb" {0,3}(=+|-+)[ \t]*(?:\r?\n)?\Z")
 
     while True:
-        raw = stream.readline(MAX_READ_BYTES)
+        raw = pending_raw if pending_raw is not None else stream.readline(MAX_READ_BYTES)
+        pending_raw = None
         final = not raw
+        raw_start = byte_offset
+        pending_bytes = len(decoder.getstate()[0])
+        bom_bytes = 0
+        if raw and first_chunk and raw.startswith(b"\xef\xbb\xbf"):
+            bom_bytes = 3
+        decoded_input = raw[bom_bytes:]
         try:
-            decoded = decoder.decode(raw, final=final)
+            decoded = decoder.decode(decoded_input, final=final)
         except UnicodeDecodeError as exc:
             raise DocumentExtractionError("INVALID_UTF8", "Markdown input is not valid UTF-8") from exc
-        raw_start = byte_offset
+        decoded_byte_start = raw_start + bom_bytes - pending_bytes
         byte_offset += len(raw)
+        if raw:
+            first_chunk = False
         is_complete_line = final or raw.endswith(b"\n")
-        if line_start and not final:
+
+        if skip_setext_underline:
+            line_number += 1
+            line_start = True
+            current_line = None
+            skip_setext_underline = False
+            if final:
+                break
+            continue
+
+        if line_start and decoded:
             line_value = decoded.rstrip("\r\n")
             if "\x00" in decoded:
                 raise DocumentExtractionError("INVALID_TEXT_CONTENT", "Markdown contains a NUL byte")
+            is_setext = False
+            if (code_fence is None and is_complete_line and line_value.strip()
+                    and not heading_re.match(line_value) and not list_re.match(line_value)
+                    and not fence_re.match(line_value)
+                    and not (table_re.match(line_value) and line_value.count("|") >= 2)):
+                next_raw = stream.readline(MAX_READ_BYTES)
+                complete_next_line = bool(next_raw) and (
+                    next_raw.endswith(b"\n") or len(next_raw) < MAX_READ_BYTES
+                )
+                setext_match = (
+                    setext_re.fullmatch(next_raw)
+                    if complete_next_line else None
+                )
+                if setext_match is not None:
+                    pending_raw = next_raw
+                    skip_setext_underline = True
+                    heading_level = 1 if setext_match.group(1).startswith(b"=") else 2
+                    heading_title = line_value.strip()
+                    heading_path = [
+                        (level, title) for level, title in heading_path
+                        if level < heading_level
+                    ]
+                    heading_path.append((heading_level, heading_title))
+                    is_setext = True
+                elif next_raw:
+                    pending_raw = next_raw
             if code_fence is not None:
                 kind = "markdown_code"
+                line_code_fence = code_fence[0]
                 match = re.match(r"^ {0,3}(`{3,}|~{3,})[ \t]*$", line_value)
                 closes_code = bool(
                     match and match.group(1)[0] == code_fence[0]
@@ -204,25 +254,34 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
                     kind = "markdown_code"
                     marker = fence.group(1)
                     code_fence = (marker[0], len(marker))
+                    line_code_fence = code_fence[0]
                     paragraph_id = list_id = table_id = None
                     code_id = None
+                elif is_setext:
+                    kind = "markdown_heading"
+                    line_code_fence = None
+                    paragraph_id = list_id = table_id = code_id = None
                 elif heading_re.match(line_value):
                     hashes = len(line_value.lstrip(" ").split(None, 1)[0])
                     title = line_value.lstrip(" ")[hashes:].strip().rstrip("#").strip()
                     heading_path = [(level, text) for level, text in heading_path if level < hashes]
                     heading_path.append((hashes, title))
                     kind = "markdown_heading"
+                    line_code_fence = None
                     paragraph_id = list_id = table_id = code_id = None
                 elif not line_value.strip():
                     kind = "markdown_blank"
+                    line_code_fence = None
                     paragraph_id = list_id = table_id = code_id = None
                 elif list_re.match(line_value):
                     kind = "markdown_list"
+                    line_code_fence = None
                     paragraph_id = table_id = code_id = None
                     block_number += 1
                     list_id = block_number
                 elif table_re.match(line_value) and line_value.count("|") >= 2:
                     kind = "markdown_table"
+                    line_code_fence = None
                     paragraph_id = list_id = code_id = None
                     if table_id is None:
                         block_number += 1
@@ -231,6 +290,7 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
                     table_row += 1
                 else:
                     kind = "markdown_paragraph"
+                    line_code_fence = None
                     list_id = table_id = code_id = None
                     if paragraph_id is None:
                         block_number += 1
@@ -259,9 +319,9 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
                 "section_path": [title for _level, title in heading_path],
                 "line_start": line_number,
                 "line_char_offset": 0,
-                "byte_start": raw_start,
+                "byte_start": decoded_byte_start,
                 "table_row": table_row,
-                "code_fence": code_fence[0] if code_fence else None,
+                "code_fence": line_code_fence,
                 "code_language": (
                     fence_re.match(line_value).group(2).strip().split(maxsplit=1)[0]
                     if kind == "markdown_code" and fence_re.match(line_value)
@@ -279,7 +339,7 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
                     "kind": "markdown_paragraph", "block": block_number + 1,
                     "section_path": [title for _level, title in heading_path],
                     "line_start": line_number, "line_char_offset": 0,
-                    "byte_start": raw_start, "table_row": 0,
+                    "byte_start": decoded_byte_start, "table_row": 0,
                     "code_fence": None, "code_language": None,
                 }
             for start in range(0, len(decoded), MAX_SEGMENT_CHARS):
@@ -293,8 +353,8 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
                     "line_end": line_number,
                     "start": current_line["line_char_offset"] + start,
                     "end": current_line["line_char_offset"] + end,
-                    "byte_start": raw_start + len(decoded[:start].encode("utf-8")),
-                    "byte_end": raw_start + len(decoded[:end].encode("utf-8")),
+                    "byte_start": decoded_byte_start + len(decoded[:start].encode("utf-8")),
+                    "byte_end": decoded_byte_start + len(decoded[:end].encode("utf-8")),
                     "section_path": current_line["section_path"],
                 }
                 if kind == "markdown_table":
@@ -401,6 +461,7 @@ def _docx_zip_warnings(stream: BinaryIO) -> list[dict[str, Any]]:
             has_hyperlinks = False
             has_list_numbering = False
             has_custom_xml = False
+            has_content_controls = False
             with archive.open("word/document.xml") as document_xml:
                 for event, element in ET.iterparse(document_xml, events=("start", "end")):
                     if event == "start":
@@ -416,6 +477,8 @@ def _docx_zip_warnings(stream: BinaryIO) -> list[dict[str, Any]]:
                             has_list_numbering = True
                         elif element.tag == f"{word_ns}customXml":
                             has_custom_xml = True
+                        elif element.tag == f"{word_ns}sdt":
+                            has_content_controls = True
                     if event == "end":
                         element.clear()
             if used_styles and "word/styles.xml" in names and not has_list_numbering:
@@ -440,6 +503,8 @@ def _docx_zip_warnings(stream: BinaryIO) -> list[dict[str, Any]]:
                 result.append({"reason": "list_numbering_not_extracted"})
             if has_custom_xml:
                 result.append({"reason": "custom_xml_not_extracted"})
+            if has_content_controls:
+                result.append({"reason": "content_controls_not_extracted"})
         stream.seek(0)
     except DocumentExtractionError:
         raise
