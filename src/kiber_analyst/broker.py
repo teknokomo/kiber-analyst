@@ -1124,9 +1124,6 @@ class Broker:
         return entry, fingerprint, parsed or telegram_parts
 
     def source_list(self, owner, project=None):
-        grants = {row['project'] for row in self.db.execute(
-            'SELECT project FROM project_grants WHERE owner=?', (owner,),
-        )}
         static_sources = {
             (source_id, entry.get('project'), source_id.split(':', 1)[0])
             for source_id, entry in self.sources.items()
@@ -1135,19 +1132,33 @@ class Broker:
         if project is not None:
             if not isinstance(project, str) or SLUG_RE.fullmatch(project) is None:
                 raise Refused('INVALID_PROJECT')
-            static_for_project = {record for record in static_sources if record[1] == project}
-            try:
-                project_allowed = self._project_granted(owner, project)
-            except Refused:
-                if not static_for_project:
-                    raise
-                project_allowed = False
-            if not project_allowed and not static_for_project:
-                raise Refused('PROJECT_NOT_ALLOWED')
-            static_sources = static_for_project
-            granted_projects = {project} if project_allowed else set()
+            project_allowed = self._project_granted(owner, project)
+            if not project_allowed:
+                legacy_static_project = (
+                    self.project_policy is None
+                    and any(record[1] == project for record in static_sources)
+                )
+                if not legacy_static_project:
+                    raise Refused('PROJECT_NOT_ALLOWED')
+            visible_projects = {project}
         else:
-            granted_projects = self._accessible_projects() | grants
+            if self.project_policy is not None:
+                # A project grant row is a historical broker record, not an
+                # authorization source once the installation has a live
+                # project policy.  Resolve every source against current rights.
+                visible_projects = self._accessible_projects()
+            else:
+                grants = {row['project'] for row in self.db.execute(
+                    'SELECT project FROM project_grants WHERE owner=?', (owner,),
+                )}
+                # Preserve the legacy static-source and broker-grant behavior
+                # when no project policy is configured.
+                visible_projects = self.authorized_projects | grants
+        if self.project_policy is not None:
+            static_sources = {
+                record for record in static_sources if record[1] in visible_projects
+            }
+        granted_projects = visible_projects
         records = set(static_sources)
         records.update(
             (row['source'], row['project'], row['provider'])

@@ -185,7 +185,10 @@ def test_project_policy_uses_fixed_principal_and_inherits_new_project_rights(con
     app.project_access_check = lambda principal, project, **_kwargs: (
         principal == "control-agent" and project in allowed
     )
-    monkeypatch.setattr(app, "_accessible_projects", lambda: set(allowed))
+    monkeypatch.setattr(
+        app, "_accessible_projects",
+        lambda: set(allowed) if app.control_principal == "control-agent" else set(),
+    )
 
     assert app._project_granted("client", PROJECT) is True
     assert app._project_granted("client", "foreign") is False
@@ -208,7 +211,7 @@ def test_project_policy_uses_fixed_principal_and_inherits_new_project_rights(con
     assert created["created"] is True
 
 
-def test_v2_policy_preserves_legacy_static_source_without_project_wide_access(control):
+def test_v2_policy_hides_legacy_static_source_without_current_project_access(control, monkeypatch):
     app, _projects, _jobs, _submitted, _api_calls = control
     policy = ProjectAccessPolicy(
         version=2,
@@ -226,9 +229,10 @@ def test_v2_policy_preserves_legacy_static_source_without_project_wide_access(co
     app.project_access_check = lambda *_args, **_kwargs: False
     app.sources[GITHUB_SOURCE] = {"project": PROJECT, "label": "Legacy static"}
 
-    assert app.handle("client", "source-list", PROJECT)["sources"] == [
-        {"source_id": GITHUB_SOURCE, "project": PROJECT, "provider": "github"},
-    ]
+    monkeypatch.setattr(app, "_accessible_projects", lambda: set())
+    with pytest.raises(broker.Refused, match="PROJECT_NOT_ALLOWED"):
+        app.handle("client", "source-list", PROJECT)
+    assert app.handle("client", "source-list")["sources"] == []
     with pytest.raises(broker.Refused, match="PROJECT_NOT_ALLOWED"):
         app._managed_source_entry("client", GITHUB_SOURCE, PROJECT)
     with pytest.raises(broker.Refused, match="PROJECT_NOT_ALLOWED"):
@@ -241,6 +245,88 @@ def test_v2_policy_preserves_legacy_static_source_without_project_wide_access(co
     }
     with pytest.raises(broker.Refused, match="PROJECT_NOT_ALLOWED"):
         app._asr_source_scope("client", TELEGRAM_SOURCE)
+
+
+def test_source_list_tracks_current_project_rights_for_managed_and_legacy_sources(
+    control, monkeypatch,
+):
+    app, _projects, _jobs, _submitted, _api_calls = control
+    allowed = {PROJECT}
+    policy = ProjectAccessPolicy(
+        version=2,
+        installation_owner="install-owner",
+        control_principal="control-agent",
+        delegated_principals=frozenset({"control-agent"}),
+        authorized_projects=frozenset(),
+        legacy_project_owners={},
+        legacy_project_delegations={},
+        allow_project_create=True,
+    )
+    app.project_policy = policy
+    app.control_principal = policy.control_principal
+    app.project_access_check = lambda principal, project, **_kwargs: (
+        principal == "control-agent" and project in allowed
+    )
+    monkeypatch.setattr(
+        app, "_accessible_projects",
+        lambda: set(allowed) if app.control_principal == "control-agent" else set(),
+    )
+    app.sources[TELEGRAM_SOURCE] = {"project": PROJECT, "hashes": {}}
+    app.handle("client", "source-add", GITHUB_SOURCE, PROJECT)
+    # A grant row records that the broker once granted this project. It must
+    # not restore visibility after the authoritative project policy revokes it.
+    with app.db:
+        app.db.execute(
+            "INSERT INTO project_grants(owner,project,title,request_key,created) "
+            "VALUES(?,?,?,?,?)",
+            ("client", PROJECT, "Sample Project", "historical", "2026-01-01T00:00:00Z"),
+        )
+        app.db.execute(
+            "INSERT INTO managed_sources(owner,source,project,provider,metadata,added) "
+            "VALUES(?,?,?,?,?,?)",
+            ("other-owner", "gitlab:foreign/repo", PROJECT, "gitlab", "{}", "now"),
+        )
+        app.db.execute(
+            "INSERT INTO project_grants(owner,project,title,request_key,created) "
+            "VALUES(?,?,?,?,?)",
+            ("client", "foreign-project", "Foreign", "historical-foreign", "2026-01-01T00:00:00Z"),
+        )
+        app.db.execute(
+            "INSERT INTO managed_sources(owner,source,project,provider,metadata,added) "
+            "VALUES(?,?,?,?,?,?)",
+            ("client", "gitverse:foreign/repo", "foreign-project", "gitverse", "{}", "now"),
+        )
+
+    expected = {
+        "sources": [
+            {"source_id": GITHUB_SOURCE, "project": PROJECT, "provider": "github"},
+            {"source_id": TELEGRAM_SOURCE, "project": PROJECT, "provider": "telegram"},
+        ],
+    }
+    assert app.handle("client", "source-list") == expected
+    assert app.handle("client", "source-list", PROJECT) == expected
+    assert app.handle("other-owner", "source-list")["sources"] == [
+        {"source_id": "gitlab:foreign/repo", "project": PROJECT, "provider": "gitlab"},
+        {"source_id": TELEGRAM_SOURCE, "project": PROJECT, "provider": "telegram"},
+    ]
+    assert GITHUB_SOURCE not in {
+        item["source_id"] for item in app.handle("other-owner", "source-list")["sources"]
+    }
+
+    app.control_principal = "different-user"
+    assert app.handle("client", "source-list") == {"sources": []}
+    with pytest.raises(broker.Refused, match="PROJECT_NOT_ALLOWED"):
+        app.handle("client", "source-list", PROJECT)
+    app.control_principal = "control-agent"
+
+    allowed.clear()
+    assert app.handle("client", "source-list") == {"sources": []}
+    with pytest.raises(broker.Refused, match="PROJECT_NOT_ALLOWED"):
+        app.handle("client", "source-list", PROJECT)
+
+    allowed.add(PROJECT)
+    assert app.handle("client", "source-list") == expected
+    assert app.handle("client", "source-list", PROJECT) == expected
 
 
 def test_sources_are_project_scoped_and_external_registration_is_idempotent(control):
