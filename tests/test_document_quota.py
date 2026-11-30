@@ -167,6 +167,52 @@ reserve(root, 5, storage_limit_bytes=100, min_free_bytes=0,
     release(root, lease)
 
 
+def test_cleanup_io_error_releases_quota_lock_and_can_be_retried(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    root = _root(tmp_path / "data")
+    relative = "document-work/0123456789abcdef0123456789abcdef"
+    workdir = root / relative
+    script = """
+import sys
+from pathlib import Path
+from kiber_analyst.document_quota import reserve
+root = Path(sys.argv[1])
+work = root / sys.argv[2]
+work.mkdir(mode=0o700, parents=True)
+artifact = work / 'segments.jsonl'
+artifact.write_text('incomplete', encoding='utf-8')
+artifact.chmod(0o600)
+reserve(root, 32, storage_limit_bytes=100, min_free_bytes=0,
+        excluded_paths=[], cleanup_paths=[sys.argv[2]])
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(__file__).parents[1] / "src")
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(root), relative],
+        cwd=Path(__file__).parents[1], env=env, check=False, timeout=10,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    assert completed.returncode == 0, completed.stderr.decode("utf-8", errors="replace")
+    artifact = workdir / "segments.jsonl"
+    before = len(os.listdir("/proc/self/fd"))
+
+    def fail_cleanup(_path: Path) -> None:
+        raise OSError("synthetic EIO")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(document_quota.shutil, "rmtree", fail_cleanup)
+        with pytest.raises(DocumentQuotaError) as unavailable:
+            reserve(root, 1, storage_limit_bytes=100, min_free_bytes=0, excluded_paths=[])
+        assert unavailable.value.code == "DOCUMENT_STORAGE_QUOTA_UNAVAILABLE"
+
+    assert artifact.read_text(encoding="utf-8") == "incomplete"
+    assert len(os.listdir("/proc/self/fd")) == before
+    lease = reserve(root, 1, storage_limit_bytes=100, min_free_bytes=0, excluded_paths=[])
+    assert not workdir.exists()
+    release(root, lease)
+
+
 def test_unrecognized_or_symlinked_storage_is_not_counted_or_removed(tmp_path: Path) -> None:
     root = _root(tmp_path / "data")
     external = tmp_path / "external"
@@ -252,3 +298,37 @@ def test_sparse_reserved_file_uses_actual_allocated_blocks(tmp_path: Path, monke
         )
 
     assert full.value.code == "DOCUMENT_STORAGE_QUOTA_EXCEEDED"
+
+
+def test_sparse_workspace_keeps_unallocated_reservation_until_blocks_exist(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    root = _root(tmp_path / "data")
+    work_rel = "document-work/0123456789abcdef0123456789abcdef"
+    work = root / work_rel
+    lease = reserve(
+        root, 1_000_000, storage_limit_bytes=2_000_000, min_free_bytes=0,
+        excluded_paths=[], cleanup_paths=[work_rel],
+    )
+    work.mkdir(mode=0o700)
+    sparse = work / "segments.jsonl"
+    with sparse.open("wb") as stream:
+        stream.truncate(1_000_000)
+    sparse.chmod(0o600)
+    if sparse.stat().st_blocks != 0:
+        release(root, lease)
+        pytest.skip("filesystem allocates blocks for sparse files")
+
+    assert document_quota._directory_usage(work) == (1_000_000, 0)
+    monkeypatch.setattr(
+        document_quota.shutil, "disk_usage",
+        lambda _path: SimpleNamespace(total=2_000_000, used=999_995, free=1_000_005),
+    )
+    with pytest.raises(DocumentQuotaError) as full:
+        reserve(
+            root, 4, storage_limit_bytes=2_000_000, min_free_bytes=10,
+            excluded_paths=[],
+        )
+
+    assert full.value.code == "DOCUMENT_STORAGE_QUOTA_EXCEEDED"
+    release(root, lease)

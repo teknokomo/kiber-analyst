@@ -33,15 +33,68 @@ jobs:
         run: python -m pip install -e '.[test,db,connectors,mcp,documents]'
       - name: Give the unprivileged test account access to the checkout
         run: chown -R nobody:nogroup "$GITHUB_WORKSPACE"
-      - name: Exercise migrations and document import in disposable PostgreSQL
+      - name: Exercise migrations and document import through loopback PostgreSQL
         env:
-          KIBER_ANALYST_MIGRATION_TEST_ADMIN_DSN: postgresql://postgres:postgres@postgres:5432/postgres
-        run: >-
-          runuser -u nobody -- env PATH="$PATH"
-          KIBER_ANALYST_MIGRATION_TEST_ADMIN_DSN="$KIBER_ANALYST_MIGRATION_TEST_ADMIN_DSN"
-          python -m pytest -v tests/test_migration_runner_postgres.py
-          tests/test_external_check_constraints_postgres.py
-          tests/test_document_import_postgres.py
+          KIBER_ANALYST_MIGRATION_TEST_ADMIN_DSN: postgresql://postgres:postgres@127.0.0.1:5433/postgres
+        run: |
+          cat > "$RUNNER_TEMP/kiber-pg-loopback-proxy.py" <<'PY'
+          import select
+          import socket
+          import socketserver
+
+          class Handler(socketserver.BaseRequestHandler):
+              def handle(self):
+                  try:
+                      upstream = socket.create_connection(("postgres", 5432), timeout=5)
+                  except OSError:
+                      return
+                  with upstream:
+                      peers = {self.request: upstream, upstream: self.request}
+                      while peers:
+                          ready, _, _ = select.select(tuple(peers), (), (), 30)
+                          for source in ready:
+                              try:
+                                  payload = source.recv(65536)
+                              except OSError:
+                                  return
+                              destination = peers[source]
+                              if not payload:
+                                  peers.pop(source)
+                                  try:
+                                      destination.shutdown(socket.SHUT_WR)
+                                  except OSError:
+                                      pass
+                                  continue
+                              try:
+                                  destination.sendall(payload)
+                              except OSError:
+                                  return
+
+          class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+              allow_reuse_address = True
+              daemon_threads = True
+
+          with Server(("127.0.0.1", 5433), Handler) as server:
+              server.serve_forever()
+          PY
+          python "$RUNNER_TEMP/kiber-pg-loopback-proxy.py" >"$RUNNER_TEMP/kiber-pg-loopback-proxy.log" 2>&1 &
+          proxy_pid=$!
+          trap 'kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" 2>/dev/null || true' EXIT
+          ready=0
+          for attempt in $(seq 1 30); do
+            if python -c 'import os, psycopg; psycopg.connect(os.environ["KIBER_ANALYST_MIGRATION_TEST_ADMIN_DSN"], connect_timeout=1).close()' 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" -eq 1
+          runuser -u nobody -- env PATH="$PATH" \
+            KIBER_ANALYST_MIGRATION_TEST_ADMIN_DSN="$KIBER_ANALYST_MIGRATION_TEST_ADMIN_DSN" \
+            python -m pytest -v \
+              tests/test_migration_runner_postgres.py \
+              tests/test_external_check_constraints_postgres.py \
+              tests/test_document_import_postgres.py
 
   telegram-postgres:
     runs-on: ubuntu-latest
@@ -105,10 +158,6 @@ jobs:
       options: --security-opt seccomp=unconfined
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
       - uses: actions/setup-node@v4
         with:
           node-version: "20"

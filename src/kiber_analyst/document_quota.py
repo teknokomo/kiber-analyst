@@ -310,7 +310,7 @@ def _directory_usage(path: Path) -> tuple[int, int]:
         if links != occurrences[inode]:
             _fail("DOCUMENT_STORAGE_UNSAFE")
         logical += size
-        allocated += blocks or size
+        allocated += blocks
     return logical, allocated
 
 
@@ -420,6 +420,10 @@ def reserve(
             allocated += _allocated_excluded(root, external_paths)
         own_allocated = _allocated_excluded(root, normalized)
         free = shutil.disk_usage(root).free
+        # The configured quota is logical; the free-space gate reserves the
+        # still-unallocated part as a conservative byte-for-byte upper bound.
+        # Filesystems that compress or deduplicate may be rejected early, but
+        # the check must never assume those savings before they are realized.
         if (used + reserved + size_bytes > storage_limit_bytes
                 or free - max(0, reserved - allocated)
                 - max(0, size_bytes - own_allocated) - min_free_bytes < 0):
