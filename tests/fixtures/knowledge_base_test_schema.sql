@@ -17,6 +17,20 @@ CREATE TABLE projects (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE TABLE project_access (
+  project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  principal text NOT NULL CHECK (principal ~ '^[a-z0-9][a-z0-9_-]{0,39}$'),
+  role text NOT NULL CHECK (role IN ('reader', 'manager', 'owner')),
+  grant_source text NOT NULL CHECK (
+    grant_source IN ('project_creation', 'legacy_metadata', 'delegation')
+  ),
+  granted_by text CHECK (granted_by IS NULL OR granted_by ~ '^[a-z0-9][a-z0-9_-]{0,39}$'),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (project_id, principal)
+);
+CREATE INDEX idx_project_access_principal_role
+  ON project_access (principal, role, project_id);
+
 CREATE TABLE sources (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -105,11 +119,12 @@ INSERT INTO schema_migrations(version) VALUES ('0001_init'), ('0002_telegram'), 
 GRANT USAGE, CREATE ON SCHEMA public TO knowledge_owner;
 GRANT SELECT, INSERT ON schema_migrations TO knowledge_owner;
 GRANT REFERENCES ON projects TO knowledge_owner;
-GRANT SELECT ON projects, sources, documents, segments, embeddings, runs TO knowledge_owner;
+GRANT SELECT ON projects, project_access, sources, documents, segments, embeddings, runs TO knowledge_owner;
 
 GRANT USAGE ON SCHEMA public TO knowledge_app;
-GRANT SELECT ON projects, sources, documents, segments, embeddings, schema_migrations TO knowledge_app;
+GRANT SELECT ON projects, project_access, sources, documents, segments, embeddings, schema_migrations TO knowledge_app;
 GRANT SELECT, INSERT, UPDATE ON projects, sources, documents, segments TO knowledge_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON project_access TO knowledge_app;
 GRANT SELECT, INSERT, UPDATE ON runs TO knowledge_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON embeddings TO knowledge_app;
 GRANT USAGE, SELECT ON SEQUENCE segments_id_seq, embeddings_id_seq TO knowledge_app;

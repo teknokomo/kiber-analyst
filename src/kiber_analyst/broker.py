@@ -36,7 +36,12 @@ from kiber_analyst.media_limits import (
     validate_telegram_media_limit,
 )
 from kiber_analyst.media_resume import resumed_photos
-from kiber_analyst.project_catalog import SLUG_RE, read_project_policy
+from kiber_analyst.project_catalog import (
+    SLUG_RE,
+    ProjectAccessPolicy,
+    project_access_allowed,
+    read_project_access_policy,
+)
 from kiber_analyst.project_catalog import request_key as project_request_key
 from kiber_analyst.telegram_source import parse_telegram_source, telegram_scope_directory
 
@@ -581,16 +586,25 @@ def media_revision(root, chat, topic):
 
 class Broker:
     def __init__(self, root, sources, worker_api=api_call, submit=submit_command,
-                 authorized_projects=None, allow_project_create=False):
+                 authorized_projects=None, allow_project_create=False,
+                 project_policy: ProjectAccessPolicy | None = None,
+                 project_access_check=None):
         self.root = root
         self.sources = sources
-        self.authorized_projects = set(authorized_projects or ())
+        self.project_policy = project_policy
+        self.project_access_check = project_access_check
+        self.control_principal = project_policy.control_principal if project_policy else 'client'
+        self.authorized_projects = set(
+            project_policy.authorized_projects if project_policy else authorized_projects or ()
+        )
         self.legacy_source_projects = {
             source_id: entry['project']
             for source_id, entry in sources.items()
             if isinstance(entry, dict) and isinstance(entry.get('project'), str)
         }
-        self.allow_project_create = bool(allow_project_create)
+        self.allow_project_create = bool(
+            project_policy.allow_project_create if project_policy else allow_project_create
+        )
         self.worker_api = worker_api
         self.submit = submit
         self.db = sqlite3.connect(root / 'broker' / 'requests.sqlite3')
@@ -735,6 +749,22 @@ class Broker:
         return variants
 
     def _project_granted(self, owner, project):
+        if self.project_policy is not None:
+            # `owner` remains the stable broker request namespace (`client`)
+            # for compatibility with queued requests. Authorization uses the
+            # principal fixed in the root-owned control policy.
+            if not isinstance(project, str):
+                return False
+            try:
+                check = self.project_access_check or project_access_allowed
+                return bool(check(
+                    self.control_principal, project,
+                    policy=self.project_policy, minimum_role='manager',
+                ))
+            except JobsError:
+                raise Refused('PROJECT_ACCESS_UNAVAILABLE') from None
+            except Exception:
+                raise Refused('PROJECT_ACCESS_UNAVAILABLE') from None
         if project in self.authorized_projects:
             return True
         return self.db.execute(
@@ -887,23 +917,54 @@ class Broker:
         projects = catalog.get('projects') if isinstance(catalog, dict) else None
         if not isinstance(projects, list):
             raise Refused('PROJECT_CATALOG_UNAVAILABLE')
-        grants = {
-            row['project'] for row in self.db.execute(
-                'SELECT project FROM project_grants WHERE owner=?', (owner,),
-            )
-        }
+        if self.project_policy is not None:
+            visible_slugs = self._accessible_projects()
+        else:
+            grants = {
+                row['project'] for row in self.db.execute(
+                    'SELECT project FROM project_grants WHERE owner=?', (owner,),
+                )
+            }
+            visible_slugs = self.authorized_projects | grants
         visible = []
         for item in projects:
             if not isinstance(item, dict):
                 continue
             slug, title = item.get('slug'), item.get('title')
             if (isinstance(slug, str) and SLUG_RE.fullmatch(slug)
-                    and isinstance(title, str) and (slug in self.authorized_projects or slug in grants)):
+                    and isinstance(title, str) and slug in visible_slugs):
                 visible.append({'slug': slug, 'title': title})
         return {'projects': visible}
 
+    def _accessible_projects(self):
+        """Return projects visible to the configured control principal."""
+        if self.project_policy is None:
+            return set(self.authorized_projects)
+        from kiber_analyst.project_access import accessible_project_slugs
+
+        try:
+            with self._project_connection() as conn, conn.transaction():
+                conn.execute("SET TRANSACTION READ ONLY")
+                conn.execute("SET LOCAL statement_timeout='10s'")
+                return set(accessible_project_slugs(
+                    conn,
+                    principal=self.control_principal,
+                    minimum_role='reader',
+                    policy=self.project_policy,
+                ))
+        except Exception:
+            raise Refused('PROJECT_ACCESS_UNAVAILABLE') from None
+
+    @staticmethod
+    def _project_connection():
+        from kiber_analyst.project_catalog import _connect
+
+        return _connect()
+
     def project_create(self, owner, slug, title):
-        if not self.allow_project_create:
+        if (not self.allow_project_create
+                or (self.project_policy is not None
+                    and not self.project_policy.may_create_project(self.control_principal))):
             raise Refused('PROJECT_CREATE_DISABLED')
         if (not isinstance(slug, str) or SLUG_RE.fullmatch(slug) is None
                 or not isinstance(title, str) or not title.strip() or len(title.strip()) > 120
@@ -920,10 +981,19 @@ class Broker:
                 raise Refused('PROJECT_ALREADY_EXISTS')
             return {'slug': slug, 'title': title, 'created': False}
         try:
-            created = self.worker_api(
-                'project-catalog', mode='create', slug=slug, title=title,
-                owner=owner, request_key=key,
-            )
+            if self.project_policy is None:
+                created = self.worker_api(
+                    'project-catalog', mode='create', slug=slug, title=title,
+                    owner=owner, request_key=key,
+                )
+            else:
+                created = self.worker_api(
+                    'project-catalog', mode='create', slug=slug, title=title,
+                    owner=self.project_policy.installation_owner,
+                    requester=self.control_principal,
+                    delegated_principals=sorted(self.project_policy.delegated_principals),
+                    request_key=key,
+                )
         except JobsError as exc:
             if 'PROJECT_ALREADY_EXISTS' in str(exc):
                 raise Refused('PROJECT_ALREADY_EXISTS') from None
@@ -957,7 +1027,8 @@ class Broker:
             (owner, source_id, project),
         ).fetchone()
         static = self.sources.get(source_id)
-        if registered is None and not (isinstance(static, dict) and static.get('project') == project):
+        static_matches = isinstance(static, dict) and static.get('project') == project
+        if registered is None and not static_matches:
             raise Refused('SOURCE_NOT_REGISTERED')
         entry = {'project': project}
         if telegram_parts is not None:
@@ -1056,7 +1127,6 @@ class Broker:
         grants = {row['project'] for row in self.db.execute(
             'SELECT project FROM project_grants WHERE owner=?', (owner,),
         )}
-        granted_projects = self.authorized_projects | grants
         static_sources = {
             (source_id, entry.get('project'), source_id.split(':', 1)[0])
             for source_id, entry in self.sources.items()
@@ -1066,10 +1136,18 @@ class Broker:
             if not isinstance(project, str) or SLUG_RE.fullmatch(project) is None:
                 raise Refused('INVALID_PROJECT')
             static_for_project = {record for record in static_sources if record[1] == project}
-            if project not in granted_projects and not static_for_project:
+            try:
+                project_allowed = self._project_granted(owner, project)
+            except Refused:
+                if not static_for_project:
+                    raise
+                project_allowed = False
+            if not project_allowed and not static_for_project:
                 raise Refused('PROJECT_NOT_ALLOWED')
             static_sources = static_for_project
-            granted_projects = {project} if project in granted_projects else set()
+            granted_projects = {project} if project_allowed else set()
+        else:
+            granted_projects = self._accessible_projects() | grants
         records = set(static_sources)
         records.update(
             (row['source'], row['project'], row['provider'])
@@ -3641,10 +3719,9 @@ def main():
         SOCKET.unlink(missing_ok=True)
         with socketserver.UnixStreamServer(str(SOCKET), Handler) as server:
             server.uid = int(os.environ.get("KIBER_ANALYST_BROKER_PEER_UID", str(os.getuid())))
-            authorized_projects, allow_project_create = read_project_policy(PROJECT_ACCESS)
+            project_policy = read_project_access_policy(PROJECT_ACCESS)
             server.broker = Broker(
-                ROOT, registry(CONFIG), authorized_projects=authorized_projects,
-                allow_project_create=allow_project_create,
+                ROOT, registry(CONFIG), project_policy=project_policy,
             )
             SOCKET.chmod(0o660)
             server.serve_forever()

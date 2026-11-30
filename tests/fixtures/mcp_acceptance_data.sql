@@ -1,6 +1,9 @@
 INSERT INTO projects(id,slug,title)
 VALUES ('00000000-0000-0000-0000-000000000001','sample-project','Example Community');
 
+INSERT INTO project_access(project_id,principal,role,grant_source,granted_by)
+VALUES ('00000000-0000-0000-0000-000000000001','client','manager','delegation','test-fixture');
+
 INSERT INTO sources(id,project_id,kind,external_id,title)
 VALUES (
   '00000000-0000-0000-0000-000000000010',

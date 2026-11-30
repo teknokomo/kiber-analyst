@@ -26,6 +26,14 @@ does not store a per-file checksum; historical applied-file checksums are
 therefore verified against the reviewed manifest in the checkout, not against
 a checksum column in PostgreSQL.
 
+Migration `0009_project_access` adds project-scoped `reader`, `manager`, and
+`owner` roles. It migrates only explicit owner/creator metadata written by the
+managed project catalog. The old broker value `client` was a transport label,
+not proof of installation ownership, and is deliberately not assigned. Projects
+without reliable provenance remain inaccessible until the installation owner
+confirms their ownership once and an operator maps them in the root-owned
+project policy. Do not infer ownership from slugs, sources, or stored content.
+
 ## Run
 
 Use a maintenance window and a PostgreSQL role with the privileges required by

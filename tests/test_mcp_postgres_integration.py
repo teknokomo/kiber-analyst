@@ -61,7 +61,8 @@ def service(mcp_config: MCPConfig) -> ToolService:
         }
 
     return ToolService(
-        mcp_config, connection_factory=readonly_connection, worker_call=worker_call
+        mcp_config, connection_factory=readonly_connection, worker_call=worker_call,
+        principal_provider=lambda: "client",
     )
 
 

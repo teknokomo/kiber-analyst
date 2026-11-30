@@ -15,7 +15,14 @@ from typing import Any
 from kiber_analyst.config_paths import runtime_path
 from kiber_analyst.embedding_contract import DIMENSIONS, MODEL_KEY
 from kiber_analyst.errors import SearchError
+from kiber_analyst.jobqueue import JobsError
+from kiber_analyst.project_access import (
+    has_project_access,
+    valid_principal,
+)
+from kiber_analyst.project_catalog import ProjectAccessPolicy, read_project_access_policy
 from kiber_analyst.search_core import execute_search
+from kiber_analyst_mcp.auth import current_principal
 from kiber_analyst_mcp.config import MCPConfig
 from kiber_analyst_mcp.db import readonly_connection
 
@@ -94,10 +101,16 @@ class ToolService:
         *,
         connection_factory: Callable[[MCPConfig],Any] = readonly_connection,
         worker_call: Callable[...,dict[str,Any]] = worker_query_embedding,
+        principal_provider: Callable[[], str | None] = current_principal,
+        policy_provider: Callable[[], ProjectAccessPolicy] | None = None,
     ) -> None:
         self.config=config
         self.connection_factory=connection_factory
         self.worker_call=worker_call
+        self.principal_provider=principal_provider
+        self.policy_provider=policy_provider or (
+            lambda: read_project_access_policy(config.project_policy_path)
+        )
 
     def _guarded(self,name:str,operation:Callable[[],dict[str,Any]],*,query_sha256:str|None=None)->dict[str,Any]:
         started=time.monotonic()
@@ -118,6 +131,58 @@ class ToolService:
         with self.connection_factory(self.config) as conn, conn.cursor() as cursor:
             cursor.execute("SELECT 1 FROM projects WHERE slug=%s",(project,))
             return cursor.fetchone() is not None
+
+    def _access_context(self) -> tuple[str, ProjectAccessPolicy]:
+        principal = self.principal_provider()
+        if not valid_principal(principal):
+            raise ToolFailure("unauthorized", "An authenticated project principal is required")
+        try:
+            policy = self.policy_provider()
+        except JobsError:
+            raise ToolFailure("project_access_unavailable", "Project access policy is unavailable") from None
+        return principal, policy
+
+    @staticmethod
+    def _policy_project_slugs(
+        policy: ProjectAccessPolicy, principal: str, *, minimum_role: str = "reader"
+    ) -> list[str]:
+        from kiber_analyst.project_access import ROLE_LEVEL
+
+        candidates = (
+            set(policy.authorized_projects)
+            | set(policy.legacy_project_owners)
+            | set(policy.legacy_project_delegations)
+        )
+        return sorted(
+            slug for slug in candidates
+            if (role := policy.configured_role(principal, slug)) is not None
+            and ROLE_LEVEL[role] >= ROLE_LEVEL[minimum_role]
+        )
+
+    def _require_project_access(
+        self,
+        conn: Any,
+        project: str,
+        *,
+        minimum_role: str = "reader",
+    ) -> tuple[str, ProjectAccessPolicy, list[str]]:
+        principal, policy = self._access_context()
+        try:
+            allowed = has_project_access(
+                conn,
+                principal=principal,
+                project=project,
+                minimum_role=minimum_role,
+                policy=policy,
+            )
+        except Exception:  # noqa: BLE001 - fail closed without exposing schema or DSN details.
+            raise ToolFailure("project_access_unavailable", "Project access could not be checked") from None
+        if not allowed:
+            # Hide whether a foreign project exists.
+            raise ToolFailure("not_found", "Project was not found")
+        return principal, policy, self._policy_project_slugs(
+            policy, principal, minimum_role=minimum_role
+        )
 
     def search(
         self,
@@ -161,8 +226,8 @@ class ToolService:
             if topic is not None and (not isinstance(topic,str) or len(topic)>128):
                 raise ToolFailure("invalid_argument","topic is invalid")
             try:
-                if not self._project_exists(project):
-                    raise ToolFailure("not_found","Project was not found")
+                with self.connection_factory(self.config) as conn:
+                    self._require_project_access(conn, project)
             except ToolFailure:
                 raise
             except Exception:  # noqa: BLE001 - redact database driver details.
@@ -195,11 +260,13 @@ class ToolService:
                 degraded_reason=exc.code if exc.code in {"quota","timeout","worker_unavailable","worker_busy","provider_unavailable"} else "worker_unavailable"
             with self.connection_factory(self.config) as conn:
                 try:
+                    principal, _policy, policy_projects = self._require_project_access(conn, project)
                     result=execute_search(
                         conn,query,project=project,vector=vector,limit=limit,
                         source=None if source=="all" else source,
                         source_kind=source_kind,date_from=dates[0],date_to=dates[1],
                         author=author,topic=topic,degraded_reason=degraded_reason,
+                        principal=principal,policy_projects=policy_projects,
                     )
                 except SearchError as exc:
                     if "does not exist" in str(exc):
@@ -222,6 +289,8 @@ class ToolService:
             except (ValueError,TypeError,AttributeError):
                 raise ToolFailure("invalid_argument","document_id must be a UUID") from None
             after=_cursor_decode(cursor,parsed)
+            principal, policy = self._access_context()
+            policy_projects = self._policy_project_slugs(policy, principal)
             try:
                 with self.connection_factory(self.config) as conn, conn.cursor() as cur:
                     cur.execute(
@@ -232,8 +301,17 @@ class ToolService:
                              WHERE s.document_id=d.id AND r.status='complete'
                                AND ar.status IN ('done','partial')),
                            d.external_ref, d.meta->>'state', d.meta->>'topic_title'
-                           FROM documents d JOIN sources so ON so.id=d.source_id WHERE d.id=%s""",
-                        (parsed,),
+                           FROM documents d
+                           JOIN sources so ON so.id=d.source_id
+                           JOIN projects p ON p.id=so.project_id
+                           WHERE d.id=%s AND (
+                             p.slug=ANY(%s::text[]) OR EXISTS (
+                               SELECT 1 FROM project_access pa
+                               WHERE pa.project_id=p.id AND pa.principal=%s
+                                 AND pa.role IN ('reader','manager','owner')
+                             )
+                           )""",
+                        (parsed, policy_projects, principal),
                     )
                     row=cur.fetchone()
                     if row is None:
@@ -273,6 +351,8 @@ class ToolService:
 
     def list_projects(self)->dict[str,Any]:
         def execute()->dict[str,Any]:
+            principal, policy = self._access_context()
+            policy_projects = self._policy_project_slugs(policy, principal)
             try:
                 with self.connection_factory(self.config) as conn, conn.cursor() as cur:
                     cur.execute(
@@ -284,7 +364,14 @@ class ToolService:
                            (SELECT count(*) FROM asr_results r JOIN asr_runs ar ON ar.id=r.run_id WHERE ar.project_id=p.id),
                            (SELECT count(*) FROM asr_segments a JOIN asr_runs ar ON ar.id=a.run_id WHERE ar.project_id=p.id),
                            (SELECT count(*) FROM embeddings e WHERE e.project_id=p.id)
-                           FROM projects p ORDER BY p.slug"""
+                           FROM projects p
+                           WHERE p.slug=ANY(%s::text[]) OR EXISTS (
+                             SELECT 1 FROM project_access pa
+                             WHERE pa.project_id=p.id AND pa.principal=%s
+                               AND pa.role IN ('reader','manager','owner')
+                           )
+                           ORDER BY p.slug""",
+                        (policy_projects, principal),
                     )
                     projects=[{"slug":r[0],"title":r[1],"sources":int(r[2]),"documents":int(r[3]),"segments":int(r[4]),"asr_runs":int(r[5]),"asr_results":int(r[6]),"asr_segments":int(r[7]),"embeddings":int(r[8])} for r in cur.fetchall()]
             except Exception:  # noqa: BLE001 - redact database driver details.
@@ -296,9 +383,21 @@ class ToolService:
         def execute()->dict[str,Any]:
             if not isinstance(project,str) or not 1<=len(project)<=128:
                 raise ToolFailure("invalid_argument","project is invalid")
+            principal, policy = self._access_context()
+            policy_projects = self._policy_project_slugs(policy, principal)
             try:
                 with self.connection_factory(self.config) as conn, conn.cursor() as cur:
-                    cur.execute("SELECT id FROM projects WHERE slug=%s",(project,))
+                    cur.execute(
+                        """SELECT p.id FROM projects p
+                           WHERE p.slug=%s AND (
+                             p.slug=ANY(%s::text[]) OR EXISTS (
+                               SELECT 1 FROM project_access pa
+                               WHERE pa.project_id=p.id AND pa.principal=%s
+                                 AND pa.role IN ('reader','manager','owner')
+                             )
+                           )""",
+                        (project, policy_projects, principal),
+                    )
                     project_row=cur.fetchone()
                     if not project_row:
                         raise ToolFailure("not_found","Project was not found")

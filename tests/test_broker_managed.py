@@ -9,6 +9,7 @@ import pytest
 
 from kiber_analyst import broker
 from kiber_analyst.jobqueue import JobsError
+from kiber_analyst.project_catalog import ProjectAccessPolicy
 
 TELEGRAM_SOURCE = "telegram:-1009000:topic:1"
 GITHUB_SOURCE = "github:example-org/example-repo"
@@ -163,6 +164,83 @@ def test_created_project_is_granted_without_operator_policy_update(control):
     assert registered["registered"] is True
     with pytest.raises(broker.Refused, match="PROJECT_NOT_ALLOWED"):
         app.handle("client", "source-add", GITHUB_SOURCE, "foreign")
+
+
+def test_project_policy_uses_fixed_principal_and_inherits_new_project_rights(control, monkeypatch):
+    app, projects, _jobs, _submitted, api_calls = control
+    allowed = {PROJECT}
+    policy = ProjectAccessPolicy(
+        version=2,
+        installation_owner="install-owner",
+        control_principal="control-agent",
+        delegated_principals=frozenset({"control-agent"}),
+        authorized_projects=frozenset(),
+        legacy_project_owners={},
+        legacy_project_delegations={},
+        allow_project_create=True,
+    )
+    app.project_policy = policy
+    app.control_principal = policy.control_principal
+    app.allow_project_create = True
+    app.project_access_check = lambda principal, project, **_kwargs: (
+        principal == "control-agent" and project in allowed
+    )
+    monkeypatch.setattr(app, "_accessible_projects", lambda: set(allowed))
+
+    assert app._project_granted("client", PROJECT) is True
+    assert app._project_granted("client", "foreign") is False
+    projects["foreign"] = {"slug": "foreign", "title": "Foreign"}
+    assert app.project_list("client")["projects"] == [
+        {"slug": PROJECT, "title": "Sample Project"},
+    ]
+
+    created = app.handle("client", "project-create", "new-project", "New project")
+    call = next(kwargs for action, kwargs in api_calls
+                if action == "project-catalog" and kwargs.get("mode") == "create")
+    assert call["owner"] == "install-owner"
+    assert call["requester"] == "control-agent"
+    assert call["delegated_principals"] == ["control-agent"]
+    allowed.add("new-project")
+    assert app._project_granted("client", "new-project") is True
+    app.handle("client", "source-add", GITHUB_SOURCE, "new-project")
+    with pytest.raises(broker.Refused, match="PROJECT_NOT_ALLOWED"):
+        app.handle("client", "source-add", GITHUB_SOURCE, "foreign")
+    assert created["created"] is True
+
+
+def test_v2_policy_preserves_legacy_static_source_without_project_wide_access(control):
+    app, _projects, _jobs, _submitted, _api_calls = control
+    policy = ProjectAccessPolicy(
+        version=2,
+        installation_owner="install-owner",
+        control_principal="control-agent",
+        delegated_principals=frozenset({"control-agent"}),
+        authorized_projects=frozenset(),
+        legacy_project_owners={},
+        legacy_project_delegations={},
+        allow_project_create=True,
+    )
+    app.project_policy = policy
+    app.control_principal = "control-agent"
+    app.allow_project_create = True
+    app.project_access_check = lambda *_args, **_kwargs: False
+    app.sources[GITHUB_SOURCE] = {"project": PROJECT, "label": "Legacy static"}
+
+    assert app.handle("client", "source-list", PROJECT)["sources"] == [
+        {"source_id": GITHUB_SOURCE, "project": PROJECT, "provider": "github"},
+    ]
+    with pytest.raises(broker.Refused, match="PROJECT_NOT_ALLOWED"):
+        app._managed_source_entry("client", GITHUB_SOURCE, PROJECT)
+    with pytest.raises(broker.Refused, match="PROJECT_NOT_ALLOWED"):
+        app.handle("client", "source-add", GITHUB_SOURCE, PROJECT)
+    with pytest.raises(broker.Refused, match="PROJECT_NOT_ALLOWED"):
+        app.handle("client", "search-project", PROJECT, "private project query")
+
+    app.sources[TELEGRAM_SOURCE] = {
+        "project": PROJECT, "asr_enabled": True, "hashes": {},
+    }
+    with pytest.raises(broker.Refused, match="PROJECT_NOT_ALLOWED"):
+        app._asr_source_scope("client", TELEGRAM_SOURCE)
 
 
 def test_sources_are_project_scoped_and_external_registration_is_idempotent(control):

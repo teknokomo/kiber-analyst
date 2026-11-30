@@ -161,7 +161,10 @@ def test_0008_upgrades_production_checks_and_loads_gitlab_bundle(
             "0007_segments_tsv_generated",
         ]
         pending = run_migrations(dsn, dry_run=True)
-        assert pending["pending"] == ["0008_external_check_constraints"]
+        assert pending["pending"] == [
+            "0008_external_check_constraints",
+            "0009_project_access",
+        ]
 
         password = secrets.token_urlsafe(24)
         with psycopg.connect(dsn, autocommit=True) as conn:
@@ -237,6 +240,9 @@ def test_0008_upgrades_production_checks_and_loads_gitlab_bundle(
         assert report["items"] == 1
         assert report["inserted"] == 1
         assert _table_counts(dsn) == before_successful_dry_run
+        finalized = run_migrations(dsn)
+        assert finalized["status"] == "applied"
+        assert finalized["newly_applied"] == ["0009_project_access"]
         assert run_migrations(dsn)["status"] == "current"
     finally:
         if created_database:

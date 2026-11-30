@@ -40,6 +40,11 @@
       "version": "0008_external_check_constraints",
       "file": "0008_external_check_constraints.sql",
       "sha256": "b25faf448ebd2554ca84ba84ee08cda01913d26ac6e246be67ed23c9ff15653e"
+    },
+    {
+      "version": "0009_project_access",
+      "file": "0009_project_access.sql",
+      "sha256": "ec9bff80ca016c50b592ff38c6f194e9d21a84aa11c2d8df66dbdbd389e323f8"
     }
   ]
 }
