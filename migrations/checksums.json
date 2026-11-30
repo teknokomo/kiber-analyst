@@ -45,6 +45,11 @@
       "version": "0009_project_access",
       "file": "0009_project_access.sql",
       "sha256": "ec9bff80ca016c50b592ff38c6f194e9d21a84aa11c2d8df66dbdbd389e323f8"
+    },
+    {
+      "version": "0010_document_revisions",
+      "file": "0010_document_revisions.sql",
+      "sha256": "625af491c3a479ec97b841abdffe7653c38a5c3c454782292c3a2dc26c6bfb21"
     }
   ]
 }

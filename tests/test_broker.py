@@ -103,6 +103,93 @@ def test_owned_chain_and_idempotency(setup):
     assert argv[-1][0] == 'embed' and first['job_id'] in argv[-1][2]
 
 
+def test_managed_document_embedding_is_project_scoped_and_revision_bound(tmp_path: Path) -> None:
+    root = tmp_path
+    (root / 'broker').mkdir(mode=0o700)
+    extraction = '00000000-0000-0000-0000-000000000901'
+    jobs: dict[str, dict] = {}
+    submitted: list[tuple[list[str], str]] = []
+    overview = {
+        'source_id': 'document:manual', 'project': 'project-a',
+        'document_id': '00000000-0000-0000-0000-000000000902',
+        'current_version': 1,
+        'versions': [{
+            'version': 1, 'version_id': '00000000-0000-0000-0000-000000000903',
+            'extraction_id': extraction, 'is_current': True,
+            'extraction_version': 1,
+            'extractions': [{'extraction_id': extraction, 'extraction_version': 1}],
+            'extraction_status': 'complete', 'segments': 2,
+            'document_status': 'undetermined', 'nonempty': 2,
+            'embeddings': 0, 'nonempty_without_embeddings': 2,
+        }],
+    }
+
+    def api(action: str, **kwargs):
+        if action == 'project-catalog':
+            return {'projects': [{'slug': 'project-a'}]}
+        if action == 'document-source-overview':
+            if kwargs.get('project') != 'project-a':
+                raise broker.JobsError('no project')
+            return overview
+        if action == 'status':
+            return jobs[kwargs['job_id']]
+        if action == 'result':
+            result = dict(jobs[kwargs['job_id']])
+            if result.get('error_code'):
+                result['error'] = {'category': result['error_code']}
+            return result
+        raise AssertionError(action)
+
+    def submit(argv: list[str], *, idempotency_key: str):
+        jid = str(uuid.uuid5(uuid.NAMESPACE_OID, idempotency_key))
+        jobs.setdefault(jid, {'state': 'queued', 'progress': {}})
+        submitted.append((argv, idempotency_key))
+        return {'job_id': jid}
+
+    app = broker.Broker(
+        root, {}, api, submit, authorized_projects={'project-a'},
+    )
+    try:
+        registered = app.handle('client', 'source-add', 'document:manual', 'project-a')
+        assert registered['provider'] == 'document'
+        assert registered['registered'] is True
+        assert app.handle('client', 'source-status', 'document:manual', 'project-a')['current_version'] == 1
+
+        first = app.handle('client', 'document-embed', 'document:manual', 'project-a')
+        replay = app.handle('client', 'document-embed', 'document:manual', 'project-a')
+        assert first['job_id'] == replay['job_id']
+        assert replay['idempotent'] is True
+        assert len(submitted) == 1
+        assert submitted[0][0] == [
+            'document', 'embed', '--source-id', 'document:manual',
+            '--project', 'project-a', '--version', '1',
+            '--extraction-version', '1',
+            '--extraction-id', extraction,
+        ]
+
+        jobs[first['job_id']] = {
+            'state': 'failed', 'error_code': 'rate_limited', 'progress': {},
+        }
+        app.status(app.row('client', first['request_id']))
+        jobs[first['job_id']]['state'] = 'failed'
+        jobs[first['job_id']]['error_code'] = 'rate_limited'
+        retried = app.handle('client', 'retry', first['request_id'])
+        assert retried['attempt'] == 2
+        assert len(submitted) == 2
+
+        overview['versions'][0]['extractions'][0]['extraction_id'] = (
+            '00000000-0000-0000-0000-000000000904'
+        )
+        with pytest.raises(broker.Refused, match='SOURCE_REVISION_CHANGED'):
+            app.handle('client', 'retry', first['request_id'])
+
+        app.authorized_projects.clear()
+        with pytest.raises(broker.Refused, match='PROJECT_NOT_ALLOWED'):
+            app.handle('client', 'document-embed', 'document:manual', 'project-a')
+    finally:
+        app.db.close()
+
+
 def test_staging_reuse_rechecks_media_bytes(setup):
     app, _source_dir, _jobs, _argv = setup
     entry, fingerprint, chat, topic = app.source(SOURCE)
@@ -522,6 +609,12 @@ def test_search_fingerprint_scopes_source_project_query_limit_and_version(monkey
     assert broker.search_fingerprint(SOURCE, 'fixture', 'Sample Station', 5) != baseline
     assert broker.search_fingerprint(SOURCE, 'other', 'Example Station', 5) != baseline
     assert broker.search_fingerprint(SOURCE + ':other', 'fixture', 'Example Station', 5) != baseline
+    assert broker.search_fingerprint(
+        SOURCE, 'fixture', 'Example Station', 5, {},
+    ) == baseline
+    assert broker.search_fingerprint(
+        SOURCE, 'fixture', 'Example Station', 5, {'document_status': 'proposal'},
+    ) != baseline
     monkeypatch.setattr(broker, 'SEARCH_CACHE_VERSION', 'build-b')
     assert broker.search_fingerprint(SOURCE, 'fixture', 'Example Station', 5) != baseline
 

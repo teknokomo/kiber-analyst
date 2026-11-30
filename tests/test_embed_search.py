@@ -191,6 +191,6 @@ def test_search_sql_excludes_stale_external_vectors_only() -> None:
         "and (b.item_kind is null or e.content_hash = b.segment_content_hash)"
         in normalized
     )
-    # Telegram/ASR rows have no item_kind, so their semantic ranking is
-    # unchanged; external rows must carry the hash of the embedded text.
-    assert normalized.count("s.content_hash as segment_content_hash") == 2
+    # Telegram/ASR rows have no item_kind, external rows carry the hash of the
+    # embedded text, and versioned documents have their own segment relation.
+    assert normalized.count("s.content_hash as segment_content_hash") == 3

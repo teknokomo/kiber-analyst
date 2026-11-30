@@ -62,7 +62,9 @@ COMMANDS = {'ingest', 'embed', 'retry', 'job-status', 'job-list', 'job-logs',
             'cancel', 'reindex', 'audit-log', 'renew-embed', 'search', 'asr',
             'asr-status', 'embed-asr', 'capabilities', 'project-list',
             'project-create', 'source-list', 'source-add', 'ingest-dry-run',
-            'search-source', 'search-project', 'search-result', 'asr-pilot'}
+            'search-source', 'search-project', 'search-result', 'asr-pilot',
+            'document-embed', 'document-import', 'document-import-dry-run',
+            'document-upload-authorize'}
 TRANSIENT = {'transient_database_error', 'server_error', 'network_error',
              'request_timeout', 'network_timeout'}
 COUNTS = {'inserted', 'updated', 'skipped', 'absent', 'media_missing',
@@ -108,6 +110,19 @@ ASR_STATUS_FIELDS = (
 TELEGRAM_SOURCE_RE = re.compile(
     r'telegram:(?P<chat>-[1-9][0-9]{0,18}):topic:(?P<topic>[1-9][0-9]{0,9})\Z'
 )
+DOCUMENT_SOURCE_RE = re.compile(r'document:(?P<id>[a-z0-9][a-z0-9._-]{0,62})\Z')
+DOCUMENT_IMPORT_PUBLIC_CODES = {
+    'DATABASE_UNAVAILABLE', 'DOCUMENT_IMPORT_BUSY', 'EXTRACTION_ARTIFACT_INVALID',
+    'FILE_TOO_LARGE', 'INVALID_PRINCIPAL', 'INVALID_PROJECT', 'INVALID_SOURCE_ID',
+    'INVALID_TITLE', 'PROJECT_NOT_ALLOWED', 'SOURCE_CHANGED', 'SOURCE_CONFLICT',
+    'SOURCE_REVISION_CONFLICT', 'STORAGE_CLEANUP_FAILED', 'STORAGE_CONFLICT',
+    'STORAGE_KEY_INVALID', 'STORAGE_OBJECT_INVALID', 'STORAGE_OBJECT_MISMATCH',
+    'STORAGE_OBJECT_MISSING', 'STORAGE_UNAVAILABLE', 'STORAGE_WRITE_FAILED',
+    'UNSAFE_STORAGE_DIRECTORY', 'UNSAFE_UPLOAD_PATH', 'UPLOAD_NOT_FOUND',
+    'DOCUMENT_UPLOAD_HASH_MISMATCH', 'DOCUMENT_UPLOAD_FILE_UNSAFE',
+    'DOCUMENT_UPLOAD_FILE_MISSING', 'DOCUMENT_UPLOAD_MANIFEST_INVALID',
+    'DOCUMENT_UPLOAD_TOO_LARGE', 'DOCUMENT_STORAGE_UNSAFE',
+}
 
 
 class Refused(Exception):
@@ -182,7 +197,7 @@ def timestamp():
     return datetime.datetime.now(datetime.UTC).isoformat()
 
 
-def search_fingerprint(source_id, project, query, limit):
+def search_fingerprint(source_id, project, query, limit, document_filters=None):
     payload = {
         'cache_version': SEARCH_CACHE_VERSION,
         'source_id': source_id,
@@ -190,8 +205,125 @@ def search_fingerprint(source_id, project, query, limit):
         'query': query,
         'limit': limit,
     }
+    if document_filters:
+        payload['document_filters'] = {
+            key: value for key, value in document_filters.items() if value is not None
+        }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
     return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+DOCUMENT_SEARCH_FLAGS = {
+    '--document-id': 'document_id',
+    '--document-version': 'document_version',
+    '--document-status': 'document_status',
+    '--document-extraction-version': 'document_extraction_version',
+}
+
+
+def _parse_search_tail(values):
+    """Parse the optional bounded limit and document filters from broker argv."""
+    rest = list(values)
+    if any(not isinstance(value, str) for value in rest):
+        raise Refused('INVALID_SEARCH_FILTER')
+    limit_text = None
+    if rest and not rest[0].startswith('--'):
+        limit_text = rest.pop(0)
+    filters = {}
+    while rest:
+        flag = rest.pop(0)
+        name = DOCUMENT_SEARCH_FLAGS.get(flag)
+        if name is None or name in filters or not rest:
+            raise Refused('INVALID_SEARCH_FILTER')
+        value = rest.pop(0)
+        if not value or value.startswith('--'):
+            raise Refused('INVALID_SEARCH_FILTER')
+        filters[name] = value
+    for name in ('document_version', 'document_extraction_version'):
+        if name in filters:
+            value = filters[name]
+            if re.fullmatch(r'[1-9][0-9]{0,8}', value) is None:
+                raise Refused('INVALID_DOCUMENT_VERSION' if name == 'document_version'
+                              else 'INVALID_DOCUMENT_EXTRACTION_VERSION')
+            filters[name] = int(value)
+    _validate_document_search_filters(filters)
+    return limit_text, filters
+
+
+def _validate_document_search_filters(filters):
+    if not isinstance(filters, dict) or set(filters) - set(DOCUMENT_SEARCH_FLAGS.values()):
+        raise Refused('INVALID_SEARCH_FILTER')
+    if 'document_id' in filters:
+        value = filters['document_id']
+        try:
+            normalized = str(uuid.UUID(value)) if isinstance(value, str) else None
+        except (ValueError, TypeError, AttributeError):
+            normalized = None
+        if normalized is None or normalized != value:
+            raise Refused('INVALID_DOCUMENT_ID')
+    for name in ('document_version', 'document_extraction_version'):
+        if name in filters and (type(filters[name]) is not int or filters[name] < 1):
+            raise Refused('INVALID_DOCUMENT_VERSION' if name == 'document_version'
+                          else 'INVALID_DOCUMENT_EXTRACTION_VERSION')
+    if ('document_status' in filters
+            and (not isinstance(filters['document_status'], str)
+                 or filters['document_status'] not in {'undetermined', 'proposal', 'approved'})):
+        raise Refused('INVALID_DOCUMENT_STATUS')
+
+
+def _document_search_argv(filters):
+    result = []
+    for flag, name in DOCUMENT_SEARCH_FLAGS.items():
+        value = filters.get(name)
+        if value is not None:
+            result.extend((flag, str(value)))
+    return result
+
+
+def _safe_document_locator(value):
+    allowed = {
+        'kind', 'start', 'end', 'line_start', 'line_end', 'page', 'extraction',
+        'table', 'row', 'column', 'paragraph',
+    }
+    if not isinstance(value, dict) or not value or set(value) - allowed:
+        raise Refused('SEARCH_RESULT_INVALID')
+    safe = {}
+    for key, item in value.items():
+        if key in {'kind', 'extraction'}:
+            if (not isinstance(item, str) or not item
+                    or len(item) > 32
+                    or re.fullmatch(r'[a-z][a-z0-9_]*', item) is None):
+                raise Refused('SEARCH_RESULT_INVALID')
+            safe[key] = item
+        elif type(item) is int and 0 <= item <= 2_147_483_647:
+            safe[key] = item
+        else:
+            raise Refused('SEARCH_RESULT_INVALID')
+    return safe
+
+
+def _safe_document_result_fields(item):
+    fields = {}
+    for name in ('document_id', 'document_version_id', 'document_extraction_id'):
+        value = item.get(name)
+        try:
+            normalized = str(uuid.UUID(value)) if isinstance(value, str) else None
+        except (ValueError, TypeError, AttributeError):
+            normalized = None
+        if normalized is None or normalized != value:
+            raise Refused('SEARCH_RESULT_INVALID')
+        fields[name] = value
+    for name in ('document_version', 'document_extraction_version'):
+        value = item.get(name)
+        if type(value) is not int or value < 1:
+            raise Refused('SEARCH_RESULT_INVALID')
+        fields[name] = value
+    status = item.get('document_status')
+    if status not in {'undetermined', 'proposal', 'approved'}:
+        raise Refused('SEARCH_RESULT_INVALID')
+    fields['document_status'] = status
+    fields['locator'] = _safe_document_locator(item.get('locator'))
+    return fields
 
 
 def asr_embed_fingerprint(source_id, source_fingerprint, asr_revision, project,
@@ -786,6 +918,16 @@ class Broker:
             ).fetchone()
             if registered is None:
                 raise Refused('SOURCE_NOT_REGISTERED')
+        elif operation in {'document_embed', 'document_import'}:
+            if project is None or not self._project_granted(owner, project):
+                raise Refused('PROJECT_NOT_ALLOWED')
+            registered = self.db.execute(
+                "SELECT 1 FROM managed_sources WHERE owner=? AND source=? AND project=? "
+                "AND provider='document'",
+                (owner, row['source'], project),
+            ).fetchone()
+            if registered is None:
+                raise Refused('SOURCE_NOT_REGISTERED')
         elif operation in ASR_STATIC_OPERATIONS:
             if project is None or not self._project_granted(owner, project):
                 raise Refused('PROJECT_NOT_ALLOWED')
@@ -1016,7 +1158,8 @@ class Broker:
     def _managed_source_entry(self, owner, source_id, project):
         parsed_external = parse_source_id(source_id)
         telegram_parts = telegram_export_source(source_id)
-        if parsed_external is None and telegram_parts is None:
+        document_match = DOCUMENT_SOURCE_RE.fullmatch(source_id) if isinstance(source_id, str) else None
+        if parsed_external is None and telegram_parts is None and document_match is None:
             raise Refused('UNSUPPORTED_SOURCE')
         if not isinstance(project, str) or SLUG_RE.fullmatch(project) is None:
             raise Refused('INVALID_PROJECT')
@@ -1030,6 +1173,24 @@ class Broker:
         static_matches = isinstance(static, dict) and static.get('project') == project
         if registered is None and not static_matches:
             raise Refused('SOURCE_NOT_REGISTERED')
+        if document_match is not None:
+            if registered is None or registered['provider'] != 'document':
+                raise Refused('SOURCE_NOT_REGISTERED')
+            try:
+                details = self.worker_api(
+                    'document-source-overview', source_id=source_id, project=project,
+                )
+            except JobsError:
+                raise Refused('DOCUMENT_SOURCE_UNAVAILABLE') from None
+            versions = details.get('versions') if isinstance(details, dict) else None
+            if not isinstance(versions, list):
+                raise Refused('DOCUMENT_SOURCE_UNAVAILABLE')
+            entry = {'project': project, 'document_id': details.get('document_id'),
+                     'versions': versions}
+            fingerprint = hashlib.sha256(json.dumps(
+                entry, sort_keys=True, separators=(',', ':'),
+            ).encode()).hexdigest()
+            return entry, fingerprint, 'document'
         entry = {'project': project}
         if telegram_parts is not None:
             if registered is not None:
@@ -1053,7 +1214,10 @@ class Broker:
 
     def source_add(self, owner, source_id, project):
         entry, _fingerprint, parsed = self._managed_source_entry_for_add(owner, source_id, project)
-        provider = parsed.provider if hasattr(parsed, 'provider') else 'telegram'
+        provider = (
+            parsed.provider if hasattr(parsed, 'provider')
+            else parsed if parsed == 'document' else 'telegram'
+        )
         metadata = {'hashes': entry['hashes']} if provider == 'telegram' else {}
         encoded_metadata = json.dumps(metadata, sort_keys=True, separators=(',', ':'))
         current = self.db.execute(
@@ -1090,9 +1254,29 @@ class Broker:
             raise Refused('PROJECT_NOT_FOUND')
         parsed = parse_source_id(source_id)
         telegram_parts = telegram_export_source(source_id)
-        if parsed is None and telegram_parts is None:
+        document_match = DOCUMENT_SOURCE_RE.fullmatch(source_id)
+        if parsed is None and telegram_parts is None and document_match is None:
             raise Refused('UNSUPPORTED_SOURCE')
         entry = {'project': project}
+        if document_match is not None:
+            try:
+                details = self.worker_api(
+                    'document-source-overview', source_id=source_id, project=project,
+                )
+            except JobsError:
+                raise Refused('DOCUMENT_SOURCE_UNAVAILABLE') from None
+            if (not isinstance(details, dict) or details.get('source_id') != source_id
+                    or details.get('project') != project or not details.get('document_id')
+                    or not isinstance(details.get('versions'), list)):
+                raise Refused('DOCUMENT_SOURCE_UNAVAILABLE')
+            entry.update({
+                'document_id': details['document_id'],
+                'versions': details['versions'],
+            })
+            fingerprint = hashlib.sha256(json.dumps(
+                entry, sort_keys=True, separators=(',', ':'),
+            ).encode()).hexdigest()
+            return entry, fingerprint, 'document'
         if telegram_parts is not None:
             from kiber_analyst.telegram_ingest import inspect_export
 
@@ -1204,6 +1388,17 @@ class Broker:
                        'coverage': 'issues, merge requests, notes, discussions and available system events'},
             'gitverse': {'operations': ['register', 'dry_run', 'ingest', 'retry', 'embed', 'status', 'search'],
                          'coverage': 'issues, pull requests, comments and available reviews; unsupported endpoints remain partial'},
+            'documents': {
+                'operations': ['register', 'version_import', 'embed', 'status', 'search',
+                               'get_document', 'get_citation'],
+                'formats': ['txt', 'md', 'pdf', 'docx'],
+                'version_scope': 'source and project; original bytes and extraction revisions are retained',
+                'upload': 'bounded streaming Unix socket; peer UID, project rights, size and SHA-256 are checked',
+                'status_values': ['undetermined', 'proposal', 'approved'],
+                'default_search': 'current extraction across all document statuses; status and historical version are explicit filters',
+                'search_filters': ['document_id', 'document_version', 'document_status',
+                                   'document_extraction_version'],
+            },
             'telegram': {
                 'operations': ['register_complete_group_or_topic_export',
                                'register_complete_topic_export', 'dry_run', 'ingest', 'retry',
@@ -1241,7 +1436,8 @@ class Broker:
             'list': True, 'select_existing': True,
             'create': self.allow_project_create,
         },
-            'unsupported': ['web', 'documents', 'unimplemented connectors']}
+            'unsupported': ['web', 'spreadsheets', 'presentations', 'images',
+                            'unimplemented connectors']}
 
     def stage(self, source_id, entry, fingerprint, chat, topic, revision=""):
         # A media-resume checkpoint is an immutable input revision. Keep the
@@ -2017,6 +2213,10 @@ class Broker:
         code = category if category in RETRYABLE_ERRORS else (
             'JOB_FAILED' if state == 'failed' else 'JOB_TIMED_OUT' if state == 'timed_out' else None
         )
+        if row['operation'] == 'document_import' and state == 'failed':
+            document_code = (payload.get('error') or {}).get('code')
+            if category not in RETRYABLE_ERRORS and document_code in DOCUMENT_IMPORT_PUBLIC_CODES:
+                code = document_code
         now = timestamp()
         encoded = json.dumps(counts, sort_keys=True)
         changed = (state, json.loads(row['counts']), row['error_code']) != (row['state'], counts, code)
@@ -2388,7 +2588,12 @@ class Broker:
     def external_source_status(self, owner, source_id, entry, command):
         if command != 'source-status':
             raise Refused('COMMAND_NOT_ALLOWED')
-        db = self.worker_api('source-overview', source_id=source_id, project=entry['project'])
+        if DOCUMENT_SOURCE_RE.fullmatch(source_id):
+            db = self.worker_api(
+                'document-source-overview', source_id=source_id, project=entry['project'],
+            )
+        else:
+            db = self.worker_api('source-overview', source_id=source_id, project=entry['project'])
         rows = self.db.execute(
             'SELECT * FROM requests WHERE owner=? AND source=? ORDER BY created DESC',
             (owner, source_id),
@@ -2405,6 +2610,9 @@ class Broker:
                 by_operation[row['operation']] = {
                     'request_id': row['id'], 'status': self.status(row)['status'],
                 }
+        if DOCUMENT_SOURCE_RE.fullmatch(source_id):
+            return {**db, 'registered': True,
+                    'embedding_job': by_operation.get('document_embed')}
         return {'source_id': source_id, 'provider': source_id.split(':', 1)[0],
                 'counts': db, 'ingest': by_operation.get('ingest'),
                 'embed': by_operation.get('embed')}
@@ -2448,15 +2656,382 @@ class Broker:
         entry, fingerprint, _parsed = self._managed_source_entry(owner, source_id, project)
         if telegram_export_source(source_id) is not None:
             return self.start(owner, 'embed', source_id, entry_override=entry)
+        if DOCUMENT_SOURCE_RE.fullmatch(source_id):
+            return self.start_document_embed(owner, source_id, project)
         return self.start_external(owner, 'embed', source_id, entry, fingerprint)
 
-    def managed_search(self, owner, source_id, project, query, limit_text=None):
+    def document_source_overview(self, owner, source_id, project):
+        self._managed_source_entry(owner, source_id, project)
+        try:
+            result = self.worker_api(
+                'document-source-overview', source_id=source_id, project=project,
+            )
+        except JobsError:
+            raise Refused('DOCUMENT_SOURCE_UNAVAILABLE') from None
+        if (not isinstance(result, dict) or result.get('source_id') != source_id
+                or result.get('project') != project):
+            raise Refused('DOCUMENT_SOURCE_UNAVAILABLE')
+        return result
+
+    def document_source_status(self, owner, source_id, project):
+        """Show either a persisted document or safe import-request progress."""
+        if not isinstance(source_id, str) or DOCUMENT_SOURCE_RE.fullmatch(source_id) is None:
+            raise Refused('INVALID_SOURCE_ID')
+        if not isinstance(project, str) or SLUG_RE.fullmatch(project) is None:
+            raise Refused('INVALID_PROJECT')
+        if not self._project_granted(owner, project):
+            raise Refused('PROJECT_NOT_ALLOWED')
+        registration = self.db.execute(
+            'SELECT provider FROM managed_sources WHERE owner=? AND source=? AND project=?',
+            (owner, source_id, project),
+        ).fetchone()
+        if registration is None or registration['provider'] != 'document':
+            raise Refused('SOURCE_NOT_REGISTERED')
+        try:
+            result = self.worker_api(
+                'document-source-overview', source_id=source_id, project=project,
+            )
+        except JobsError:
+            result = None
+        if (isinstance(result, dict) and result.get('source_id') == source_id
+                and result.get('project') == project):
+            return result
+        rows = self.db.execute(
+            "SELECT * FROM requests WHERE owner=? AND source=? AND operation='document_import' "
+            'ORDER BY created DESC,id DESC LIMIT 50', (owner, source_id),
+        ).fetchall()
+        requests = []
+        for row in rows:
+            try:
+                argv = json.loads(row['argv'])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(argv, list) or len(argv) not in {8, 9}:
+                continue
+            if argv[:2] != ['document', 'import'] or argv[4:6] != ['--project', project]:
+                continue
+            status = self.status(row)
+            binding = self.db.execute(
+                'SELECT job_id FROM attempts WHERE request_id=? AND attempt=?',
+                (row['id'], row['attempt']),
+            ).fetchone()
+            requests.append({
+                'request_id': row['id'],
+                'job_id': binding['job_id'] if binding else None,
+                'attempt': int(row['attempt']),
+                'status': status['status'],
+                'error_code': status.get('error_code'),
+                'updated_at': status.get('updated_at'),
+            })
+        if requests:
+            return {
+                'source_id': source_id,
+                'project': project,
+                'status': 'import_pending' if any(
+                    item['status'] not in TERMINAL for item in requests
+                ) else 'import_failed',
+                'requests': requests,
+            }
+        raise Refused('DOCUMENT_SOURCE_UNAVAILABLE')
+
+    def document_upload_authorize(self, owner, project, source_id):
+        """Authorize the isolated transfer daemon for one document source scope."""
+        if not isinstance(source_id, str) or DOCUMENT_SOURCE_RE.fullmatch(source_id) is None:
+            raise Refused('INVALID_SOURCE_ID')
+        if not isinstance(project, str) or SLUG_RE.fullmatch(project) is None:
+            raise Refused('INVALID_PROJECT')
+        if not self._project_granted(owner, project):
+            raise Refused('PROJECT_NOT_ALLOWED')
+        try:
+            catalog = self.worker_api('project-catalog', mode='list')
+        except JobsError:
+            raise Refused('PROJECT_CATALOG_UNAVAILABLE') from None
+        projects = catalog.get('projects') if isinstance(catalog, dict) else None
+        if not isinstance(projects, list) or not any(
+            isinstance(item, dict) and item.get('slug') == project for item in projects
+        ):
+            raise Refused('PROJECT_NOT_FOUND')
+        if source_id in self.sources:
+            raise Refused('DOCUMENT_SOURCE_ID_RESERVED')
+        entries = self.db.execute(
+            'SELECT provider FROM managed_sources WHERE owner=? AND source=? AND project=?',
+            (owner, source_id, project),
+        ).fetchall()
+        if any(row['provider'] != 'document' for row in entries):
+            raise Refused('SOURCE_CONFLICT')
+        return {'authorized': True, 'project': project, 'source_id': source_id}
+
+    def _document_upload(self, upload_id):
+        try:
+            upload = self.worker_api('document-upload-overview', upload_id=upload_id)
+        except JobsError as exc:
+            code = str(exc)
+            if code in DOCUMENT_IMPORT_PUBLIC_CODES:
+                raise Refused(code) from None
+            raise Refused('DOCUMENT_UPLOAD_UNAVAILABLE') from None
+        expected = {
+            'upload_id', 'project', 'source_id', 'title', 'extension',
+            'size_bytes', 'sha256', 'created_at', 'staged', 'version',
+        }
+        if (not isinstance(upload, dict) or set(upload) != expected
+                or upload.get('upload_id') != upload_id or upload.get('staged') is not True
+                or not isinstance(upload.get('created_at'), int)
+                or not isinstance(upload.get('size_bytes'), int)
+                or not isinstance(upload.get('sha256'), str)
+                or re.fullmatch(r'[0-9a-f]{64}', upload['sha256']) is None
+                or not isinstance(upload.get('project'), str)
+                or SLUG_RE.fullmatch(upload['project']) is None
+                or not isinstance(upload.get('source_id'), str)
+                or DOCUMENT_SOURCE_RE.fullmatch(upload['source_id']) is None
+                or not isinstance(upload.get('title'), str)
+                or not isinstance(upload.get('extension'), str)):
+            raise Refused('DOCUMENT_UPLOAD_INVALID')
+        return upload
+
+    @staticmethod
+    def _document_import_fingerprint(upload, *, dry_run):
+        payload = {
+            'upload_id': upload['upload_id'],
+            'project': upload['project'],
+            'source_id': upload['source_id'],
+            'title': upload['title'],
+            'extension': upload['extension'],
+            'size_bytes': upload['size_bytes'],
+            'sha256': upload['sha256'],
+            'dry_run': bool(dry_run),
+        }
+        return hashlib.sha256(json.dumps(
+            payload, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
+        ).encode()).hexdigest()
+
+    def _validate_document_import_request(self, owner, row, project):
+        try:
+            argv = json.loads(row['argv'])
+        except (TypeError, json.JSONDecodeError):
+            raise Refused('SOURCE_REVISION_CHANGED') from None
+        if (not isinstance(argv, list) or len(argv) not in {8, 9}
+                or argv[:2] != ['document', 'import']
+                or argv[2] != '--upload-id'
+                or argv[4:6] != ['--project', project]
+                or argv[6] != '--source-id' or argv[7] != row['source']
+                or (len(argv) == 9 and argv[8] != '--dry-run')):
+            raise Refused('SOURCE_REVISION_CHANGED')
+        upload = self._document_upload(argv[3])
+        if (upload['project'] != project or upload['source_id'] != row['source']
+                or self._document_import_fingerprint(
+                    upload, dry_run=len(argv) == 9,
+                ) != row['fingerprint']):
+            raise Refused('SOURCE_REVISION_CHANGED')
+        self.document_upload_authorize(owner, project, row['source'])
+        return upload
+
+    def start_document_import(self, owner, upload_id, *, dry_run=False):
+        upload = self._document_upload(upload_id)
+        project, source_id = upload['project'], upload['source_id']
+        self.document_upload_authorize(owner, project, source_id)
+        fingerprint = self._document_import_fingerprint(upload, dry_run=dry_run)
+        argv = [
+            'document', 'import', '--upload-id', upload_id,
+            '--project', project, '--source-id', source_id,
+        ]
+        if dry_run:
+            argv.append('--dry-run')
+
+        self.db.execute('BEGIN IMMEDIATE')
+        existing = None
+        try:
+            conflict = self.db.execute(
+                'SELECT provider FROM managed_sources WHERE owner=? AND source=? AND project=?',
+                (owner, source_id, project),
+            ).fetchone()
+            if conflict is not None and conflict['provider'] != 'document':
+                raise Refused('SOURCE_CONFLICT')
+            self.db.execute(
+                'INSERT INTO managed_sources(owner,source,project,provider,metadata,added) '
+                "VALUES(?,?,?,'document','{}',?) ON CONFLICT(owner,source,project) DO NOTHING",
+                (owner, source_id, project, timestamp()),
+            )
+            existing = self.db.execute(
+                "SELECT * FROM requests WHERE owner=? AND source=? AND operation='document_import' "
+                'AND fingerprint=?', (owner, source_id, fingerprint),
+            ).fetchone()
+            if existing is None:
+                request_id = str(uuid.uuid4())
+                now = timestamp()
+                self.db.execute(
+                    'INSERT INTO requests(id,owner,source,fingerprint,operation,argv,created,updated) '
+                    'VALUES(?,?,?,?,?,?,?,?)',
+                    (request_id, owner, source_id, fingerprint, 'document_import',
+                     json.dumps(argv), now, now),
+                )
+            self.db.commit()
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.rollback()
+            raise
+        if existing is None:
+            row = self.row(owner, request_id)
+            return {**self.dispatch(row), 'status': 'queued', 'project': project,
+                    'source_id': source_id, 'upload_id': upload_id, 'dry_run': dry_run,
+                    'idempotent': False}
+
+        status = self.status(existing)
+        binding = self.db.execute(
+            'SELECT job_id FROM attempts WHERE request_id=? AND attempt=?',
+            (existing['id'], existing['attempt']),
+        ).fetchone()
+        if status['status'] in ACTIVE:
+            result = self.dispatch(existing)
+        elif status.get('retryable'):
+            result = self.handle(owner, 'retry', existing['id'])
+        else:
+            result = {
+                'request_id': existing['id'],
+                'job_id': binding['job_id'] if binding else None,
+                'attempt': existing['attempt'],
+            }
+        return {**result, 'status': status['status'], 'project': project,
+                'source_id': source_id, 'upload_id': upload_id, 'dry_run': dry_run,
+                'error_code': status.get('error_code'), 'idempotent': True}
+
+    def _validate_document_embed_request(self, owner, row, project):
+        try:
+            argv = json.loads(row['argv'])
+        except (TypeError, json.JSONDecodeError):
+            raise Refused('SOURCE_REVISION_CHANGED') from None
+        if (not isinstance(argv, list) or len(argv) != 12
+                or argv[:2] != ['document', 'embed']
+                or argv[2:4] != ['--source-id', row['source']]
+                or argv[4:6] != ['--project', project]
+                or argv[6] != '--version' or not re.fullmatch(r'[1-9][0-9]*', argv[7])
+                or argv[8] != '--extraction-version'
+                or not re.fullmatch(r'[1-9][0-9]*', argv[9])
+                or argv[10] != '--extraction-id'
+                or re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', argv[11]) is None):
+            raise Refused('SOURCE_REVISION_CHANGED')
+        details = self.document_source_overview(owner, row['source'], project)
+        selected = next(
+            (item for item in details['versions']
+             if item.get('version') == int(argv[7])),
+            None,
+        )
+        extraction = next((item for item in (selected or {}).get('extractions', [])
+                           if item.get('extraction_version') == int(argv[9])
+                           and item.get('extraction_id') == argv[11]), None)
+        if selected is None or extraction is None:
+            raise Refused('SOURCE_REVISION_CHANGED')
+        return {**selected, **extraction}
+
+    def start_document_embed(
+        self, owner, source_id, project, version=None, extraction_version=None,
+    ):
+        details = self.document_source_overview(owner, source_id, project)
+        versions = details.get('versions')
+        if not isinstance(versions, list):
+            raise Refused('DOCUMENT_SOURCE_UNAVAILABLE')
+        if version is None:
+            selected = next((item for item in versions if item.get('is_current') is True), None)
+        else:
+            selected = next((item for item in versions if item.get('version') == version), None)
+        if selected is None:
+            raise Refused('DOCUMENT_VERSION_NOT_FOUND')
+        if extraction_version is None:
+            extraction = next((item for item in selected.get('extractions', [])
+                               if item.get('extraction_id') == selected.get('extraction_id')),
+                              None)
+            if extraction is None:
+                extraction = next(iter(selected.get('extractions', [])), None)
+        else:
+            extraction = next((item for item in selected.get('extractions', [])
+                               if item.get('extraction_version') == extraction_version), None)
+        if extraction is None:
+            raise Refused('DOCUMENT_EXTRACTION_NOT_FOUND')
+        extraction_id = extraction.get('extraction_id')
+        version_number = selected.get('version')
+        if (not isinstance(extraction_id, str)
+                or re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', extraction_id) is None
+                or type(version_number) is not int or version_number < 1):
+            raise Refused('DOCUMENT_EXTRACTION_UNAVAILABLE')
+        argv = [
+            'document', 'embed', '--source-id', source_id, '--project', project,
+            '--version', str(version_number), '--extraction-version',
+            str(extraction.get('extraction_version')), '--extraction-id', extraction_id,
+        ]
+        fingerprint = hashlib.sha256(json.dumps({
+            'source_id': source_id,
+            'project': project,
+            'version': version_number,
+            'extraction_version': extraction.get('extraction_version'),
+            'extraction_id': extraction_id,
+            'model': MODEL_KEY,
+        }, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        rows = self.db.execute(
+            "SELECT * FROM requests WHERE owner=? AND source=? AND operation='document_embed' "
+            "ORDER BY created DESC",
+            (owner, source_id),
+        ).fetchall()
+        for row in rows:
+            try:
+                old_argv = json.loads(row['argv'])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if self._argv_project(old_argv) != project:
+                continue
+            if row['fingerprint'] == fingerprint:
+                status = self.status(row)
+                binding = self.db.execute(
+                    'SELECT job_id FROM attempts WHERE request_id=? AND attempt=?',
+                    (row['id'], row['attempt']),
+                ).fetchone()
+                if status['status'] in ACTIVE:
+                    if old_argv != argv:
+                        raise Refused('SOURCE_BUSY')
+                    return {
+                        **self.dispatch(row), 'status': status['status'],
+                        'project': project, 'source_id': source_id,
+                        'version': version_number,
+                        'extraction_version': extraction.get('extraction_version'),
+                        'idempotent': True,
+                    }
+                if status.get('retryable'):
+                    return self.handle(owner, 'retry', row['id'])
+                return {
+                    'request_id': row['id'],
+                    'job_id': binding['job_id'] if binding else None,
+                    'status': status['status'], 'project': project,
+                    'source_id': source_id, 'version': version_number,
+                    'extraction_version': extraction.get('extraction_version'),
+                    'idempotent': True,
+                }
+            if self.status(row)['status'] not in TERMINAL:
+                raise Refused('SOURCE_BUSY')
+        request_id = str(uuid.uuid4())
+        now = timestamp()
+        with self.db:
+            self.db.execute(
+                'INSERT INTO requests(id,owner,source,fingerprint,operation,argv,created,updated) '
+                'VALUES(?,?,?,?,?,?,?,?)',
+                (request_id, owner, source_id, fingerprint, 'document_embed',
+                 json.dumps(argv), now, now),
+            )
+        return {
+            **self.dispatch(self.row(owner, request_id)), 'status': 'queued',
+            'project': project, 'source_id': source_id,
+            'version': version_number,
+            'extraction_version': extraction.get('extraction_version'),
+            'idempotent': False,
+        }
+
+    def managed_search(self, owner, source_id, project, query, limit_text=None,
+                       *, document_filters=None):
         entry, _fingerprint, _parsed = self._managed_source_entry(owner, source_id, project)
         return self.source_search(
             owner, source_id, query, limit_text, entry_override=entry,
+            document_filters=document_filters,
         )
 
-    def project_search(self, owner, project, query, limit_text=None):
+    def project_search(self, owner, project, query, limit_text=None,
+                       *, document_filters=None):
         if not isinstance(project, str) or SLUG_RE.fullmatch(project) is None:
             raise Refused('INVALID_PROJECT')
         if not self._project_granted(owner, project):
@@ -2473,15 +3048,27 @@ class Broker:
             raise Refused('INVALID_LIMIT')
         if limit > SEARCH_MAX_LIMIT:
             raise Refused('INVALID_LIMIT')
+        if document_filters is None:
+            document_filters = {}
+        _validate_document_search_filters(document_filters)
         nonce = str(uuid.uuid4())
         source_key = f'project:{project}'
         request_id = str(uuid.uuid4())
+        fingerprint_payload = {
+            'cache_version': SEARCH_CACHE_VERSION, 'project': project,
+            'query': query.strip(), 'limit': limit, 'request': nonce,
+        }
+        if document_filters:
+            fingerprint_payload['document_filters'] = document_filters
         fingerprint = hashlib.sha256(json.dumps(
-            {'cache_version': SEARCH_CACHE_VERSION, 'project': project,
-             'query': query.strip(), 'limit': limit, 'request': nonce},
+            fingerprint_payload,
             sort_keys=True, ensure_ascii=False, separators=(',', ':'),
         ).encode()).hexdigest()
-        argv = ['search', query.strip(), '--project', project, '--limit', str(limit), '--json']
+        argv = ['search', query.strip(), '--project', project, '--limit', str(limit)]
+        if document_filters:
+            argv.extend(('--source-kind', 'document'))
+        argv.extend(_document_search_argv(document_filters))
+        argv.append('--json')
         now = timestamp()
         with self.db:
             self.db.execute(
@@ -2524,7 +3111,10 @@ class Broker:
                         'date': item.get('posted_at'), 'text': text[:1200],
                         'text_truncated': len(text) > 1200,
                     })
+                    if item.get('document_id') is not None:
+                        row_data.update(_safe_document_result_fields(item))
                     results.append(row_data)
+                self._require_request_project(owner, self.row(owner, request_id))
                 with self.db:
                     self.db.execute(
                         "UPDATE requests SET state='done',counts=?,updated=? WHERE id=?",
@@ -2550,12 +3140,27 @@ class Broker:
     def _validate_project_search_retry(self, row, argv, project):
         if (not isinstance(project, str) or SLUG_RE.fullmatch(project) is None
                 or row['source'] != f'project:{project}'
-                or not isinstance(argv, list) or len(argv) != 7
-                or argv[0] != 'search' or argv[2:5] != ['--project', project, '--limit']
-                or argv[6] != '--json'):
+                or not isinstance(argv, list) or len(argv) < 7
+                or argv[0] != 'search' or argv[2:5] != ['--project', project, '--limit']):
             raise Refused('SOURCE_REVISION_CHANGED')
         query = argv[1]
         limit_text = argv[5]
+        if argv[-1] != '--json':
+            raise Refused('SOURCE_REVISION_CHANGED')
+        if argv[6] == '--json':
+            if len(argv) != 7:
+                raise Refused('SOURCE_REVISION_CHANGED')
+            filter_tokens = []
+        elif argv[6:8] == ['--source-kind', 'document']:
+            filter_tokens = argv[8:-1]
+        else:
+            raise Refused('SOURCE_REVISION_CHANGED')
+        try:
+            _unused_limit, filters = _parse_search_tail(filter_tokens)
+        except Refused:
+            raise Refused('SOURCE_REVISION_CHANGED') from None
+        if bool(filters) != (argv[6] == '--source-kind'):
+            raise Refused('SOURCE_REVISION_CHANGED')
         if (not isinstance(query, str) or not query or query != query.strip()
                 or len(query) > SEARCH_MAX_QUERY_CHARS
                 or any(ord(char) < 32 or ord(char) == 127 for char in query)
@@ -2571,14 +3176,20 @@ class Broker:
                 or scope['request_fingerprint'] != row['fingerprint']):
             raise Refused('SOURCE_REVISION_CHANGED')
 
-    def source_search(self, owner, source_id, query, limit_text=None, *, entry_override=None):
+    def source_search(self, owner, source_id, query, limit_text=None, *,
+                      entry_override=None, document_filters=None):
         if entry_override is None:
             entry, _source_fingerprint, _chat, _topic = self.source(source_id)
         else:
-            if parse_source_id(source_id) is None and telegram_export_source(source_id) is None:
+            if (parse_source_id(source_id) is None
+                    and telegram_export_source(source_id) is None
+                    and DOCUMENT_SOURCE_RE.fullmatch(source_id) is None):
                 raise Refused('UNSUPPORTED_SOURCE')
             entry = entry_override
-        if not isinstance(query, str) or not query.strip() or len(query) > SEARCH_MAX_QUERY_CHARS:
+        if (not isinstance(query, str) or not query.strip()
+                or len(query) > SEARCH_MAX_QUERY_CHARS
+                or any(ord(char) < 32 or ord(char) == 127 for char in query)
+                or query.lstrip().startswith('-')):
             raise Refused('INVALID_QUERY')
         if limit_text is None:
             limit = 5
@@ -2591,8 +3202,22 @@ class Broker:
             raise Refused('INVALID_LIMIT')
         if limit > SEARCH_MAX_LIMIT:
             raise Refused('INVALID_LIMIT')
+        if document_filters is None:
+            document_filters = {}
+        _validate_document_search_filters(document_filters)
+        document_source = DOCUMENT_SOURCE_RE.fullmatch(source_id) is not None
+        if document_filters and not document_source:
+            raise Refused('INVALID_DOCUMENT_FILTER')
         try:
-            overview = self.worker_api('source-overview', source_id=source_id, project=entry['project'])
+            if document_source:
+                overview = self.worker_api(
+                    'document-source-overview', source_id=source_id,
+                    project=entry['project'],
+                )
+            else:
+                overview = self.worker_api(
+                    'source-overview', source_id=source_id, project=entry['project'],
+                )
         except JobsError:
             raise Refused('WORKER_UNAVAILABLE') from None
         external = parse_source_id(source_id) is not None
@@ -2600,10 +3225,26 @@ class Broker:
         if external:
             if not overview.get('threads'):
                 raise Refused('SOURCE_NOT_FOUND')
+        elif document_source:
+            if (not isinstance(overview, dict)
+                    or not isinstance(overview.get('versions'), list)):
+                raise Refused('SOURCE_NOT_FOUND')
+            document_id = overview.get('document_id')
+            try:
+                valid_document_id = str(uuid.UUID(document_id)) == document_id
+            except (ValueError, TypeError, AttributeError):
+                valid_document_id = False
+            if not valid_document_id:
+                raise Refused('SOURCE_NOT_FOUND')
+            if (document_filters.get('document_id') is not None
+                    and document_filters['document_id'] != document_id):
+                raise Refused('DOCUMENT_SCOPE_MISMATCH')
         elif not isinstance(overview.get('documents'), int) or overview['documents'] < 1:
             raise Refused('SOURCE_NOT_FOUND')
         normalized = query.strip()
-        fingerprint = search_fingerprint(source_id, entry['project'], normalized, limit)
+        fingerprint = search_fingerprint(
+            source_id, entry['project'], normalized, limit, document_filters,
+        )
         matching = self.db.execute(
             "SELECT * FROM requests WHERE owner=? AND source=? AND operation='search' "
             "AND (fingerprint=? OR fingerprint LIKE ?) ORDER BY created DESC",
@@ -2624,8 +3265,11 @@ class Broker:
             ).fetchone()[0]
             request_fingerprint = fingerprint if generation == 0 else f'{fingerprint}:{generation}'
             argv = ['search', normalized, '--project', entry['project'], '--limit', str(limit),
-                    '--source-kind', source_id.split(':', 1)[0] if external else 'telegram',
-                    '--source-id', source_id, '--json']
+                    '--source-kind', source_id.split(':', 1)[0] if external else
+                    'document' if document_source else 'telegram',
+                    '--source-id', source_id]
+            argv.extend(_document_search_argv(document_filters))
+            argv.append('--json')
             now = timestamp()
             request_id = str(uuid.uuid4())
             with self.db:
@@ -2671,18 +3315,23 @@ class Broker:
                         for key in ('thread_ref', 'item_ref', 'item_kind', 'url',
                                     'state', 'labels'):
                             row_data[key] = item.get(key)
+                    if document_source:
+                        row_data.update(_safe_document_result_fields(item))
                     row_data['date'] = item.get('posted_at')
                     row_data['text'] = text[:1200]
                     row_data['text_truncated'] = len(text) > 1200
                     row_data['mode'] = mode
                     row_data['degraded'] = degraded
                     rows.append(row_data)
+                if entry_override is not None:
+                    self._managed_source_entry(owner, source_id, entry['project'])
                 with self.db:
                     self.db.execute(
                         "UPDATE requests SET state='done',counts=?,updated=? WHERE id=?",
                         (json.dumps({'result_count': len(rows)}, sort_keys=True), timestamp(), row['id']),
                     )
-                return {'request_id': row['id'], 'job_id': job_id, 'source_id': source_id,
+                return {'request_id': row['id'], 'job_id': job_id,
+                        'project': entry['project'], 'source_id': source_id,
                         'mode': mode, 'degraded': degraded,
                         'degraded_reason': result.get('degraded_reason'),
                         'result_count': len(rows), 'results': rows}
@@ -2693,11 +3342,12 @@ class Broker:
                         (state, 'SEARCH_FAILED', timestamp(), row['id']),
                     )
                 return {'request_id': row['id'], 'job_id': job_id,
-                        'source_id': source_id, 'status': state,
+                        'project': entry['project'], 'source_id': source_id, 'status': state,
                         'error_code': 'SEARCH_FAILED'}
             if time.monotonic() >= deadline:
                 return {'request_id': row['id'], 'job_id': job_id,
-                        'source_id': source_id, 'status': state or 'running',
+                        'project': entry['project'], 'source_id': source_id,
+                        'status': state or 'running',
                         'error_code': 'SEARCH_PENDING'}
             time.sleep(0.5)
 
@@ -2706,6 +3356,9 @@ class Broker:
         if row['operation'] not in {'search', 'project-search'}:
             raise Refused('SEARCH_REQUEST_NOT_FOUND')
         project = self._require_request_project(owner, row)
+        if row['operation'] == 'search' and not self._retry_source_candidates(
+                owner, row['source'], project):
+            raise Refused('SOURCE_NOT_REGISTERED')
         attempt = self.db.execute(
             'SELECT job_id FROM attempts WHERE request_id=? AND attempt=?',
             (row['id'], row['attempt']),
@@ -2780,6 +3433,8 @@ class Broker:
                 'message_id', 'author', 'score', 'thread_ref', 'item_ref',
                 'item_kind', 'url', 'state', 'labels',
             )}
+            if item.get('document_id') is not None:
+                safe_item.update(_safe_document_result_fields(item))
             text_value = item.get('text') if isinstance(item.get('text'), str) else ''
             safe_item.update({
                 'date': item.get('posted_at'), 'text': text_value[:1200],
@@ -2801,14 +3456,13 @@ class Broker:
             )
         response = {
             'request_id': row['id'], 'job_id': job_id, 'status': 'done',
+            'project': project,
             'mode': result['mode'], 'degraded': result['degraded'],
             'degraded_reason': degraded_reason, 'result_count': len(safe_results),
             'results': safe_results,
         }
         if row['operation'] == 'search':
             response['source_id'] = row['source']
-        else:
-            response['project'] = project
         return response
 
     def renew_embed(self, owner, request_id):
@@ -3147,7 +3801,11 @@ class Broker:
         if command == 'source-add' and len(args) == 2:
             return self.source_add(owner, args[0], args[1])
         if command == 'source-status' and len(args) == 2:
+            if DOCUMENT_SOURCE_RE.fullmatch(args[0]) is not None:
+                return self.document_source_status(owner, args[0], args[1])
             entry, _fingerprint, parsed = self._managed_source_entry(owner, args[0], args[1])
+            if parsed == 'document':
+                return self.document_source_overview(owner, args[0], args[1])
             if parsed is None:
                 return self.external_source_status(owner, args[0], entry, command)
             return self.inspect_source(owner, args[0], command, args[1])
@@ -3164,16 +3822,44 @@ class Broker:
                                        limit=limit, dry_run=True)
         if command == 'embed' and len(args) == 2:
             return self.managed_embed(owner, args[0], args[1])
-        if command == 'search-source' and len(args) in {3, 4}:
-            return self.managed_search(owner, args[0], args[1], args[2], args[3] if len(args) == 4 else None)
-        if command == 'search-project' and len(args) in {2, 3, 4}:
+        if command == 'document-embed' and len(args) in {2, 3, 4}:
+            version = None
+            extraction_version = None
+            if len(args) >= 3 and args[2] != 'current':
+                if not re.fullmatch(r'[1-9][0-9]{0,8}', args[2]):
+                    raise Refused('INVALID_DOCUMENT_VERSION')
+                version = int(args[2])
             if len(args) == 4:
-                query = ' '.join(args[1:3])
-                limit_text = args[3]
-            else:
-                query = args[1]
-                limit_text = args[2] if len(args) == 3 else None
-            return self.project_search(owner, args[0], query, limit_text)
+                if version is None:
+                    raise Refused('DOCUMENT_VERSION_REQUIRED_FOR_EXTRACTION')
+                if not re.fullmatch(r'[1-9][0-9]{0,8}', args[3]):
+                    raise Refused('INVALID_DOCUMENT_EXTRACTION_VERSION')
+                extraction_version = int(args[3])
+            return self.start_document_embed(
+                owner, args[0], args[1], version, extraction_version,
+            )
+        if command == 'document-upload-authorize' and len(args) == 2:
+            return self.document_upload_authorize(owner, args[0], args[1])
+        if command == 'document-import' and len(args) == 1:
+            if re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', args[0]) is None:
+                raise Refused('INVALID_UPLOAD_ID')
+            return self.start_document_import(owner, args[0])
+        if command == 'document-import-dry-run' and len(args) == 1:
+            if re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', args[0]) is None:
+                raise Refused('INVALID_UPLOAD_ID')
+            return self.start_document_import(owner, args[0], dry_run=True)
+        if command == 'search-source' and len(args) >= 3:
+            limit_text, document_filters = _parse_search_tail(args[3:])
+            return self.managed_search(
+                owner, args[0], args[1], args[2], limit_text,
+                document_filters=document_filters,
+            )
+        if command == 'search-project' and len(args) >= 2:
+            limit_text, document_filters = _parse_search_tail(args[2:])
+            return self.project_search(
+                owner, args[0], args[1], limit_text,
+                document_filters=document_filters,
+            )
         if command == 'job-status' and len(args) == 1:
             return self.safe_job_status(owner, args[0])
         if command == 'search-result' and len(args) == 1:
@@ -3473,6 +4159,14 @@ class Broker:
                 self._embed_source_for_request(owner, row, expected_fingerprint)
             elif row['operation'] in {'asr_embed', 'managed_asr_embed'}:
                 self._asr_embed_source_for_request(owner, row, row['fingerprint'])
+            elif row['operation'] == 'document_embed':
+                active_argv = json.loads(row['argv'])
+                project = self._argv_project(active_argv)
+                self._validate_document_embed_request(owner, row, project)
+            elif row['operation'] == 'document_import':
+                active_argv = json.loads(row['argv'])
+                project = self._argv_project(active_argv)
+                self._validate_document_import_request(owner, row, project)
             return self.dispatch(row)
         if row['attempt'] >= MAX_ATTEMPTS:
             raise Refused('RETRY_LIMIT')
@@ -3485,7 +4179,15 @@ class Broker:
             'SELECT base_fingerprint FROM embed_renewals WHERE request_id=?', (row['id'],),
         ).fetchone()
         expected_fingerprint = renewal[0] if renewal else row['fingerprint']
-        if operation == 'project-search':
+        if operation == 'document_embed':
+            self._validate_document_embed_request(owner, row, project)
+            entry, fingerprint, chat, topic = {}, row['fingerprint'], None, None
+            candidates = []
+        elif operation == 'document_import':
+            self._validate_document_import_request(owner, row, project)
+            entry, fingerprint, chat, topic = {}, row['fingerprint'], None, None
+            candidates = []
+        elif operation == 'project-search':
             entry, fingerprint, chat, topic = {'project': project}, None, None, None
             candidates = []
         else:
@@ -3576,17 +4278,19 @@ class Broker:
         elif operation == 'search':
             argv = json.loads(row['argv'])
             parsed_source = parse_source_id(row['source'])
+            document_source = DOCUMENT_SOURCE_RE.fullmatch(row['source']) is not None
             source_kind = (
                 parsed_source.provider if parsed_source is not None
+                else 'document' if document_source
                 else 'telegram' if telegram_export_source(row['source']) is not None
                 else None
             )
-            if (not isinstance(argv, list) or len(argv) != 11 or argv[0] != 'search'
+            if (not isinstance(argv, list) or len(argv) < 11 or argv[0] != 'search'
                     or source_kind is None
                     or not isinstance(project, str) or entry.get('project') != project
                     or argv[2:4] != ['--project', project]
                     or argv[4] != '--limit' or argv[6:8] != ['--source-kind', source_kind]
-                    or argv[8:10] != ['--source-id', row['source']] or argv[10] != '--json'):
+                    or argv[8:10] != ['--source-id', row['source']] or argv[-1] != '--json'):
                 raise Refused('SOURCE_REVISION_CHANGED')
             query = argv[1]
             if (not isinstance(query, str) or not query or query != query.strip()
@@ -3600,8 +4304,17 @@ class Broker:
                 raise Refused('SOURCE_REVISION_CHANGED') from None
             if not 1 <= limit <= SEARCH_MAX_LIMIT or str(limit) != argv[5]:
                 raise Refused('SOURCE_REVISION_CHANGED')
+            try:
+                _unused_limit, document_filters = _parse_search_tail(argv[10:-1])
+            except Refused:
+                raise Refused('SOURCE_REVISION_CHANGED') from None
+            if document_filters and not document_source:
+                raise Refused('SOURCE_REVISION_CHANGED')
+            if (document_source and document_filters.get('document_id') is not None
+                    and document_filters['document_id'] != entry.get('document_id')):
+                raise Refused('SOURCE_REVISION_CHANGED')
             current = search_fingerprint(
-                row['source'], project, query, limit
+                row['source'], project, query, limit, document_filters,
             )
             if self._base_fingerprint(expected_fingerprint) != current:
                 raise Refused('SOURCE_REVISION_CHANGED')
@@ -3609,6 +4322,10 @@ class Broker:
             entry, fingerprint, chat, topic = self._embed_source_for_request(
                 owner, row, expected_fingerprint,
             )
+        elif operation == 'document_embed':
+            pass
+        elif operation == 'document_import':
+            pass
         else:
             raise Refused('RETRY_NOT_ALLOWED')
         active_operations = (
@@ -3649,6 +4366,8 @@ class Broker:
                 self._require_request_project(owner, current)
                 if current['operation'] in ASR_STATIC_OPERATIONS:
                     self._require_static_asr_enabled(current)
+                if current['operation'] == 'document_embed':
+                    self._validate_document_embed_request(owner, current, project)
                 if current['state'] in ACTIVE:
                     retry_already_started = current
                     self.db.rollback()
@@ -3702,12 +4421,16 @@ class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         self.request.settimeout(5)
         allowed_peer = False
+        audit_owner = 'client'
         command, args = '', []
         audit_seq = None
         try:
             _pid, uid, _gid = struct.unpack('3i', self.request.getsockopt(
                 socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
-            if uid != self.server.uid:
+            transfer_peer = getattr(self.server, 'document_transfer_uid', None)
+            if uid == transfer_peer:
+                audit_owner = 'document-transfer'
+            elif uid != self.server.uid:
                 raise Refused('PEER_NOT_ALLOWED')
             allowed_peer = True
             line = self.rfile.readline(1025)
@@ -3719,8 +4442,10 @@ class Handler(socketserver.StreamRequestHandler):
             ):
                 raise Refused('INVALID_REQUEST')
             command, *args = tokens
+            if audit_owner == 'document-transfer' and command != 'document-upload-authorize':
+                raise Refused('COMMAND_NOT_ALLOWED')
             try:
-                audit_seq = self.server.broker.audit_start('client', command)
+                audit_seq = self.server.broker.audit_start(audit_owner, command)
             except sqlite3.Error:
                 raise Refused('AUDIT_UNAVAILABLE') from None
             response = {'ok': True, **self.server.broker.handle('client', command, *args)}
@@ -3735,7 +4460,7 @@ class Handler(socketserver.StreamRequestHandler):
             response = {'ok': False, 'error_code': 'BROKER_OPERATION_FAILED'}
         if allowed_peer:
             try:
-                self.server.broker.audit('client', command, args, response, seq=audit_seq)
+                self.server.broker.audit(audit_owner, command, args, response, seq=audit_seq)
             except sqlite3.Error:
                 response = {'ok': False, 'error_code': 'AUDIT_UNAVAILABLE'}
         with contextlib.suppress(OSError):
@@ -3755,6 +4480,16 @@ def main():
         SOCKET.unlink(missing_ok=True)
         with socketserver.UnixStreamServer(str(SOCKET), Handler) as server:
             server.uid = int(os.environ.get("KIBER_ANALYST_BROKER_PEER_UID", str(os.getuid())))
+            transfer_uid = os.environ.get("KIBER_ANALYST_DOCUMENT_TRANSFER_UID")
+            if transfer_uid is None:
+                server.document_transfer_uid = None
+            else:
+                try:
+                    server.document_transfer_uid = int(transfer_uid)
+                except ValueError:
+                    raise JobsError('Document transfer peer UID is invalid') from None
+                if server.document_transfer_uid <= 0 or server.document_transfer_uid == server.uid:
+                    raise JobsError('Document transfer peer UID is invalid')
             project_policy = read_project_access_policy(PROJECT_ACCESS)
             server.broker = Broker(
                 ROOT, registry(CONFIG), project_policy=project_policy,

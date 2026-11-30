@@ -69,7 +69,9 @@ def test_mcp_auth_required_tools_list_call_and_healthz() -> None:
         )
         assert listed.status_code == 200, listed.text
         tool_names = {item["name"] for item in listed.json()["result"]["tools"]}
-        assert tool_names == {"search", "get_document", "list_projects", "ingest_status"}
+        assert tool_names == {
+            "search", "get_document", "get_document_citation", "list_projects", "ingest_status"
+        }
 
         called = client.post(
             "/mcp",

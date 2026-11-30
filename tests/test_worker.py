@@ -85,6 +85,68 @@ def test_agents_cannot_pin_a_provider_profile(tmp_path: Path) -> None:
     assert submitted["state"] == "queued"
 
 
+def test_document_embedding_job_uses_installation_principal_and_paged_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from kiber_analyst import document_embed, project_catalog
+
+    store = JobStore(tmp_path / "queue", require_mount=False)
+    store.initialize()
+    pool = PoolConfig(
+        name="gemini_embed", operation="embed", provider="google",
+        model="embedding-test", profiles=("profile_a",), strategy="failover",
+        weights={"profile_a": 1}, quota_scopes={"profile_a": ("google:project-a",)},
+        limits=(), max_cycles=1, retry_initial_seconds=1, retry_max_seconds=1,
+        retry_jitter_fraction=0,
+    )
+    worker = JobWorker(store=store, pools={"gemini_embed": pool})
+    submitted = worker.submit(
+        {"argv": ["document", "embed", "--source-id", "document:manual",
+                  "--project", "sample-project", "--version", "3"]},
+        uid=1001,
+    )
+    job = store.claim()
+    assert job is not None and job.id == submitted["job_id"]
+    callback = SimpleNamespace(item_ids=[])
+    monkeypatch.setattr(worker, "_embedding_callback", lambda _job, _prefix: callback)
+    monkeypatch.setattr(
+        project_catalog,
+        "read_project_access_policy",
+        lambda _path: SimpleNamespace(control_principal="installation-operator"),
+    )
+    seen: dict[str, object] = {}
+
+    def fake_embed(source_id: str, **kwargs):
+        seen.update(source_id=source_id, **kwargs)
+        return {"status": "complete", "selected": 4, "inserted": 4,
+                "updated_vectors": 0, "skipped_existing": 0, "skipped_empty": 0}
+
+    monkeypatch.setattr(document_embed, "embed_document", fake_embed)
+    worker.process(job)
+
+    assert seen["source_id"] == "document:manual"
+    assert seen["principal"] == "installation-operator"
+    assert seen["version"] == 3
+    assert seen["project"] == "sample-project"
+    assert store.status(job.id)["state"] == "done"
+
+
+def test_document_embedding_job_cannot_be_submitted_without_embedding_pool(
+    tmp_path: Path,
+) -> None:
+    store = JobStore(tmp_path / "queue", require_mount=False)
+    store.initialize()
+    worker = JobWorker(store=store, pools={"gemini_query": make_query_pool()})
+    with pytest.raises(JobsError, match="Unknown provider pool"):
+        worker.submit(
+            {"argv": ["document", "embed", "--source-id", "document:manual",
+                      "--project", "sample-project"]},
+            uid=1001,
+        )
+
+
 def test_project_catalog_is_fixed_and_worker_only(tmp_path: Path, monkeypatch) -> None:
     from types import SimpleNamespace
 
@@ -614,6 +676,18 @@ def test_search_worker_uses_submitted_fingerprint_and_saves_query_vector(
                 "sample-project",
                 "--limit",
                 "1",
+                "--source-kind",
+                "document",
+                "--source-id",
+                "document:manual",
+                "--document-id",
+                "00000000-0000-0000-0000-000000000001",
+                "--document-version",
+                "2",
+                "--document-status",
+                "proposal",
+                "--document-extraction-version",
+                "3",
             ]
         },
         uid=1001,
@@ -629,6 +703,11 @@ def test_search_worker_uses_submitted_fingerprint_and_saves_query_vector(
 
     def fake_search(query: str, **kwargs):
         assert query == "Sample Station"
+        assert kwargs["source_id"] == "document:manual"
+        assert kwargs["document_id"] == "00000000-0000-0000-0000-000000000001"
+        assert kwargs["document_version"] == 2
+        assert kwargs["document_status"] == "proposal"
+        assert kwargs["document_extraction_version"] == 3
         vector = kwargs["embedding_provider"](query)
         assert len(vector) == 1536
         return {"degraded": False, "results": [{"source": "segment"}]}

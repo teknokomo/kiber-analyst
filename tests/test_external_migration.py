@@ -81,6 +81,21 @@ def test_project_access_migration_only_seeds_explicit_creator_metadata() -> None
     assert "on conflict do nothing;" in sql
 
 
+def test_document_revision_migration_is_source_scoped_and_immutable() -> None:
+    migration = Path(__file__).parents[1] / "migrations" / "0010_document_revisions.sql"
+    sql = migration.read_text(encoding="utf-8").lower()
+    assert "uq_managed_document_source" in sql
+    assert "on documents (source_id)" in sql
+    assert "document_versions" in sql
+    assert "unique (document_id, original_sha256)" in sql
+    assert "document_extraction_heads" in sql
+    assert "document_segments" in sql
+    assert "to_tsvector('russian'::regconfig, coalesce(text, ''))" in sql
+    assert "snapshots" not in sql
+    assert "segments.external_ref" not in sql
+    assert "insert into schema_migrations(version) values ('0010_document_revisions')" in sql
+
+
 def test_base_schema_fixture_includes_external_columns() -> None:
     fixture = Path(__file__).parents[1] / "tests" / "fixtures" / "knowledge_base_test_schema.sql"
     sql = fixture.read_text(encoding="utf-8")

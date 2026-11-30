@@ -60,7 +60,7 @@ class FakeCursor:
         if "SELECT d.id,so.kind,d.doc_type" in query:
             self.rows = [
                 (DOCUMENT_ID, "telegram", "export", "ru", CREATED_AT, 403, 9,
-                 None, None, None),
+                 None, None, None, "false", "Example title", "sample-project", "source"),
             ] if (
                 "sample-project" in params[1]
                 or params[2] in self.connection.project_members

@@ -31,11 +31,11 @@ jobs:
           python-version: "3.12"
           cache: pip
       - name: Install migration runner test dependencies
-        run: python -m pip install -e '.[test,db,connectors,mcp]'
+        run: python -m pip install -e '.[test,db,connectors,mcp,documents]'
       - name: Exercise migrations and external GitLab load against disposable PostgreSQL
         env:
           KIBER_ANALYST_MIGRATION_TEST_ADMIN_DSN: postgresql://postgres:postgres@127.0.0.1:5433/postgres
-        run: pytest -v tests/test_migration_runner_postgres.py tests/test_external_check_constraints_postgres.py
+        run: pytest -v tests/test_migration_runner_postgres.py tests/test_external_check_constraints_postgres.py tests/test_document_import_postgres.py
 
   telegram-postgres:
     runs-on: ubuntu-latest
@@ -81,6 +81,16 @@ jobs:
       - name: Exercise separate exporter and importer UIDs
         run: pytest -v tests/test_telegram_transfer_uid.py::test_two_uid_export_transfer_register_dry_run_and_ingest
 
+  document-transfer-uid:
+    runs-on: ubuntu-latest
+    container: python:3.12-slim
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install isolated transfer test dependencies
+        run: python -m pip install -e '.[test,documents]'
+      - name: Exercise the restricted document upload with separate UIDs
+        run: pytest -v tests/test_document_transfer_uid.py
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -105,7 +115,7 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install -e .
-          python -m pip install -e '.[test,db,providers,mcp]'
+          python -m pip install -e '.[test,db,providers,mcp,documents]'
       - name: Install the pinned Telegram CLI for its isolated mock test
         run: npm install --prefix "$RUNNER_TEMP/kiber-better-tg-cli" --no-save --ignore-scripts better-tg-cli@0.41.2
       - name: Public release and secret scan

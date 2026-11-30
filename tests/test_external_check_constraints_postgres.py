@@ -164,6 +164,7 @@ def test_0008_upgrades_production_checks_and_loads_gitlab_bundle(
         assert pending["pending"] == [
             "0008_external_check_constraints",
             "0009_project_access",
+            "0010_document_revisions",
         ]
 
         password = secrets.token_urlsafe(24)
@@ -242,7 +243,10 @@ def test_0008_upgrades_production_checks_and_loads_gitlab_bundle(
         assert _table_counts(dsn) == before_successful_dry_run
         finalized = run_migrations(dsn)
         assert finalized["status"] == "applied"
-        assert finalized["newly_applied"] == ["0009_project_access"]
+        assert finalized["newly_applied"] == [
+            "0009_project_access",
+            "0010_document_revisions",
+        ]
         assert run_migrations(dsn)["status"] == "current"
     finally:
         if created_database:

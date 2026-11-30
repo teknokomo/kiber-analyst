@@ -82,8 +82,8 @@ job-status REQUEST_ID
 job-logs REQUEST_ID [N]
 retry REQUEST_ID
 cancel REQUEST_ID
-search-source SOURCE_ID PROJECT "поисковый запрос" [LIMIT]
-search-project PROJECT "поисковый запрос" [LIMIT]
+search-source SOURCE_ID PROJECT "поисковый запрос" [LIMIT] [DOCUMENT_FILTER ...]
+search-project PROJECT "поисковый запрос" [LIMIT] [DOCUMENT_FILTER ...]
 search-result REQUEST_ID
 asr-status SOURCE_ID PROJECT
 asr-pilot SOURCE_ID PROJECT [LIMIT]
@@ -93,6 +93,15 @@ embed-asr SOURCE_ID PROJECT
 
 Для обоих поисковых команд допустим `LIMIT` от 1 до 50; отсутствие значения
 использует 5. Запрос с пробелами передавайте одним аргументом в кавычках.
+Документные фильтры — `--document-id UUID`, `--document-version N`,
+`--document-status undetermined|proposal|approved` и
+`--document-extraction-version N`. На `search-source` они допустимы только
+для зарегистрированного `document:<slug>` в указанном проекте. На
+`search-project` они ограничивают выдачу документами разрешённого проекта.
+Без фильтра выдаются текущие извлечения всех статусов, включая
+`undetermined` и `proposal`; поиск не утверждает документ. Ответ содержит
+проект, источник, версии и безопасный локатор сегмента. Broker повторно
+проверяет регистрацию и доступ к проекту перед выдачей отложенного результата.
 Если поиск не завершился за отведённое время, `search-result REQUEST_ID`
 возвращает его состояние или сохранённые результаты. Результат доступен
 только владельцу заявки и после повторной проверки доступа к источнику или

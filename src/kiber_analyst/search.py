@@ -75,6 +75,10 @@ def search(
     author: str | None = None,
     topic: str | None = None,
     source_id: str | None = None,
+    document_id: str | None = None,
+    document_version: int | None = None,
+    document_status: str | None = None,
+    document_extraction_version: int | None = None,
     env_path: Path = config_path("knowledge.conf"),
     embedding_provider: Callable[[str], list[float]] | None = None,
 ) -> dict[str, Any]:
@@ -108,6 +112,10 @@ def search(
                 author=author,
                 topic=topic,
                 source_id=source_id,
+                document_id=document_id,
+                document_version=document_version,
+                document_status=document_status,
+                document_extraction_version=document_extraction_version,
                 degraded_reason=degraded_reason,
             )
     except SearchError:

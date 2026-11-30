@@ -81,6 +81,7 @@ def test_runner_dry_run_target_full_lock_and_atomic_rollback(tmp_path: Path) -> 
         )
         assert "0008_external_check_constraints" in dry["pending"]
         assert "0009_project_access" in dry["pending"]
+        assert "0010_document_revisions" in dry["pending"]
         with psycopg.connect(dsn) as conn:
             assert conn.execute(
                 "SELECT to_regclass('public.snapshots'), to_regclass('public.asr_runs')"
@@ -103,6 +104,7 @@ def test_runner_dry_run_target_full_lock_and_atomic_rollback(tmp_path: Path) -> 
             "0007_segments_tsv_generated",
             "0008_external_check_constraints",
             "0009_project_access",
+            "0010_document_revisions",
         ]
         with psycopg.connect(dsn) as conn:
             ledger = [
@@ -112,6 +114,19 @@ def test_runner_dry_run_target_full_lock_and_atomic_rollback(tmp_path: Path) -> 
                 ).fetchall()
             ]
             assert ledger == list(load_catalog().versions)
+            assert conn.execute(
+                "SELECT count(*) FROM information_schema.tables WHERE table_schema='public' "
+                "AND table_name=ANY(%s)",
+                (["document_versions", "document_heads", "document_extractions",
+                  "document_extraction_heads", "document_segments", "document_status_events"],),
+            ).fetchone()[0] == 6
+            document_tsv = conn.execute(
+                "SELECT attgenerated::text, pg_get_expr(adbin, adrelid) "
+                "FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum "
+                "WHERE a.attrelid='document_segments'::regclass AND a.attname='tsv'"
+            ).fetchone()
+            assert document_tsv[0] == "s"
+            assert "coalesce" in document_tsv[1].lower()
             assert (
                 conn.execute(
                     "SELECT attgenerated::text FROM pg_attribute "

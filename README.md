@@ -43,7 +43,28 @@ pip install -e '.[embedding]'   # embeddings and vector query support
 pip install -e '.[connectors]'  # GitHub/GitLab/GitVerse HTTP connectors
 pip install -e '.[mcp]'         # read-only MCP server
 pip install -e '.[test]'        # tests and Ruff
+pip install -e '.[documents]'   # TXT, Markdown, PDF and DOCX extraction
 ```
+
+## Version 0.4.0 document workflow
+
+The 0.4.0 development branch adds versioned document intake through a
+restricted streaming transfer service. It keeps one logical document per
+source and project, preserves original bytes and extraction revisions, and
+supports status-aware search, historical citations and separate document
+embeddings. New documents start as `undetermined`; default search includes
+them and `proposal` documents. Only an explicit human status event can mark a
+version `approved`.
+
+Install the `documents`, `db`, and `embedding` extras as needed. Apply
+`migrations/0010_document_revisions.sql` through the checksummed migration
+runner. Configure the transfer service and exporter-side forced command from
+the safe examples in `config/document-transfer-*.example.json`; the complete
+two-account setup and exact upload/import/search commands are in
+[`docs/ops/document-transfer.md`](docs/ops/document-transfer.md). Supported
+formats are TXT, Markdown, PDF and DOCX. OCR and other formats are not
+implemented. The Python package version remains unchanged until a release is
+prepared.
 
 ## Parse a synthetic export
 
@@ -117,7 +138,7 @@ PostgreSQL integration tests are skipped unless an isolated disposable test data
 
 ## Architecture and security
 
-- `src/kiber_analyst/` contains the CLI, parser, loader, search core, job worker, restricted broker, Telegram exporter, and publisher.
+- `src/kiber_analyst/` contains the CLI, parsers, loaders, document transfer service, search core, job worker, restricted broker, Telegram exporter, and publishers.
 - `src/kiber_analyst_mcp/` exposes read-only tools and does not import write paths.
 - `migrations/` defines the required database objects and reader permissions.
 - `docs/` describes the data flow, schema, installation, search, and security boundaries.

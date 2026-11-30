@@ -7,6 +7,10 @@ from kiber_analyst.config_paths import runtime_path
 
 MAX_SEARCH_TOKENS = 32
 MAX_ARGUMENT_CHARS = 180
+SEARCH_DOCUMENT_FLAGS = {
+    '--document-id', '--document-version', '--document-status',
+    '--document-extraction-version',
+}
 
 
 def normalize_args(args):
@@ -20,29 +24,75 @@ def normalize_args(args):
         if len(normalized) > MAX_SEARCH_TOKENS:
             raise ValueError('INVALID_REQUEST')
         normalized = [normalized[0], normalized[1], ' '.join(normalized[2:-1]), normalized[-1]]
-    elif command in {'search-source', 'search-project'} and (
-        len(normalized) > 4 or (command == 'search-project' and len(normalized) > 3)
-    ):
+    elif command in {'search-source', 'search-project'}:
         if len(normalized) > MAX_SEARCH_TOKENS:
             raise ValueError('INVALID_REQUEST')
-        prefix = normalized[:3] if command == 'search-source' else normalized[:2]
-        remainder = normalized[len(prefix):]
-        # A multiword query must be quoted; then the final token is always the
-        # optional limit, allowing the broker to reject malformed values.
-        has_limit = len(remainder) > 1
-        query_tokens = remainder[:-1] if has_limit else remainder
+        prefix_length = 3 if command == 'search-source' else 2
+        prefix = normalized[:prefix_length]
+        remainder = normalized[prefix_length:]
+        option_index = next(
+            (index for index, value in enumerate(remainder) if value.startswith('--')),
+            len(remainder),
+        )
+        positional = remainder[:option_index]
+        options = remainder[option_index:]
+        has_limit = len(positional) > 1
+        query_tokens = positional[:-1] if has_limit else positional
         if not query_tokens:
             raise ValueError('INVALID_REQUEST')
+        seen = set()
+        for index in range(0, len(options), 2):
+            if (index + 1 >= len(options) or options[index] not in SEARCH_DOCUMENT_FLAGS
+                    or options[index] in seen or not options[index + 1]
+                    or options[index + 1].startswith('--')):
+                raise ValueError('INVALID_REQUEST')
+            seen.add(options[index])
         normalized = [*prefix, ' '.join(query_tokens)]
         if has_limit:
-            normalized.append(remainder[-1])
-    max_args = 5 if command in {'ingest-dry-run', 'search-source'} else 4
+            normalized.append(positional[-1])
+        normalized.extend(options)
+    if command == 'search-source':
+        max_args = 13
+    elif command == 'search-project':
+        max_args = 12
+    elif command == 'ingest-dry-run':
+        max_args = 5
+    else:
+        max_args = 4
     if len(normalized) > max_args:
         raise ValueError('INVALID_REQUEST')
     return normalized
 
 
 def handle(args):
+    if isinstance(args, (list, tuple)) and args and args[0] == 'document-upload':
+        import re
+        import sys
+
+        from kiber_analyst.document_transfer import (
+            MAX_DOCUMENT_BYTES,
+            DocumentTransferError,
+            client_upload,
+        )
+
+        if (len(args) != 7 or any(not isinstance(value, str) or len(value) > 180
+                                  for value in args)
+                or not re.fullmatch(r'[0-9]{1,10}', args[5])
+                or int(args[5]) > MAX_DOCUMENT_BYTES
+                or not re.fullmatch(r'[0-9a-f]{64}', args[6])):
+            print('{"ok":false,"error_code":"INVALID_REQUEST"}')
+            raise SystemExit(1)
+        try:
+            result = client_upload(
+                project=args[1], source_id=args[2], title=args[3], extension=args[4],
+                size_bytes=int(args[5]), sha256=args[6], stream=sys.stdin.buffer,
+            )
+            print(json.dumps({"ok": True, **result}))
+            return
+        except DocumentTransferError as exc:
+            print(json.dumps({"ok": False, "error_code": exc.code}))
+            raise SystemExit(1) from None
+
     try:
         normalized = normalize_args(args)
     except ValueError:

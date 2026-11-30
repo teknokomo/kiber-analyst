@@ -19,7 +19,7 @@ from kiber_analyst_mcp.config import MCPConfig
 from kiber_analyst_mcp.tools import ToolFailure, ToolService
 
 SourceKind = Literal["telegram", "document", "web", "video", "github", "gitlab", "gitverse"]
-Source = Literal["all", "segment", "asr"]
+Source = Literal["all", "segment", "asr", "document"]
 
 
 def _tool_result(operation: Callable[[],dict[str,Any]]) -> CallToolResult:
@@ -49,9 +49,18 @@ def _register_tools(mcp:FastMCP,service:ToolService)->None:
         date_to:str|None=None,
         author:str|None=None,
         topic:str|None=None,
+        source_id:str|None=None,
+        document_id:str|None=None,
+        document_version:int|None=None,
+        document_status:Literal["undetermined","proposal","approved"]|None=None,
+        document_extraction_version:int|None=None,
     )->CallToolResult:
-        """Search source and ASR segments in the selected project."""
-        return _tool_result(lambda:service.search(query,project,limit,source,source_kind,date_from,date_to,author,topic))
+        """Search source, ASR, and versioned document segments in one project."""
+        return _tool_result(lambda:service.search(
+            query,project,limit,source,source_kind,date_from,date_to,author,topic,
+            source_id,document_id,document_version,document_status,
+            document_extraction_version,
+        ))
 
     @mcp.tool()
     def get_document(
@@ -59,9 +68,25 @@ def _register_tools(mcp:FastMCP,service:ToolService)->None:
         limit:int=100,
         cursor:str|None=None,
         include_asr:bool=True,
+        version:int|None=None,
+        extraction_version:int|None=None,
     )->CallToolResult:
-        """Read one document page and its linked ASR transcripts."""
-        return _tool_result(lambda:service.get_document(document_id,limit,cursor,include_asr))
+        """Read a current or explicitly selected historical document version."""
+        return _tool_result(lambda:service.get_document(
+            document_id, limit, cursor, include_asr, version, extraction_version
+        ))
+
+    @mcp.tool()
+    def get_document_citation(
+        document_id:str,
+        version:int,
+        segment_id:int,
+        extraction_version:int|None=None,
+    )->CallToolResult:
+        """Return one exact, versioned quote and its source locator."""
+        return _tool_result(lambda:service.get_document_citation(
+            document_id, version, segment_id, extraction_version
+        ))
 
     @mcp.tool()
     def list_projects()->CallToolResult:

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "socket_path": "/run/kiber-analyst/document-transfer.sock",
+  "data_root": "/var/lib/kiber-analyst",
+  "broker_socket": "/run/kiber-analyst/broker.sock",
+  "allowed_uids": [10002],
+  "socket_gid": 10003,
+  "storage_limit_bytes": 8000000000,
+  "min_free_bytes": 536870912
+}
