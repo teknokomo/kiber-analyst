@@ -1614,6 +1614,35 @@ def test_embed_asr_requires_asr_completion_and_uses_asr_only_job(asr_setup):
     assert result['request_id']
 
 
+@pytest.mark.parametrize(("files_pending", "files_failed"), [(2, 0), (1, 1)])
+def test_embed_asr_accepts_ready_transcripts_while_other_files_are_unfinished(
+    asr_setup, files_pending, files_failed,
+):
+    app, _source, jobs, argv_log, overview, _original = asr_setup
+    overview.update(
+        files_done=1, files_pending=files_pending, files_failed=files_failed,
+        embedding_segments_total=117, embedding_segments_done=0,
+        embedding_segments_pending=117,
+    )
+
+    first = app.handle('client', 'embed-asr', SOURCE)
+
+    assert first['request_id'] and first['job_id']
+    assert argv_log[-1] == [
+        'asr', 'embed', '--all-runs', '--project', 'sample-project',
+        '--source-id', SOURCE,
+    ]
+    assert app.handle('client', 'embed-asr', SOURCE) == first
+    assert len(argv_log) == 1
+
+    jobs[first['job_id']].update(state='done', result={'status': 'done'})
+    overview['embedding_segments_pending'] = 0
+    # An identical replay still resolves to its original job even though the
+    # other ASR files are pending or failed.
+    assert app.handle('client', 'embed-asr', SOURCE) == first
+    assert len(argv_log) == 1
+
+
 def test_asr_and_embed_asr_fail_closed_until_operator_enables_source(asr_setup):
     app, _source, _jobs, argv_log, _overview, _original = asr_setup
     app.sources[SOURCE].pop('asr_enabled')

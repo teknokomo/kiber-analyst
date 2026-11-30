@@ -26,7 +26,7 @@ from kiber_analyst.embedding_contract import (
     LEGACY_ASR_EMBED_MODEL_KEY,
     MODEL_KEY,
 )
-from kiber_analyst.errors import LoadError
+from kiber_analyst.errors import SAFE_JOB_ERROR_CODES, LoadError
 from kiber_analyst.jobapi import api_call, submit_command
 from kiber_analyst.jobqueue import JobsError
 from kiber_analyst.media_limits import (
@@ -1756,12 +1756,21 @@ class Broker:
             if self._same_asr_request(active, owner, operation, request_fingerprint):
                 return self.dispatch(active)
             raise Refused('ASR_ACTIVE')
-        if (overview.get('files_done', 0) < 1 or overview.get('files_pending', 0) != 0
-                or overview.get('files_failed', 0) != 0):
+        # Preserve idempotency after a partial run completes: unfinished
+        # transcription files do not invalidate its already-bound request.
+        if row:
+            return self.dispatch(row)
+        embedding_pending = overview.get('embedding_segments_pending')
+        has_ready_embeddings = type(embedding_pending) is int and embedding_pending > 0
+        # The worker selects completed ASR results and non-empty segments only,
+        # so it is safe to embed this ready subset while ASR continues.
+        if not has_ready_embeddings and (
+            overview.get('files_done', 0) < 1
+            or overview.get('files_pending', 0) != 0
+            or overview.get('files_failed', 0) != 0
+        ):
             raise Refused('ASR_INCOMPLETE')
-        if (type(overview.get('embedding_segments_total')) is int
-                and type(overview.get('embedding_segments_pending')) is int
-                and overview['embedding_segments_pending'] == 0):
+        if type(overview.get('embedding_segments_total')) is int and embedding_pending == 0:
             return {
                 'status': 'complete', 'source_id': source_id,
                 'project': entry['project'],
@@ -1769,8 +1778,6 @@ class Broker:
                 'embedding_segments_done': overview.get('embedding_segments_done', 0),
                 'embedding_segments_pending': 0,
             }
-        if row:
-            return self.dispatch(row)
         argv = ['asr', 'embed', '--all-runs', '--project', entry['project'],
                 '--source-id', source_id]
         now = timestamp()
@@ -1893,15 +1900,19 @@ class Broker:
         completed_batches = inherited_batches + counts.get('completed_batches', 0) + sum(
             json.loads(previous['counts']).get('completed_batches', 0) for previous in history
         )
-        category = (payload.get('error') or {}).get('category')
+        worker_error = payload.get('error')
+        category = worker_error.get('category') if isinstance(worker_error, dict) else None
         if category == 'retry_exhausted':
             failures = [entry.get('category') for entry in
                         (payload.get('attempts') or {}).get('items', [])
                         if entry.get('status') != 'succeeded']
             if failures and all(c in RETRYABLE_ERRORS for c in failures):
                 category = failures[-1]
-        code = category if category in RETRYABLE_ERRORS else (
-            'JOB_FAILED' if state == 'failed' else 'JOB_TIMED_OUT' if state == 'timed_out' else None
+        safe_worker_code = worker_error.get('code') if isinstance(worker_error, dict) else None
+        code = safe_worker_code if safe_worker_code in SAFE_JOB_ERROR_CODES else (
+            category if category in RETRYABLE_ERRORS else (
+                'JOB_FAILED' if state == 'failed' else 'JOB_TIMED_OUT' if state == 'timed_out' else None
+            )
         )
         now = timestamp()
         encoded = json.dumps(counts, sort_keys=True)

@@ -894,6 +894,73 @@ def test_service_event_identity_cannot_move_between_projects(
         ).fetchone()[0] == 1
 
 
+def test_service_event_topic_conflict_has_a_specific_safe_code(
+    tmp_path: Path,
+    disposable_postgres_credentials: dict[str, str],
+) -> None:
+    from kiber_analyst.errors import LoadError
+    from kiber_analyst.telegram_ingest import load_telegram_export
+
+    assert TEST_ENV is not None
+    project = f"service-topic-conflict-{uuid.uuid4().hex[:10]}"
+    export_root = tmp_path / "telegram"
+    chat_id = f"-100{uuid.uuid4().int % 10**15 + 1}"
+    topic_one = _scope_fixture(export_root, chat_id=chat_id, scope="topic", topic_id=1)
+    topic_two = _scope_fixture(export_root, chat_id=chat_id, scope="topic", topic_id=2049)
+    # The incoming topic carries the already-known service event identity but
+    # no overlapping message refs, isolating the service-event provenance guard.
+    _write_private(topic_two / "messages.jsonl", b"")
+    incoming_manifest = json.loads((topic_two / "manifest.json").read_text(encoding="utf-8"))
+    incoming_manifest.update(
+        message_count=0, messages_sha256=hashlib.sha256(b"").hexdigest(),
+    )
+    _write_private(topic_two / "manifest.json", _json_bytes(incoming_manifest))
+
+    loaded = load_telegram_export(
+        topic_one, tmp_path / "artifacts" / "first", env_path=Path(TEST_ENV),
+        project_slug=project, root=export_root,
+    )
+    assert loaded["service_events_inserted"] == 1
+
+    with _connect(disposable_postgres_credentials) as conn:
+        event_before = conn.execute(
+            """SELECT event.topic_id, event.event_type, event.event_sha256
+                 FROM telegram_service_events event
+                 JOIN sources source ON source.id=event.source_id
+                 JOIN projects project ON project.id=source.project_id
+                WHERE project.slug=%s AND event.external_ref=%s""",
+            (project, f"tg:{chat_id}:service:700"),
+        ).fetchone()
+    assert event_before is not None and str(event_before[0]) == "1"
+
+    with pytest.raises(LoadError) as raised:
+        load_telegram_export(
+            topic_two, tmp_path / "artifacts" / "conflicting", env_path=Path(TEST_ENV),
+            project_slug=project, dry_run=True, root=export_root,
+        )
+    assert getattr(raised.value, "code", None) == "TELEGRAM_SERVICE_EVENT_SCOPE_CONFLICT"
+    assert str(raised.value) == "TELEGRAM_SERVICE_EVENT_SCOPE_CONFLICT"
+
+    with _connect(disposable_postgres_credentials) as conn:
+        event_after = conn.execute(
+            """SELECT event.topic_id, event.event_type, event.event_sha256
+                 FROM telegram_service_events event
+                 JOIN sources source ON source.id=event.source_id
+                 JOIN projects project ON project.id=source.project_id
+                WHERE project.slug=%s AND event.external_ref=%s""",
+            (project, f"tg:{chat_id}:service:700"),
+        ).fetchone()
+        assert event_after == event_before
+        assert conn.execute(
+            """SELECT count(*) FROM segments segment
+                 JOIN documents document ON document.id=segment.document_id
+                 JOIN sources source ON source.id=document.source_id
+                 JOIN projects project ON project.id=source.project_id
+                WHERE project.slug=%s""",
+            (project,),
+        ).fetchone()[0] == 1
+
+
 def test_concurrent_same_chat_import_keeps_project_a_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     disposable_postgres_credentials: dict[str, str],

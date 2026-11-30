@@ -20,3 +20,10 @@ class EmbedError(IngestError):
 
 class SearchError(IngestError):
     """Knowledge corpus search failed safely."""
+
+
+# Only stable, non-sensitive diagnostics in this set may cross the worker and
+# broker boundary. Raw exception text is never part of the public response.
+SAFE_JOB_ERROR_CODES = frozenset({
+    "TELEGRAM_SERVICE_EVENT_SCOPE_CONFLICT",
+})
