@@ -184,17 +184,17 @@ jobs:
         run: ruff check .
       - name: Prepare unprivileged test account
         run: |
-          mkdir -p "$RUNNER_TEMP/kiber-sandbox-home" "$RUNNER_TEMP/kiber-sandbox-tmp"
+          mkdir -p /tmp/kiber-ci/home /tmp/kiber-ci/tmp
           chown -R nobody:nogroup "$GITHUB_WORKSPACE" "$RUNNER_TEMP/kiber-better-tg-cli"
-          chown -R nobody:nogroup "$RUNNER_TEMP/kiber-sandbox-home" "$RUNNER_TEMP/kiber-sandbox-tmp"
+          chown -R nobody:nogroup /tmp/kiber-ci
       - name: Tests (unprivileged process with namespace support)
         env:
           KIBER_BETTER_TG_CLI_BIN: ${{ runner.temp }}/kiber-better-tg-cli/node_modules/.bin/telegram
         run: >-
           runuser -u nobody -- env PATH="$PATH"
-          HOME="$RUNNER_TEMP/kiber-sandbox-home"
-          TMPDIR="$RUNNER_TEMP/kiber-sandbox-tmp"
-          XDG_CACHE_HOME="$RUNNER_TEMP/kiber-sandbox-home/.cache"
+          HOME=/tmp/kiber-ci/home
+          TMPDIR=/tmp/kiber-ci/tmp
+          XDG_CACHE_HOME=/tmp/kiber-ci/home/.cache
           KIBER_BETTER_TG_CLI_BIN="$KIBER_BETTER_TG_CLI_BIN"
           python -m pytest -q
       - name: Compile
