@@ -176,6 +176,42 @@ def test_document_source_status_reports_pending_import_without_leaking_paths(doc
     assert "path" not in repr(status) and "storage_key" not in repr(status)
 
 
+def test_document_import_partial_result_is_visible_through_restricted_status(document_broker):
+    app, upload, jobs, _submitted = document_broker
+    request = app.handle("client", "document-import", upload["upload_id"])
+    jobs[request["job_id"]] = {
+        "state": "failed",
+        "progress": {"completed": 1, "total": 1},
+        "status": "partial",
+        "extraction_status": "partial",
+        "dry_run": True,
+        "rollback_confirmed": True,
+        "error": {"category": "document_extraction_partial", "code": "DOCUMENT_EXTRACTION_PARTIAL"},
+        "incomplete": [
+            {"reason": "no_text_layer", "page": 4},
+            {"reason": "unsafe/path", "page": 5},
+            {"reason": "invalid_reason", "page": 5},
+            {"reason": "../../unsafe", "page": 0},
+        ],
+        "incomplete_count": 3,
+    }
+
+    report = app.safe_job_status("client", request["request_id"])
+
+    assert report["status"] == "partial"
+    assert report["worker_state"] == "failed"
+    assert report["error_code"] == "DOCUMENT_EXTRACTION_PARTIAL"
+    assert report["extraction_status"] == "partial"
+    assert report["dry_run"] is True
+    assert report["rollback_confirmed"] is True
+    assert report["incomplete"] == [
+        {"reason": "no_text_layer", "page": 4},
+        {"reason": "invalid_reason", "page": 5},
+    ]
+    assert report["incomplete_count"] == 3
+    assert "/" not in repr(report)
+
+
 def test_document_source_search_passes_filters_and_safe_provenance(document_broker):
     app, _upload, _jobs, submitted = document_broker
     app.handle("client", "source-add", "document:guide", "project-a")

@@ -1021,3 +1021,32 @@ def test_temporary_server_outage_persists_waiting_retry_state(tmp_path: Path, mo
     worker.process(claimed)
 
     assert store.status(job.id)["state"] == "waiting_retry"
+
+
+def test_document_partial_extraction_is_not_completed_as_done(tmp_path: Path, monkeypatch) -> None:
+    store = JobStore(tmp_path / "queue", require_mount=False)
+    store.initialize()
+    job, _created = store.create_job(
+        operation="document_import",
+        command={"params": {"project": "project-a", "source_id": "document:scan"}},
+        fingerprint="a" * 64,
+        idempotency_key="partial-document-import",
+    )
+    worker = JobWorker(store=store, pools={})
+    monkeypatch.setattr(worker, "_run_document_import", lambda _job: {
+        "status": "partial",
+        "extraction_status": "partial",
+        "incomplete": [{"reason": "no_text_layer", "page": 2}],
+        "incomplete_count": 1,
+        "segments": 2,
+    })
+
+    claimed = store.claim()
+    assert claimed is not None and claimed.id == job.id
+    worker.process(claimed)
+
+    assert store.status(job.id)["state"] == "failed"
+    result = store.result(job.id)
+    assert result["status"] == "partial"
+    assert result["error"]["code"] == "DOCUMENT_EXTRACTION_PARTIAL"
+    assert result["incomplete"] == [{"reason": "no_text_layer", "page": 2}]

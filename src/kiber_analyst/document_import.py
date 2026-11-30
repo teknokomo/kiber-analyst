@@ -16,6 +16,18 @@ from kiber_analyst.document_extract import (
     DocumentExtractionError,
     extract_document,
 )
+from kiber_analyst.document_quota import (
+    DocumentQuotaError,
+)
+from kiber_analyst.document_quota import (
+    load_policy as load_quota_policy,
+)
+from kiber_analyst.document_quota import (
+    release as release_quota,
+)
+from kiber_analyst.document_quota import (
+    reserve as reserve_quota,
+)
 from kiber_analyst.load import _connect, _required_env
 from kiber_analyst.project_access import has_project_access, valid_principal
 from kiber_analyst.project_catalog import read_project_access_policy
@@ -176,16 +188,18 @@ def _copy_immutable(
     root: Path,
     expected_sha256: str,
     expected_size: int,
+    temporary_path: Path | None = None,
 ) -> bool:
     """Create a create-only object from one verified file snapshot."""
     _ensure_private_directory(target.parent, root=root)
     source_fd = -1
     target_fd = -1
-    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.partial")
+    temporary = temporary_path or target.with_name(f".{target.name}.{uuid.uuid4().hex}.partial")
     created = False
     digest = hashlib.sha256()
     size = 0
     try:
+        _ensure_private_directory(temporary.parent, root=root)
         source_fd = os.open(
             source,
             os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
@@ -449,6 +463,7 @@ def ingest_document(
     work_dir = work_root / uuid.uuid4().hex
     _ensure_private_directory(work_dir, root=root)
     extraction_path = work_dir / "segments.jsonl"
+    quota_reservation_id: str | None = None
     try:
         extraction = extract_document(
             safe_upload,
@@ -526,14 +541,45 @@ def ingest_document(
                         raise DocumentImportError("SOURCE_REVISION_CONFLICT", "Document media type conflicts")
                     _verify_object(root, storage_key, source_sha256, source_size)
                     extraction_row = conn.execute(
-                        "SELECT id,extraction_number,status,segment_count FROM document_extractions "
+                        "SELECT id,extraction_number,status,segment_count,incomplete FROM document_extractions "
                         "WHERE version_id=%s::uuid AND parser_name=%s AND parser_version=%s "
                         "AND parameters_sha256=%s",
                         (version_uuid, extraction["parser_name"], extraction["parser_version"], params_sha),
                     ).fetchone()
                     if extraction_row is not None:
+                        old_incomplete = extraction_row[4]
+                        if isinstance(old_incomplete, str):
+                            try:
+                                old_incomplete = json.loads(old_incomplete)
+                            except json.JSONDecodeError:
+                                old_incomplete = []
+                        if not isinstance(old_incomplete, list):
+                            old_incomplete = []
+                        head = conn.execute(
+                            "SELECT version_id FROM document_heads WHERE document_id=%s::uuid",
+                            (document_uuid,),
+                        ).fetchone()
+                        reactivate = head is None or str(head[0]) != version_uuid
+                        if dry_run:
+                            status = "dry_run"
+                        elif reactivate:
+                            conn.execute(
+                                "INSERT INTO document_heads(document_id,version_id) "
+                                "VALUES (%s::uuid,%s::uuid) ON CONFLICT (document_id) "
+                                "DO UPDATE SET version_id=EXCLUDED.version_id,updated_at=now()",
+                                (document_uuid, version_uuid),
+                            )
+                            conn.execute(
+                                "INSERT INTO document_extraction_heads(version_id,extraction_id) "
+                                "VALUES (%s::uuid,%s::uuid) ON CONFLICT (version_id) "
+                                "DO UPDATE SET extraction_id=EXCLUDED.extraction_id,updated_at=now()",
+                                (version_uuid, extraction_row[0]),
+                            )
+                            status = "reactivated"
+                        else:
+                            status = "partial" if extraction_row[2] == "partial" else "idempotent"
                         return {
-                            "status": "idempotent",
+                            "status": status,
                             "project": project,
                             "source_id": source_id,
                             "document_id": document_uuid,
@@ -543,10 +589,14 @@ def ingest_document(
                             "extraction_version": int(extraction_row[1]),
                             "extraction_status": extraction_row[2],
                             "segments": int(extraction_row[3]),
+                            "incomplete": old_incomplete,
+                            "incomplete_count": len(old_incomplete),
                             "original_sha256": source_sha256,
                             "original_size_bytes": source_size,
                             "dry_run": dry_run,
                             "rollback_confirmed": True if dry_run else None,
+                            "reactivated": reactivate and not dry_run,
+                            "would_reactivate": reactivate if dry_run else False,
                         }
                 else:
                     version_uuid = str(uuid.uuid4())
@@ -569,11 +619,30 @@ def ingest_document(
                     source_uuid = str(uuid.uuid4())
                     storage_key = f"{project_uuid}/{source_uuid}/{version_uuid}.blob"
                 object_path = root / "document-store" / storage_key
+                quota_policy = load_quota_policy(root)
+                temporary_object = work_dir / f"original-{uuid.uuid4().hex}.partial"
+                try:
+                    quota_reservation_id = reserve_quota(
+                        root,
+                        source_size,
+                        storage_limit_bytes=quota_policy["storage_limit_bytes"],
+                        min_free_bytes=quota_policy["min_free_bytes"],
+                        excluded_paths=[
+                            object_path.relative_to(root).as_posix(),
+                            temporary_object.relative_to(root).as_posix(),
+                        ],
+                        cleanup_paths=[work_dir.relative_to(root).as_posix()],
+                    )
+                except DocumentQuotaError as exc:
+                    raise DocumentImportError(
+                        exc.code, "Document storage quota is unavailable or exhausted"
+                    ) from exc
                 storage_created = _copy_immutable(
                     safe_upload, object_path,
                     root=root,
                     expected_sha256=source_sha256,
                     expected_size=source_size,
+                    temporary_path=temporary_object,
                 )
 
             extraction_id = str(uuid.uuid4())
@@ -686,6 +755,9 @@ def ingest_document(
                     "extraction_version": extraction_number,
                     "extraction_status": extraction["status"],
                     "segments": inserted_segments,
+                    "incomplete": extraction["incomplete"],
+                    "incomplete_count": len(extraction["incomplete"]),
+                    "dry_run": True,
                     "original_sha256": source_sha256,
                     "original_size_bytes": source_size,
                     "rollback_confirmed": rollback_confirmed,
@@ -703,6 +775,7 @@ def ingest_document(
                 "segments": inserted_segments,
                 "empty_segments": extraction["empty_segments"],
                 "incomplete": extraction["incomplete"],
+                "incomplete_count": extraction["incomplete_count"],
                 "original_sha256": source_sha256,
                 "original_size_bytes": source_size,
                 "storage_key": storage_key,
@@ -737,6 +810,25 @@ def ingest_document(
         except FileNotFoundError:
             pass
         try:
-            work_dir.rmdir()
-        except OSError:
+            info = work_dir.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                raise DocumentImportError(
+                    "STORAGE_CLEANUP_FAILED", "Temporary document workspace is unsafe"
+                )
+            import shutil
+
+            shutil.rmtree(work_dir)
+        except FileNotFoundError:
             pass
+        except OSError as exc:
+            raise DocumentImportError(
+                "STORAGE_CLEANUP_FAILED", "Temporary document workspace cleanup failed"
+            ) from exc
+        if quota_reservation_id is not None:
+            try:
+                release_quota(root, quota_reservation_id)
+            except DocumentQuotaError as exc:
+                raise DocumentImportError(
+                    exc.code, "Document storage reservation could not be released"
+                ) from exc

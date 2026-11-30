@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import socket
 import socketserver
 import stat
@@ -19,6 +18,16 @@ from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
 from kiber_analyst.config_paths import runtime_path
+from kiber_analyst.document_quota import (
+    DocumentQuotaError,
+    publish_policy,
+)
+from kiber_analyst.document_quota import (
+    release as release_quota,
+)
+from kiber_analyst.document_quota import (
+    reserve as reserve_quota,
+)
 
 MAX_DOCUMENT_BYTES = 4_000_000_000
 MAX_HEADER_BYTES = 16 * 1024
@@ -347,9 +356,14 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     def __init__(self, socket_path: str, config: dict[str, Any], authorize):
         self.config = config
         self.authorize = authorize
-        self._quota_lock = threading.Lock()
         self._publish_lock = threading.Lock()
-        self._reserved_bytes = 0
+        root = Path(config["data_root"])
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        publish_policy(
+            root,
+            storage_limit_bytes=config["storage_limit_bytes"],
+            min_free_bytes=config["min_free_bytes"],
+        )
         super().__init__(socket_path, _Handler)
 
 
@@ -365,7 +379,7 @@ class _Handler(socketserver.StreamRequestHandler):
         temporary_manifest: Path | None = None
         published_manifest: Path | None = None
         descriptor = -1
-        reserved = 0
+        reservation_id: str | None = None
         try:
             credentials = connection.getsockopt(
                 socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"),
@@ -386,21 +400,19 @@ class _Handler(socketserver.StreamRequestHandler):
                 _fail("DOCUMENT_TRANSFER_PROTOCOL_ERROR")
             if not self.server.authorize(header["project"], header["source_id"]):
                 _fail("PROJECT_NOT_ALLOWED")
-            reused = _find_reusable(self.server.config, header)
-            if reused is None:
-                reserved = header["size_bytes"]
-                _reserve(self.server, reserved)
-            _send_json(connection, {"ok": True, "status": "ready"})
             root = _upload_root(Path(self.server.config["data_root"]))
+            reused = _find_reusable(self.server.config, header)
             upload_id = reused or str(uuid.uuid4())
             blob = root / f"{upload_id}.{header['extension']}"
             manifest = root / f"{upload_id}.json"
             if reused is None:
                 partial = root / f".{upload_id}.partial"
+                reservation_id = _reserve(self.server, header["size_bytes"], upload_id, header["extension"])
                 descriptor = os.open(
                     partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                     0o600,
                 )
+            _send_json(connection, {"ok": True, "status": "ready"})
             digest = hashlib.sha256()
             total = 0
             deadline = time.monotonic() + MAX_SESSION_SECONDS
@@ -483,6 +495,9 @@ class _Handler(socketserver.StreamRequestHandler):
                     os.close(directory_fd)
                 published = None
                 published_manifest = None
+            if reservation_id is not None:
+                _release(self.server, reservation_id)
+                reservation_id = None
             _send_json(connection, {"ok": True, "status": "staged", "upload_id": upload_id,
                                     "size_bytes": total, "sha256": digest.hexdigest()})
         except DocumentTransferError as exc:
@@ -517,8 +532,11 @@ class _Handler(socketserver.StreamRequestHandler):
                     published_manifest.unlink()
                 except OSError:
                     pass
-            if reserved:
-                _release(self.server, reserved)
+            if reservation_id is not None:
+                try:
+                    _release(self.server, reservation_id)
+                except DocumentTransferError:
+                    pass
 
 
 def _tree_size(path: Path) -> int:
@@ -535,28 +553,31 @@ def _tree_size(path: Path) -> int:
     return total
 
 
-def _reserve(server: _Server, size: int) -> None:
-    with server._quota_lock:
-        root = Path(server.config["data_root"])
-        uploads = _upload_root(root)
-        store = root / "document-store"
-        used = _tree_size(uploads)
-        if store.exists():
-            info = store.lstat()
-            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
-                    or stat.S_IMODE(info.st_mode) != 0o700):
-                _fail("DOCUMENT_STORAGE_UNSAFE")
-            used += _tree_size(store)
-        free = shutil.disk_usage(root).free
-        if (used + server._reserved_bytes + size > server.config["storage_limit_bytes"]
-                or free - size - server.config["min_free_bytes"] < 0):
-            _fail("DOCUMENT_STORAGE_QUOTA_EXCEEDED")
-        server._reserved_bytes += size
+def _reserve(server: _Server, size: int, upload_id: str, extension: str) -> str:
+    root = Path(server.config["data_root"])
+    uploads = _upload_root(root)
+    reserved_paths = [
+        (uploads / f".{upload_id}.partial").relative_to(root).as_posix(),
+        (uploads / f"{upload_id}.{extension}").relative_to(root).as_posix(),
+    ]
+    try:
+        # Reserve bounded room for the upload blob plus its private manifest.
+        return reserve_quota(
+            root,
+            size + 4096,
+            storage_limit_bytes=server.config["storage_limit_bytes"],
+            min_free_bytes=server.config["min_free_bytes"],
+            excluded_paths=reserved_paths,
+        )
+    except DocumentQuotaError as exc:
+        _fail(exc.code)
 
 
-def _release(server: _Server, size: int) -> None:
-    with server._quota_lock:
-        server._reserved_bytes = max(0, server._reserved_bytes - size)
+def _release(server: _Server, reservation_id: str) -> None:
+    try:
+        release_quota(Path(server.config["data_root"]), reservation_id)
+    except DocumentQuotaError as exc:
+        _fail(exc.code)
 
 
 def _find_reusable(config: dict[str, Any], header: dict[str, Any]) -> str | None:

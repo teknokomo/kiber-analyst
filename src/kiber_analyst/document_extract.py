@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,7 +68,19 @@ def _sha256_fd(descriptor: int) -> str:
     return digest.hexdigest()
 
 
-def _stable_open(path: Path) -> tuple[int, os.stat_result]:
+def _stable_open(path: Path, *, source_fd: int | None = None) -> tuple[int, os.stat_result]:
+    if source_fd is not None:
+        try:
+            descriptor = os.dup(source_fd)
+            opened = os.fstat(descriptor)
+        except OSError as exc:
+            if "descriptor" in locals():
+                os.close(descriptor)
+            raise DocumentExtractionError("UNSAFE_FILE", "Input file cannot be opened safely") from exc
+        if not stat.S_ISREG(opened.st_mode):
+            os.close(descriptor)
+            raise DocumentExtractionError("UNSAFE_FILE", "Input must be a regular file")
+        return descriptor, opened
     descriptor: int | None = None
     try:
         before = path.lstat()
@@ -135,6 +148,169 @@ def _text_blocks(stream: BinaryIO) -> Iterator[_Block]:
             offset += len(value)
             line = line_end
             start = end
+        if final:
+            break
+
+
+def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
+    """Stream Markdown blocks with section-aware locators, including empty headings."""
+    decoder = codecs.getincrementaldecoder("utf-8-sig")("strict")
+    heading_path: list[tuple[int, str]] = []
+    line_number = 1
+    byte_offset = 0
+    block_number = 0
+    paragraph_id: int | None = None
+    paragraph_offset = 0
+    list_id: int | None = None
+    table_id: int | None = None
+    table_row = 0
+    code_id: int | None = None
+    code_fence: tuple[str, int] | None = None
+    current_line: dict[str, Any] | None = None
+    line_start = True
+
+    heading_re = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$).*$")
+    list_re = re.compile(r"^ {0,3}(?:[-+*][ \t]+|[0-9]{1,9}[.)][ \t]+).*$")
+    fence_re = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+    table_re = re.compile(r"^ {0,3}.*\|.*$")
+
+    while True:
+        raw = stream.readline(MAX_READ_BYTES)
+        final = not raw
+        try:
+            decoded = decoder.decode(raw, final=final)
+        except UnicodeDecodeError as exc:
+            raise DocumentExtractionError("INVALID_UTF8", "Markdown input is not valid UTF-8") from exc
+        raw_start = byte_offset
+        byte_offset += len(raw)
+        is_complete_line = final or raw.endswith(b"\n")
+        if line_start and not final:
+            line_value = decoded.rstrip("\r\n")
+            if "\x00" in decoded:
+                raise DocumentExtractionError("INVALID_TEXT_CONTENT", "Markdown contains a NUL byte")
+            if code_fence is not None:
+                kind = "markdown_code"
+                match = re.match(r"^ {0,3}(`{3,}|~{3,})[ \t]*$", line_value)
+                closes_code = bool(
+                    match and match.group(1)[0] == code_fence[0]
+                    and len(match.group(1)) >= code_fence[1]
+                )
+                if closes_code:
+                    code_fence = None
+            else:
+                fence = fence_re.match(line_value)
+                closes_code = False
+                if fence:
+                    kind = "markdown_code"
+                    marker = fence.group(1)
+                    code_fence = (marker[0], len(marker))
+                    paragraph_id = list_id = table_id = None
+                    code_id = None
+                elif heading_re.match(line_value):
+                    hashes = len(line_value.lstrip(" ").split(None, 1)[0])
+                    title = line_value.lstrip(" ")[hashes:].strip().rstrip("#").strip()
+                    heading_path = [(level, text) for level, text in heading_path if level < hashes]
+                    heading_path.append((hashes, title))
+                    kind = "markdown_heading"
+                    paragraph_id = list_id = table_id = code_id = None
+                elif not line_value.strip():
+                    kind = "markdown_blank"
+                    paragraph_id = list_id = table_id = code_id = None
+                elif list_re.match(line_value):
+                    kind = "markdown_list"
+                    paragraph_id = table_id = code_id = None
+                    block_number += 1
+                    list_id = block_number
+                elif table_re.match(line_value) and line_value.count("|") >= 2:
+                    kind = "markdown_table"
+                    paragraph_id = list_id = code_id = None
+                    if table_id is None:
+                        block_number += 1
+                        table_id = block_number
+                        table_row = 0
+                    table_row += 1
+                else:
+                    kind = "markdown_paragraph"
+                    list_id = table_id = code_id = None
+                    if paragraph_id is None:
+                        block_number += 1
+                        paragraph_id = block_number
+                        paragraph_offset = 0
+            if kind == "markdown_heading":
+                block_number += 1
+                block_id = block_number
+            elif kind == "markdown_blank":
+                block_number += 1
+                block_id = block_number
+            elif kind == "markdown_code":
+                if code_id is None:
+                    block_number += 1
+                    code_id = block_number
+                block_id = code_id
+            elif kind == "markdown_list":
+                block_id = list_id
+            elif kind == "markdown_table":
+                block_id = table_id
+            else:
+                block_id = paragraph_id
+            current_line = {
+                "kind": kind,
+                "block": block_id,
+                "section_path": [title for _level, title in heading_path],
+                "line_start": line_number,
+                "line_char_offset": 0,
+                "byte_start": raw_start,
+                "table_row": table_row,
+                "code_fence": code_fence[0] if code_fence else None,
+                "code_language": (
+                    fence_re.match(line_value).group(2).strip().split(maxsplit=1)[0]
+                    if kind == "markdown_code" and fence_re.match(line_value)
+                    and fence_re.match(line_value).group(2).strip() else None
+                ),
+            }
+            line_start = False
+        if final and not decoded:
+            break
+        if decoded:
+            if "\x00" in decoded:
+                raise DocumentExtractionError("INVALID_TEXT_CONTENT", "Markdown contains a NUL byte")
+            if current_line is None:
+                current_line = {
+                    "kind": "markdown_paragraph", "block": block_number + 1,
+                    "section_path": [title for _level, title in heading_path],
+                    "line_start": line_number, "line_char_offset": 0,
+                    "byte_start": raw_start, "table_row": 0,
+                    "code_fence": None, "code_language": None,
+                }
+            for start in range(0, len(decoded), MAX_SEGMENT_CHARS):
+                end = min(start + MAX_SEGMENT_CHARS, len(decoded))
+                value = decoded[start:end]
+                kind = current_line["kind"]
+                locator: dict[str, Any] = {
+                    "kind": kind,
+                    "block": current_line["block"],
+                    "line_start": current_line["line_start"],
+                    "line_end": line_number,
+                    "start": current_line["line_char_offset"] + start,
+                    "end": current_line["line_char_offset"] + end,
+                    "byte_start": raw_start + len(decoded[:start].encode("utf-8")),
+                    "byte_end": raw_start + len(decoded[:end].encode("utf-8")),
+                    "section_path": current_line["section_path"],
+                }
+                if kind == "markdown_table":
+                    locator["row"] = current_line["table_row"]
+                if kind == "markdown_code":
+                    locator["fence"] = current_line["code_fence"]
+                    if current_line["code_language"]:
+                        locator["language"] = current_line["code_language"]
+                yield _Block(value, locator)
+            current_line["line_char_offset"] += len(decoded)
+        if is_complete_line:
+            if current_line and current_line["kind"] == "markdown_paragraph":
+                paragraph_offset += current_line["line_char_offset"]
+            line_number += 1
+            line_start = True
+            current_line = None
         if final:
             break
 
@@ -209,26 +385,65 @@ def _docx_zip_warnings(stream: BinaryIO) -> list[dict[str, Any]]:
                 result.append({"reason": "endnotes_not_extracted"})
             if "word/comments.xml" in names:
                 result.append({"reason": "comments_not_extracted"})
+            if any(re.fullmatch(r"word/header[^/]*\.xml", name) for name in names):
+                result.append({"reason": "headers_not_extracted"})
+            if any(re.fullmatch(r"word/footer[^/]*\.xml", name) for name in names):
+                result.append({"reason": "footers_not_extracted"})
             if any(name.startswith("word/media/") for name in names):
                 result.append({"reason": "embedded_media_not_extracted"})
+            if any(name.startswith("word/embeddings/") for name in names):
+                result.append({"reason": "embedded_objects_not_extracted"})
+            if any(name.startswith(("word/charts/", "word/diagrams/")) for name in names):
+                result.append({"reason": "embedded_graphics_not_extracted"})
+            word_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+            used_styles: set[str] = set()
+            has_tracked_changes = False
+            has_hyperlinks = False
+            has_list_numbering = False
+            has_custom_xml = False
             with archive.open("word/document.xml") as document_xml:
-                tail = b""
-                has_tracked_changes = False
-                while True:
-                    chunk = document_xml.read(MAX_READ_BYTES)
-                    if not chunk:
-                        break
-                    window = tail + chunk
-                    if re.search(rb"<(?:[A-Za-z0-9_]+:)?(?:ins|del)\b", window):
-                        has_tracked_changes = True
-                        break
-                    tail = window[-32:]
+                for event, element in ET.iterparse(document_xml, events=("start", "end")):
+                    if event == "start":
+                        if element.tag == f"{word_ns}pStyle":
+                            style_id = element.attrib.get(f"{word_ns}val")
+                            if style_id:
+                                used_styles.add(style_id)
+                        elif element.tag in {f"{word_ns}ins", f"{word_ns}del"}:
+                            has_tracked_changes = True
+                        elif element.tag == f"{word_ns}hyperlink":
+                            has_hyperlinks = True
+                        elif element.tag == f"{word_ns}numPr":
+                            has_list_numbering = True
+                        elif element.tag == f"{word_ns}customXml":
+                            has_custom_xml = True
+                    if event == "end":
+                        element.clear()
+            if used_styles and "word/styles.xml" in names and not has_list_numbering:
+                active_style: str | None = None
+                with archive.open("word/styles.xml") as styles_xml:
+                    for event, element in ET.iterparse(styles_xml, events=("start", "end")):
+                        if event == "start":
+                            if element.tag == f"{word_ns}style":
+                                style_id = element.attrib.get(f"{word_ns}styleId")
+                                active_style = style_id if style_id in used_styles else None
+                            elif element.tag == f"{word_ns}numPr" and active_style is not None:
+                                has_list_numbering = True
+                        elif element.tag == f"{word_ns}style":
+                            active_style = None
+                        if event == "end":
+                            element.clear()
             if has_tracked_changes:
                 result.append({"reason": "tracked_changes_not_extracted"})
+            if has_hyperlinks:
+                result.append({"reason": "hyperlink_targets_not_fetched"})
+            if has_list_numbering:
+                result.append({"reason": "list_numbering_not_extracted"})
+            if has_custom_xml:
+                result.append({"reason": "custom_xml_not_extracted"})
         stream.seek(0)
     except DocumentExtractionError:
         raise
-    except (OSError, zipfile.BadZipFile, RuntimeError) as exc:
+    except (OSError, zipfile.BadZipFile, RuntimeError, ET.ParseError) as exc:
         raise DocumentExtractionError("INVALID_DOCX", "DOCX package is invalid") from exc
     return result
 
@@ -307,13 +522,14 @@ def _docx_blocks(stream: BinaryIO, incomplete: list[dict[str, Any]]) -> Iterator
         raise DocumentExtractionError("DOCX_PARSE_FAILED", "DOCX could not be parsed") from exc
 
 
-def extract_document(
+def _extract_document_local(
     source: Path,
     output_jsonl: Path,
     *,
     expected_sha256: str | None = None,
     expected_size_bytes: int | None = None,
     max_file_bytes: int = MAX_DOCUMENT_BYTES,
+    source_fd: int | None = None,
 ) -> dict[str, Any]:
     """Extract to a private JSONL artifact without retaining the full document text."""
     if type(max_file_bytes) is not int or not 1 <= max_file_bytes <= MAX_DOCUMENT_BYTES:
@@ -322,7 +538,7 @@ def extract_document(
     media_type = MEDIA_TYPES.get(suffix)
     if media_type is None:
         raise DocumentExtractionError("UNSUPPORTED_FORMAT", "Supported formats are TXT, Markdown, PDF, and DOCX")
-    descriptor, initial_stat = _stable_open(source)
+    descriptor, initial_stat = _stable_open(source, source_fd=source_fd)
     temp_path = output_jsonl.with_name(output_jsonl.name + f".{uuid.uuid4().hex}.partial")
     try:
         if initial_stat.st_size > max_file_bytes:
@@ -340,7 +556,12 @@ def extract_document(
         if suffix == ".docx" and not signature.startswith(b"PK\x03\x04"):
             raise DocumentExtractionError("FORMAT_MISMATCH", "File extension does not match DOCX content")
         incomplete: list[dict[str, Any]] = []
-        if suffix in {".txt", ".md", ".markdown"}:
+        if suffix in {".md", ".markdown"}:
+            parser_name, parser_version = "utf8-markdown", "1"
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            stream = os.fdopen(os.dup(descriptor), "rb")
+            blocks = _markdown_blocks(stream)
+        elif suffix == ".txt":
             parser_name, parser_version = "utf8-text", "1"
             os.lseek(descriptor, 0, os.SEEK_SET)
             stream = os.fdopen(os.dup(descriptor), "rb")
@@ -412,6 +633,7 @@ def extract_document(
             "status": "partial" if incomplete else "complete",
             "incomplete_count": len(incomplete),
             "incomplete": incomplete[:MAX_INCOMPLETE_SAMPLES],
+            "warnings": incomplete[:MAX_INCOMPLETE_SAMPLES],
         }
     except DocumentExtractionError:
         if temp_path.exists():
@@ -431,3 +653,26 @@ def extract_document(
             except OSError:
                 pass
         os.close(descriptor)
+
+
+def extract_document(
+    source: Path,
+    output_jsonl: Path,
+    *,
+    expected_sha256: str | None = None,
+    expected_size_bytes: int | None = None,
+    max_file_bytes: int = MAX_DOCUMENT_BYTES,
+) -> dict[str, Any]:
+    """Run extraction in a resource-limited, no-network child process."""
+    from kiber_analyst.document_sandbox import DocumentSandboxError, extract_isolated
+
+    try:
+        return extract_isolated(
+            source,
+            output_jsonl,
+            expected_sha256=expected_sha256,
+            expected_size_bytes=expected_size_bytes,
+            max_file_bytes=max_file_bytes,
+        )
+    except DocumentSandboxError as exc:
+        raise DocumentExtractionError(exc.code, str(exc)) from exc

@@ -50,6 +50,11 @@
       "version": "0010_document_revisions",
       "file": "0010_document_revisions.sql",
       "sha256": "625af491c3a479ec97b841abdffe7653c38a5c3c454782292c3a2dc26c6bfb21"
+    },
+    {
+      "version": "0011_markdown_extractions",
+      "file": "0011_markdown_extractions.sql",
+      "sha256": "966cca6efb49b76a9a3177f6337d36ddd30aab60aaa719dcb01495f7a6930c8c"
     }
   ]
 }

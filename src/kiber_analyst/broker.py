@@ -113,6 +113,9 @@ TELEGRAM_SOURCE_RE = re.compile(
 DOCUMENT_SOURCE_RE = re.compile(r'document:(?P<id>[a-z0-9][a-z0-9._-]{0,62})\Z')
 DOCUMENT_IMPORT_PUBLIC_CODES = {
     'DATABASE_UNAVAILABLE', 'DOCUMENT_IMPORT_BUSY', 'EXTRACTION_ARTIFACT_INVALID',
+    'DOCUMENT_EXTRACTION_PARTIAL', 'DOCUMENT_STORAGE_QUOTA_EXCEEDED',
+    'DOCUMENT_STORAGE_QUOTA_UNAVAILABLE', 'EXTRACTION_FAILED', 'EXTRACTION_RESOURCE_LIMIT',
+    'EXTRACTION_TIMEOUT', 'SANDBOX_UNAVAILABLE',
     'FILE_TOO_LARGE', 'INVALID_PRINCIPAL', 'INVALID_PROJECT', 'INVALID_SOURCE_ID',
     'INVALID_TITLE', 'PROJECT_NOT_ALLOWED', 'SOURCE_CHANGED', 'SOURCE_CONFLICT',
     'SOURCE_REVISION_CONFLICT', 'STORAGE_CLEANUP_FAILED', 'STORAGE_CONFLICT',
@@ -2340,7 +2343,8 @@ class Broker:
             (owner, row['source']),
         ).fetchone() is not None
         # Preserve the established static Telegram status contract.
-        if parse_source_id(row['source']) is None and not managed and row['operation'] != 'project-search':
+        if (parse_source_id(row['source']) is None and not managed
+                and row['operation'] not in {'project-search', 'document_import'}):
             return report
         argv = json.loads(row['argv'])
         project = self._argv_project(argv)
@@ -2381,6 +2385,47 @@ class Broker:
                         safe = {key: value for key, value in counts.items()
                                 if key in COUNTS and type(value) is int and value >= 0}
                         report['counts'].update(safe)
+        if row['operation'] == 'document_import' and report['status'] in TERMINAL:
+            job_id = report.get('job_id')
+            if job_id:
+                try:
+                    payload = self.worker_api('result', job_id=job_id)
+                except JobsError:
+                    payload = {}
+                if isinstance(payload, dict):
+                    extraction_status = payload.get('extraction_status')
+                    if extraction_status in {'complete', 'partial'}:
+                        report['extraction_status'] = extraction_status
+                    if type(payload.get('dry_run')) is bool:
+                        report['dry_run'] = payload['dry_run']
+                    if type(payload.get('rollback_confirmed')) is bool:
+                        report['rollback_confirmed'] = payload['rollback_confirmed']
+                    if payload.get('status') == 'partial':
+                        report['worker_state'] = report['status']
+                        report['status'] = 'partial'
+                        report['error_code'] = 'DOCUMENT_EXTRACTION_PARTIAL'
+                    incomplete = payload.get('incomplete')
+                    if isinstance(incomplete, list):
+                        safe_incomplete = []
+                        for item in incomplete[:100]:
+                            if not isinstance(item, dict):
+                                continue
+                            reason = item.get('reason')
+                            if not isinstance(reason, str) or not re.fullmatch(
+                                    r'[a-z][a-z0-9_]{0,63}', reason):
+                                continue
+                            detail = {'reason': reason}
+                            page = item.get('page')
+                            if type(page) is int and 1 <= page <= 100_000:
+                                detail['page'] = page
+                            safe_incomplete.append(detail)
+                        report['incomplete'] = safe_incomplete
+                        report['incomplete_count'] = (
+                            payload.get('incomplete_count')
+                            if type(payload.get('incomplete_count')) is int
+                            and payload['incomplete_count'] >= len(safe_incomplete)
+                            else len(safe_incomplete)
+                        )
         return report
 
     def start(self, owner, operation, source_id, *, entry_override=None,

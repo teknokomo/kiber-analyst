@@ -1330,7 +1330,19 @@ class JobWorker:
                 result=self._run_document_import(job)
             else:
                 raise JobsError("Unsupported queued operation")
-            self.store.complete(job.id,{**result,"job_id":job.id},state="done")
+            if (job.operation == "document_import"
+                    and result.get("extraction_status") == "partial"):
+                result = {
+                    **result,
+                    "status": "partial",
+                    "error": {
+                        "category": "document_extraction_partial",
+                        "code": "DOCUMENT_EXTRACTION_PARTIAL",
+                    },
+                }
+                self.store.complete(job.id, {**result, "job_id": job.id}, state="failed")
+            else:
+                self.store.complete(job.id,{**result,"job_id":job.id},state="done")
         except WaitForQuota as exc:
             next_at=exc.next_run_at or parse_utc(job.deadline_at)
             next_at=min(next_at,parse_utc(job.deadline_at))

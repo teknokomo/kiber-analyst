@@ -82,6 +82,7 @@ def test_runner_dry_run_target_full_lock_and_atomic_rollback(tmp_path: Path) -> 
         assert "0008_external_check_constraints" in dry["pending"]
         assert "0009_project_access" in dry["pending"]
         assert "0010_document_revisions" in dry["pending"]
+        assert "0011_markdown_extractions" in dry["pending"]
         with psycopg.connect(dsn) as conn:
             assert conn.execute(
                 "SELECT to_regclass('public.snapshots'), to_regclass('public.asr_runs')"
@@ -105,6 +106,7 @@ def test_runner_dry_run_target_full_lock_and_atomic_rollback(tmp_path: Path) -> 
             "0008_external_check_constraints",
             "0009_project_access",
             "0010_document_revisions",
+            "0011_markdown_extractions",
         ]
         with psycopg.connect(dsn) as conn:
             ledger = [

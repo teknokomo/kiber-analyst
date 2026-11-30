@@ -165,6 +165,7 @@ def test_0008_upgrades_production_checks_and_loads_gitlab_bundle(
             "0008_external_check_constraints",
             "0009_project_access",
             "0010_document_revisions",
+            "0011_markdown_extractions",
         ]
 
         password = secrets.token_urlsafe(24)
@@ -246,6 +247,7 @@ def test_0008_upgrades_production_checks_and_loads_gitlab_bundle(
         assert finalized["newly_applied"] == [
             "0009_project_access",
             "0010_document_revisions",
+            "0011_markdown_extractions",
         ]
         assert run_migrations(dsn)["status"] == "current"
     finally:
