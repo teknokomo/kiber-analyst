@@ -1132,39 +1132,64 @@ class Broker:
         if project is not None:
             if not isinstance(project, str) or SLUG_RE.fullmatch(project) is None:
                 raise Refused('INVALID_PROJECT')
-            project_allowed = self._project_granted(owner, project)
-            if not project_allowed:
-                legacy_static_project = (
-                    self.project_policy is None
-                    and any(record[1] == project for record in static_sources)
-                )
-                if not legacy_static_project:
+            has_static_source = any(record[1] == project for record in static_sources)
+            if self.project_policy is not None:
+                try:
+                    # Listing is a read operation: a reader grant is enough.
+                    # Historical broker grants do not survive revocation of
+                    # the live project policy.
+                    project_readable = project in self._accessible_projects()
+                except Refused:
+                    # Preserve the exact configured-source visibility of the
+                    # legacy static registry during policy-service outages.
+                    if not has_static_source:
+                        raise
+                    project_readable = False
+                if not project_readable and not has_static_source:
                     raise Refused('PROJECT_NOT_ALLOWED')
-            visible_projects = {project}
+            else:
+                project_readable = self._project_granted(owner, project)
+                if not project_readable and not has_static_source:
+                    raise Refused('PROJECT_NOT_ALLOWED')
+            static_projects = {project}
+            # A legacy static source is authority for that configured source
+            # only. Its presence must not make managed registrations in the
+            # same project visible without a project grant.
+            managed_projects = {project} if project_readable else set()
         else:
             if self.project_policy is not None:
                 # A project grant row is a historical broker record, not an
                 # authorization source once the installation has a live
                 # project policy.  Resolve every source against current rights.
-                visible_projects = self._accessible_projects()
+                try:
+                    visible_projects = self._accessible_projects()
+                except Refused:
+                    # Static entries are explicit per-source grants. Keep
+                    # those exact entries available without leaking managed
+                    # registrations when the policy database is unavailable.
+                    visible_projects = set()
+                    managed_projects = set()
+                else:
+                    managed_projects = visible_projects
+                static_projects = None
             else:
                 grants = {row['project'] for row in self.db.execute(
                     'SELECT project FROM project_grants WHERE owner=?', (owner,),
                 )}
                 # Preserve the legacy static-source and broker-grant behavior
                 # when no project policy is configured.
-                visible_projects = self.authorized_projects | grants
-        if self.project_policy is not None:
+                static_projects = None  # Legacy registry entries remain per-source grants.
+                managed_projects = self.authorized_projects | grants
+        if static_projects is not None:
             static_sources = {
-                record for record in static_sources if record[1] in visible_projects
+                record for record in static_sources if record[1] in static_projects
             }
-        granted_projects = visible_projects
         records = set(static_sources)
         records.update(
             (row['source'], row['project'], row['provider'])
             for row in self.db.execute(
                 'SELECT source,project,provider FROM managed_sources WHERE owner=?', (owner,),
-            ) if row['project'] in granted_projects
+            ) if row['project'] in managed_projects
         )
         return {'sources': [
             {'source_id': source_id, 'project': target, 'provider': provider}
