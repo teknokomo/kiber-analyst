@@ -1,0 +1,31 @@
+[Unit]
+Description=Kiber-analyst restricted document upload service
+After=local-fs.target
+RequiresMountsFor=/var/lib/kiber-analyst
+
+[Service]
+Type=simple
+User=kiber-importer
+Group=kiber-importer
+SupplementaryGroups=kiber-export
+UMask=0077
+RuntimeDirectory=kiber-analyst
+RuntimeDirectoryMode=0750
+StateDirectory=kiber-analyst
+StateDirectoryMode=0700
+ExecStart=/opt/kiber-analyst/.venv/bin/kiber-analyst-document-transferd --config /etc/kiber-analyst/document-transfer.json
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/kiber-analyst /var/lib/kiber-analyst
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=true
+MemoryMax=256M
+TasksMax=32
+
+[Install]
+WantedBy=multi-user.target

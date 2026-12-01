@@ -20,6 +20,38 @@ def test_job_api_accepts_supported_search_and_fingerprints_filters() -> None:
     assert len(items[0]["fingerprint"]) == 64
 
 
+def test_search_job_carries_document_filters_and_validates_them() -> None:
+    operation, params, _items = jobapi.parse_job_command([
+        "search", "alignment", "--project", "sample-project",
+        "--source-kind", "document", "--source-id", "document:manual",
+        "--document-id", "00000000-0000-0000-0000-000000000001",
+        "--document-version", "2", "--document-status", "proposal",
+        "--document-extraction-version", "3",
+    ])
+    assert operation == "search"
+    assert params["source_id"] == "document:manual"
+    assert params["document_id"] == "00000000-0000-0000-0000-000000000001"
+    assert params["document_version"] == 2
+    assert params["document_status"] == "proposal"
+    assert params["document_extraction_version"] == 3
+    operation, params, _items = jobapi.parse_job_command([
+        "search", "alignment", "--project", "sample-project",
+        "--source", "document",
+    ])
+    assert operation == "search" and params["source"] == "document"
+
+    with pytest.raises(JobsError, match="Invalid document ID"):
+        jobapi.parse_job_command([
+            "search", "alignment", "--project", "sample-project",
+            "--document-id", "../../private",
+        ])
+    with pytest.raises(JobsError, match="positive"):
+        jobapi.parse_job_command([
+            "search", "alignment", "--project", "sample-project",
+            "--document-version", "0",
+        ])
+
+
 def test_worker_submit_and_schedule_controls_use_explicit_allowlisted_actions(monkeypatch) -> None:
     captured = []
     monkeypatch.setattr(jobapi, "request", lambda _socket, payload, **_kwargs: captured.append(payload) or {})
@@ -145,3 +177,42 @@ def test_asr_embed_accepts_only_valid_source_scope() -> None:
             'asr', 'embed', '--all-runs', '--project', 'sample-project',
             '--source-id', 'telegram:-10012345:topic:../1',
         ])
+
+
+def test_document_embedding_job_is_version_and_model_scoped() -> None:
+    import hashlib
+
+    from kiber_analyst.embedding_contract import MODEL_KEY
+    from kiber_analyst.jobqueue import canonical_json
+
+    operation, params, items = jobapi.parse_job_command([
+        'document', 'embed', '--source-id', 'document:manual',
+        '--project', 'sample-project', '--version', '2',
+        '--extraction-version', '3', '--limit', '20',
+        '--extraction-id', '00000000-0000-0000-0000-000000000901',
+    ])
+    assert operation == 'document_embed'
+    assert params == {
+        'source_id': 'document:manual', 'project': 'sample-project',
+        'version': 2, 'extraction_version': 3,
+        'extraction_id': '00000000-0000-0000-0000-000000000901',
+        'limit': 20,
+    }
+    expected = hashlib.sha256(
+        canonical_json({**params, 'model': MODEL_KEY}).encode()
+    ).hexdigest()
+    assert items == [{'key': 'document-embedding', 'fingerprint': expected}]
+
+
+@pytest.mark.parametrize(
+    'options',
+    [
+        ['--source-id', 'document:../secret', '--project', 'sample-project'],
+        ['--source-id', 'document:manual', '--project', 'bad/project'],
+        ['--source-id', 'document:manual', '--project', 'sample-project', '--version', '0'],
+        ['--source-id', 'document:manual', '--project', 'sample-project', '--extra', 'value'],
+    ],
+)
+def test_document_embedding_job_rejects_invalid_scope(options: list[str]) -> None:
+    with pytest.raises(JobsError):
+        jobapi.parse_job_command(['document', 'embed', *options])

@@ -187,12 +187,16 @@ def _parser(prog: str = "kiber-analyst") -> argparse.ArgumentParser:
         "--source-kind",
         choices=("telegram", "document", "web", "video", "github", "gitlab", "gitverse"),
     )
-    search.add_argument("--source", choices=("segment", "asr"), dest="source_filter")
+    search.add_argument("--source", choices=("segment", "asr", "document"), dest="source_filter")
     search.add_argument("--date-from", type=date.fromisoformat)
     search.add_argument("--date-to", type=date.fromisoformat)
     search.add_argument("--author")
     search.add_argument("--topic")
     search.add_argument("--source-id")
+    search.add_argument("--document-id")
+    search.add_argument("--document-version", type=int)
+    search.add_argument("--document-extraction-version", type=int)
+    search.add_argument("--document-status", choices=("undetermined", "proposal", "approved"))
     search.add_argument("--json", action="store_true", dest="as_json")
 
     jobs = top.add_parser("jobs", help="submit and manage durable worker jobs")
@@ -346,6 +350,10 @@ def _run(args: argparse.Namespace) -> int:
             author=args.author,
             topic=args.topic,
             source_id=args.source_id,
+            document_id=args.document_id,
+            document_version=args.document_version,
+            document_status=args.document_status,
+            document_extraction_version=args.document_extraction_version,
         )
         print_search_result(result, as_json=args.as_json)
         return 0

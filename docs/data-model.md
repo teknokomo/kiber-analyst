@@ -6,6 +6,27 @@ The `0002` migration adds Telegram ingestion objects. The `0003` migration adds 
 
 Embeddings are associated with their owner table and source record. Repeated loads and embedding requests use stable keys so already stored rows are not duplicated.
 
+## Versioned documents (0.4.0 development)
+
+Migration `0010_document_revisions` adds `document_versions` for immutable
+original bytes, `document_extractions` for parser-specific results,
+`document_segments` for version-scoped text and locators, and head tables that
+identify the current original and extraction. `document_status_events` is an
+append-only history per original version. Ingestion starts at
+`undetermined`; it never marks a document approved. A proposal is searchable
+under the default current-version search, and the returned result carries its
+status. Status and original/extraction version filters are explicit. Approval
+is represented only by a separate human-issued status event.
+
+Each `document:<slug>` source identifies one logical document within one
+project. The same bytes or source slug in another project are separate source,
+document, version and storage identities, so deduplication never combines
+authorization. Original blobs are create-only objects whose project/source
+scope, size and SHA-256 are stored in `document_versions`; extraction changes
+create new extraction rows and never overwrite original text or citations.
+Document embeddings point to `document_segments` and are excluded from semantic
+ranking when their content hash no longer matches the selected extraction.
+
 ## External discussions (0.2.0)
 
 One row per provider repository lives in `sources` with `kind` in

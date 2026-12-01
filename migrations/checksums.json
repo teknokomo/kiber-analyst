@@ -45,6 +45,16 @@
       "version": "0009_project_access",
       "file": "0009_project_access.sql",
       "sha256": "ec9bff80ca016c50b592ff38c6f194e9d21a84aa11c2d8df66dbdbd389e323f8"
+    },
+    {
+      "version": "0010_document_revisions",
+      "file": "0010_document_revisions.sql",
+      "sha256": "625af491c3a479ec97b841abdffe7653c38a5c3c454782292c3a2dc26c6bfb21"
+    },
+    {
+      "version": "0011_markdown_extractions",
+      "file": "0011_markdown_extractions.sql",
+      "sha256": "1f3bbd8533b204bd6f555e4a759635216a3b041f941c8a4d7c22b6780b82d194"
     }
   ]
 }

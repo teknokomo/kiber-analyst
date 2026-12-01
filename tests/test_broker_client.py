@@ -84,6 +84,40 @@ def test_managed_search_commands_preserve_multiword_query(command, text, expecte
     assert broker_client.normalize_args([command, *shlex.split(text)]) == expected
 
 
+@pytest.mark.parametrize(
+    ('command', 'text', 'expected'),
+    [
+        (
+            'search-source',
+            'document:manual project-a "important phrase" 7 '
+            '--document-id 00000000-0000-0000-0000-000000000001 '
+            '--document-version 2 --document-status proposal',
+            ['search-source', 'document:manual', 'project-a', 'important phrase', '7',
+             '--document-id', '00000000-0000-0000-0000-000000000001',
+             '--document-version', '2', '--document-status', 'proposal'],
+        ),
+        (
+            'search-project',
+            'project-a "important phrase" --document-extraction-version 3',
+            ['search-project', 'project-a', 'important phrase',
+             '--document-extraction-version', '3'],
+        ),
+    ],
+)
+def test_managed_search_preserves_document_filters(command, text, expected):
+    assert broker_client.normalize_args([command, *shlex.split(text)]) == expected
+
+
+@pytest.mark.parametrize('text', [
+    'project-a query --unknown value',
+    'project-a query --document-status proposal --document-status approved',
+    'project-a query --document-version',
+])
+def test_managed_search_rejects_unrecognized_or_duplicate_document_filters(text):
+    with pytest.raises(ValueError, match='INVALID_REQUEST'):
+        broker_client.normalize_args(['search-project', *shlex.split(text)])
+
+
 @pytest.mark.parametrize('args', [
     ['ingest', SOURCE, 'unexpected', 'args', 'here'],
     ['search', SOURCE, *(['x'] * 31), '5'],

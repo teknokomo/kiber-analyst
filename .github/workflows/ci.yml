@@ -10,6 +10,11 @@ on:
 jobs:
   migration-postgres:
     runs-on: ubuntu-latest
+    container:
+      image: python:3.12-slim
+      # The document parser tests create nested user, PID, and network
+      # namespaces. Keep that capability confined to this disposable CI job.
+      options: --security-opt seccomp=unconfined
     services:
       postgres:
         image: pgvector/pgvector:pg17
@@ -17,8 +22,6 @@ jobs:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
           POSTGRES_DB: postgres
-        ports:
-          - 5433:5432
         options: >-
           --health-cmd "pg_isready -U postgres -d postgres"
           --health-interval 5s
@@ -26,16 +29,72 @@ jobs:
           --health-retries 12
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
       - name: Install migration runner test dependencies
-        run: python -m pip install -e '.[test,db,connectors,mcp]'
-      - name: Exercise migrations and external GitLab load against disposable PostgreSQL
+        run: python -m pip install -e '.[test,db,connectors,mcp,documents]'
+      - name: Give the unprivileged test account access to the checkout
+        run: chown -R nobody:nogroup "$GITHUB_WORKSPACE"
+      - name: Exercise migrations and document import through loopback PostgreSQL
         env:
           KIBER_ANALYST_MIGRATION_TEST_ADMIN_DSN: postgresql://postgres:postgres@127.0.0.1:5433/postgres
-        run: pytest -v tests/test_migration_runner_postgres.py tests/test_external_check_constraints_postgres.py
+        run: |
+          cat > "$RUNNER_TEMP/kiber-pg-loopback-proxy.py" <<'PY'
+          import select
+          import socket
+          import socketserver
+
+          class Handler(socketserver.BaseRequestHandler):
+              def handle(self):
+                  try:
+                      upstream = socket.create_connection(("postgres", 5432), timeout=5)
+                  except OSError:
+                      return
+                  with upstream:
+                      peers = {self.request: upstream, upstream: self.request}
+                      while peers:
+                          ready, _, _ = select.select(tuple(peers), (), (), 30)
+                          for source in ready:
+                              try:
+                                  payload = source.recv(65536)
+                              except OSError:
+                                  return
+                              destination = peers[source]
+                              if not payload:
+                                  peers.pop(source)
+                                  try:
+                                      destination.shutdown(socket.SHUT_WR)
+                                  except OSError:
+                                      pass
+                                  continue
+                              try:
+                                  destination.sendall(payload)
+                              except OSError:
+                                  return
+
+          class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+              allow_reuse_address = True
+              daemon_threads = True
+
+          with Server(("127.0.0.1", 5433), Handler) as server:
+              server.serve_forever()
+          PY
+          python "$RUNNER_TEMP/kiber-pg-loopback-proxy.py" >"$RUNNER_TEMP/kiber-pg-loopback-proxy.log" 2>&1 &
+          proxy_pid=$!
+          trap 'kill "$proxy_pid" 2>/dev/null || true; wait "$proxy_pid" 2>/dev/null || true' EXIT
+          ready=0
+          for attempt in $(seq 1 30); do
+            if python -c 'import os, psycopg; psycopg.connect(os.environ["KIBER_ANALYST_MIGRATION_TEST_ADMIN_DSN"], connect_timeout=1).close()' 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" -eq 1
+          runuser -u nobody -- env PATH="$PATH" \
+            KIBER_ANALYST_MIGRATION_TEST_ADMIN_DSN="$KIBER_ANALYST_MIGRATION_TEST_ADMIN_DSN" \
+            python -m pytest -v \
+              tests/test_migration_runner_postgres.py \
+              tests/test_external_check_constraints_postgres.py \
+              tests/test_document_import_postgres.py
 
   telegram-postgres:
     runs-on: ubuntu-latest
@@ -81,14 +140,24 @@ jobs:
       - name: Exercise separate exporter and importer UIDs
         run: pytest -v tests/test_telegram_transfer_uid.py::test_two_uid_export_transfer_register_dry_run_and_ingest
 
-  test:
+  document-transfer-uid:
     runs-on: ubuntu-latest
+    container: python:3.12-slim
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
+      - name: Install isolated transfer test dependencies
+        run: python -m pip install -e '.[test,documents]'
+      - name: Exercise the restricted document upload with separate UIDs
+        run: pytest -v tests/test_document_transfer_uid.py
+
+  test:
+    runs-on: ubuntu-latest
+    container:
+      image: python:3.12-slim
+      # Match the parser's required namespace sandbox in an isolated CI job.
+      options: --security-opt seccomp=unconfined
+    steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -100,21 +169,33 @@ jobs:
             v20.*) ;;
             *) echo "Expected Node 20 from setup-node" >&2; exit 1 ;;
           esac
-          sudo ln -sfn "$node_path" /usr/bin/node
+          test "$(id -u)" -eq 0
+          ln -sfn "$node_path" /usr/bin/node
           test "$(PATH=/usr/bin:/bin /usr/bin/node --version)" = "$node_version"
       - name: Install package and test dependencies
         run: |
           python -m pip install -e .
-          python -m pip install -e '.[test,db,providers,mcp]'
+          python -m pip install -e '.[test,db,providers,mcp,documents]'
       - name: Install the pinned Telegram CLI for its isolated mock test
         run: npm install --prefix "$RUNNER_TEMP/kiber-better-tg-cli" --no-save --ignore-scripts better-tg-cli@0.41.2
       - name: Public release and secret scan
         run: python scripts/public_release_scan.py
       - name: Ruff
         run: ruff check .
-      - name: Tests
+      - name: Prepare unprivileged test account
+        run: |
+          mkdir -p /tmp/kiber-ci/home /tmp/kiber-ci/tmp
+          chown -R nobody:nogroup "$GITHUB_WORKSPACE" "$RUNNER_TEMP/kiber-better-tg-cli"
+          chown -R nobody:nogroup /tmp/kiber-ci
+      - name: Tests (unprivileged process with namespace support)
         env:
           KIBER_BETTER_TG_CLI_BIN: ${{ runner.temp }}/kiber-better-tg-cli/node_modules/.bin/telegram
-        run: pytest -q
+        run: >-
+          runuser -u nobody -- env PATH="$PATH"
+          HOME=/tmp/kiber-ci/home
+          TMPDIR=/tmp/kiber-ci/tmp
+          XDG_CACHE_HOME=/tmp/kiber-ci/home/.cache
+          KIBER_BETTER_TG_CLI_BIN="$KIBER_BETTER_TG_CLI_BIN"
+          python -m pytest -q
       - name: Compile
         run: python -m compileall -q src

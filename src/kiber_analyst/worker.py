@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import pwd
+import re
 import signal
 import socket
 import socketserver
@@ -59,7 +60,7 @@ ROUTING_PATH = Path(
 SOCKET_PATH = Path(os.environ.get("KIBER_ANALYST_SOCKET", str(DEFAULT_SOCKET)))
 DATA_ROOT = Path(os.environ.get("KIBER_ANALYST_DATA_ROOT", str(DEFAULT_DATA_ROOT)))
 DATA_UUID = os.environ.get("KIBER_ANALYST_DATA_UUID", DEFAULT_UUID)
-RERUNNABLE_OPERATIONS = {"external_ingest", "external_embed"}
+RERUNNABLE_OPERATIONS = {"external_ingest", "external_embed", "document_embed"}
 
 DEFAULT_POOLS = {
     "telegram_asr": "groq_asr",
@@ -67,6 +68,7 @@ DEFAULT_POOLS = {
     "asr_embed": "gemini_asr_embed",
     "search": "gemini_query",
     "external_embed": "gemini_embed",
+    "document_embed": "gemini_embed",
 }
 MAX_TELEGRAM_INGEST_ATTEMPTS = 3
 
@@ -210,7 +212,7 @@ class JobWorker:
         profile=request.get("profile")
         strategy=request.get("strategy")
         requested_pool=request.get("pool")
-        if operation in {"telegram_ingest", "external_ingest"}:
+        if operation in {"telegram_ingest", "external_ingest", "document_import"}:
             if requested_pool is not None or profile is not None or strategy is not None:
                 raise JobsError("Ingestion does not accept provider routing options")
             pool_name=None
@@ -220,7 +222,7 @@ class JobWorker:
                 raise JobsError("Unknown provider pool")
             pool=self.pools[pool_name]
             if pool.operation!=operation and not (
-                pool.operation=="embed" and operation=="external_embed"
+                pool.operation=="embed" and operation in {"external_embed", "document_embed"}
             ):
                 raise JobsError("Selected provider pool does not support this operation")
         if profile is not None and (request.get("pool") or strategy):
@@ -448,6 +450,40 @@ class JobWorker:
                 return source_overview(source_value, request.get("project"))
             except Exception:
                 raise JobsError("Source overview is unavailable") from None
+        if action == "document-source-overview":
+            if not _is_media_or_root(uid):
+                raise JobsError("Document source overview requires media or root")
+            if set(request) != {"action", "source_id", "project"}:
+                raise JobsError("Invalid document source overview request")
+            try:
+                from kiber_analyst.config_paths import config_path
+                from kiber_analyst.document_embed import document_source_overview
+                from kiber_analyst.project_catalog import read_project_access_policy
+
+                policy = read_project_access_policy(config_path("project-access.json"))
+                return document_source_overview(
+                    request.get("source_id"),
+                    project=request.get("project"),
+                    principal=policy.control_principal,
+                )
+            except Exception:
+                raise JobsError("Document source overview is unavailable") from None
+        if action == "document-upload-overview":
+            if not _is_media_or_root(uid):
+                raise JobsError("Document upload overview requires media or root")
+            if set(request) != {"action", "upload_id"}:
+                raise JobsError("Invalid document upload overview request")
+            try:
+                from kiber_analyst.document_transfer import inspect_upload
+
+                return inspect_upload(
+                    request.get("upload_id"), data_root=self.store.data_root,
+                )
+            except Exception as exc:
+                code = getattr(exc, "code", None)
+                if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code):
+                    raise JobsError(code) from None
+                raise JobsError("Document upload is unavailable") from None
         if action=="doctor":
             with self.store.connect() as db:
                 schema_version=int(db.execute("PRAGMA user_version").fetchone()[0])
@@ -1110,6 +1146,98 @@ class JobWorker:
         result["provider_attempts"]=self.store.attempts_summary(job.id)
         return result
 
+    def _run_document_embedding(self,job:JobRecord)->dict[str,Any]:
+        from kiber_analyst.document_embed import embed_document
+        from kiber_analyst.project_catalog import read_project_access_policy
+
+        params=job.command["params"]
+        policy=read_project_access_policy(config_path("project-access.json"))
+        callback=self._embedding_callback(job,"document-embed")
+        report_path=self.store.jobs_dir/job.id/"document-embed-report.json"
+        result=embed_document(
+            params["source_id"],
+            project=params["project"],
+            principal=policy.control_principal,
+            version=params.get("version"),
+            extraction_version=params.get("extraction_version"),
+            extraction_id=params.get("extraction_id"),
+            limit=params.get("limit"),
+            embedding_call=callback,
+            report_path=report_path,
+        )
+        items_by_id={entry["id"]:entry for entry in self.store.job_items(job.id)}
+        for item_id in callback.item_ids:
+            if item_id in items_by_id:
+                self.store.update_item(
+                    item_id,"done",checkpoint={"response_saved":True,"embedding_status":result.get("status")}
+                )
+        progress={
+            "completed_batches":sum(
+                1 for item in self.store.job_items(job.id)
+                if item["key"].startswith("document-embed:") and item["state"]=="done"
+            ),
+        }
+        for key in ("selected","inserted","updated_vectors","skipped_existing","skipped_empty"):
+            if isinstance(result.get(key),int):
+                progress[key]=result[key]
+        self.store.update_progress(job.id,progress)
+        result["provider_attempts"]=self.store.attempts_summary(job.id)
+        return result
+
+    def _run_document_import(self, job: JobRecord) -> dict[str, Any]:
+        from kiber_analyst.document_import import DocumentImportError, ingest_document
+        from kiber_analyst.document_transfer import inspect_upload, upload_path
+        from kiber_analyst.project_catalog import read_project_access_policy
+
+        params = job.command["params"]
+        upload_id = params["upload_id"]
+        try:
+            upload = inspect_upload(upload_id, data_root=self.store.data_root)
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code):
+                raise DocumentImportError(code, "Staged document failed verification") from None
+            raise DocumentImportError("UPLOAD_NOT_FOUND", "Staged document is unavailable") from None
+        for name in ("project", "source_id", "title", "extension", "size_bytes", "sha256"):
+            if upload.get(name) != params.get(name):
+                raise DocumentImportError("SOURCE_CHANGED", "Staged document metadata changed")
+
+        item = self.store.ensure_item(job.id, "document-upload", params["sha256"])
+        self.store.update_item(item["id"], "running", checkpoint={
+            "upload_id": upload_id,
+            "source_id": params["source_id"],
+            "size_bytes": params["size_bytes"],
+            "sha256": params["sha256"],
+        })
+        policy = read_project_access_policy(config_path("project-access.json"))
+        result = ingest_document(
+            upload_path(upload, data_root=self.store.data_root),
+            project=params["project"],
+            source_id=params["source_id"],
+            title=params["title"],
+            principal=policy.control_principal,
+            dry_run=params["dry_run"],
+            data_root=self.store.data_root,
+        )
+        # Storage keys are private server paths; only stable IDs and integrity
+        # metadata cross the worker result boundary.
+        result.pop("storage_key", None)
+        self.store.update_item(item["id"], "done", checkpoint={
+            key: result.get(key) for key in (
+                "status", "version", "extraction_version", "segments",
+                "original_sha256", "original_size_bytes", "rollback_confirmed",
+            ) if result.get(key) is not None
+        })
+        self.store.update_progress(job.id, {
+            "completed": result.get("segments", 0),
+            "total": result.get("segments", 0),
+            "segments": result.get("segments", 0),
+            "empty": result.get("empty_segments", 0),
+            "incomplete": len(result.get("incomplete", [])),
+            "rollback_confirmed": result.get("rollback_confirmed"),
+        })
+        return result
+
     def _search(self,job:JobRecord)->dict[str,Any]:
         from datetime import date
 
@@ -1159,6 +1287,10 @@ class JobWorker:
             date_to=date.fromisoformat(params["date_to"]) if params["date_to"] else None,
             author=params["author"],topic=params["topic"],embedding_provider=vector_provider,
             source_id=params.get("source_id"),
+            document_id=params.get("document_id"),
+            document_version=params.get("document_version"),
+            document_status=params.get("document_status"),
+            document_extraction_version=params.get("document_extraction_version"),
         )
         self.store.update_item(item["id"],"done",checkpoint={"degraded":result["degraded"],"result_count":len(result["results"])})
         if embedding_item["artifact_path"]:
@@ -1192,9 +1324,25 @@ class JobWorker:
                 result=self._run_external_ingest(job)
             elif job.operation=="external_embed":
                 result=self._run_external_embedding(job)
+            elif job.operation=="document_embed":
+                result=self._run_document_embedding(job)
+            elif job.operation=="document_import":
+                result=self._run_document_import(job)
             else:
                 raise JobsError("Unsupported queued operation")
-            self.store.complete(job.id,{**result,"job_id":job.id},state="done")
+            if (job.operation == "document_import"
+                    and result.get("extraction_status") == "partial"):
+                result = {
+                    **result,
+                    "status": "partial",
+                    "error": {
+                        "category": "document_extraction_partial",
+                        "code": "DOCUMENT_EXTRACTION_PARTIAL",
+                    },
+                }
+                self.store.complete(job.id, {**result, "job_id": job.id}, state="failed")
+            else:
+                self.store.complete(job.id,{**result,"job_id":job.id},state="done")
         except WaitForQuota as exc:
             next_at=exc.next_run_at or parse_utc(job.deadline_at)
             next_at=min(next_at,parse_utc(job.deadline_at))
@@ -1215,6 +1363,15 @@ class JobWorker:
             )
             category = "transient_database_error" if temporary_database_error else "worker_error"
             error_detail = {"category": category, "type": type(exc).__name__}
+            document_error_code = getattr(exc, "code", None)
+            if job.operation == "document_import" and isinstance(
+                document_error_code, str
+            ) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", document_error_code):
+                error_detail = {
+                    "category": "document_import_error",
+                    "code": document_error_code,
+                    "type": type(exc).__name__,
+                }
             connector_code = getattr(exc, "code", None)
             if job.operation == "external_ingest" and isinstance(
                 connector_code, str

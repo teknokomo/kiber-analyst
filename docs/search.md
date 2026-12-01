@@ -12,7 +12,23 @@ For repeatable tests, use the synthetic fixtures in `tests/fixtures/`. Real sour
 `gitlab`, `gitverse`, `document`, `web`, and `video`. `--source-id` accepts the
 Telegram topic form `telegram:<chat_id>:topic:<topic_id>` and the provider source
 forms `github:[host/]owner/repo`, `gitlab:host/namespace/project`, and
-`gitverse:owner/repo`.
+`gitverse:owner/repo`; versioned documents use `document:<slug>`.
+
+Document search includes the current extraction for all document statuses by
+default, including `undetermined` and `proposal`; each result reports its
+status. Use `--document-status undetermined|proposal|approved` to select a
+status. `--document-version N` selects an original version, and
+`--document-extraction-version N` selects an extraction version. CLI and MCP
+accept `document_id`, `document_version`, `document_status`, and
+`document_extraction_version`; the restricted broker exposes the same filters
+on `search-source` and `search-project` as `--document-*` options. A source
+search requires that the document source is registered in the selected project;
+project search remains bounded by the caller's project grant. Broker retries
+preserve the original filters and recheck project/source access before
+dispatching or returning a saved result. Search results include document and
+version IDs plus a validated locator, without internal paths. Human approval is
+an explicit status event and is never inferred from upload, extraction,
+embedding, or search.
 
 Results keep the existing Telegram fields (`source`, `source_id`, `chat_id`,
 `chat_title`, `topic_id`, `topic_title`, `message_id`, `url`, `author`,

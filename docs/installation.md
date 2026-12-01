@@ -8,6 +8,13 @@ python3.12 -m venv .venv
 pip install -e '.[test,db,embedding,mcp]'
 ```
 
+For document intake, install the supported extractors and the database and
+embedding extras used by the selected operations:
+
+```bash
+pip install -e '.[documents,db,embedding]'
+```
+
 The default configuration directory is `~/.config/kiber-analyst`; override it with `KIBER_ANALYST_CONFIG_DIR`. The data directory defaults to `~/.local/share/kiber-analyst`; override it with `KIBER_ANALYST_DATA_ROOT`. Runtime sockets use `XDG_RUNTIME_DIR` when set and otherwise a per-user runtime directory.
 
 A mounted deployment can set `KIBER_ANALYST_DATA_UUID`; when present, the worker verifies the configured data root's mounted filesystem UUID before opening the queue.
@@ -56,6 +63,13 @@ Enterprise hosts are part of the source id (`github:github.example.com/team/repo
 
 Apply `migrations/0006_external_discussions.sql` as the database owner before
 the first external ingest.
+
+Document revisions use migration `0010_document_revisions`. Installations must
+apply it with `kiber-analyst-migrate` before running document import, document
+embedding, or document search. The runner checks the ledger and file checksums;
+do not insert migration versions manually. See
+[`Document transfer and intake`](ops/document-transfer.md) for the separately
+accounted exporter/importer setup and the complete transfer-to-citation flow.
 
 ## Fetching an archive
 

@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import socket
+import uuid
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +24,8 @@ ALLOWED_OPERATIONS = {
     "search",
     "external_ingest",
     "external_embed",
+    "document_embed",
+    "document_import",
 }
 DATA_PREFIX = data_dir().resolve()
 
@@ -59,6 +62,89 @@ def parse_job_command(argv: Sequence[str]) -> tuple[str, dict[str, Any], list[di
     tokens = list(argv)
     if not tokens or any("\x00" in token for token in tokens):
         raise JobsError("A supported Kiber-analyst command is required")
+    if tokens[:2] == ["document", "import"]:
+        parser = _RestrictedParser(add_help=False)
+        parser.add_argument("--upload-id", required=True)
+        parser.add_argument("--project", required=True)
+        parser.add_argument("--source-id", required=True)
+        parser.add_argument("--dry-run", action="store_true")
+        try:
+            args = parser.parse_args(tokens[2:])
+        except SystemExit:
+            raise JobsError("Unsupported document import arguments") from None
+        try:
+            upload_id = str(uuid.UUID(args.upload_id))
+        except (ValueError, TypeError, AttributeError):
+            raise JobsError("Invalid document upload identifier") from None
+        if upload_id != args.upload_id:
+            raise JobsError("Invalid document upload identifier")
+        from kiber_analyst.config_paths import data_dir
+        from kiber_analyst.document_transfer import inspect_upload
+
+        try:
+            upload = inspect_upload(upload_id, data_root=data_dir())
+        except Exception as exc:  # noqa: BLE001 - the transfer module exposes safe codes only.
+            code = getattr(exc, "code", None)
+            if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code):
+                raise JobsError(code) from None
+            raise JobsError("Document upload is unavailable") from None
+        if (args.project != upload["project"] or args.source_id != upload["source_id"]):
+            raise JobsError("Document upload scope does not match the command")
+        params = {
+            "upload_id": upload_id,
+            "project": upload["project"],
+            "source_id": upload["source_id"],
+            "title": upload["title"],
+            "extension": upload["extension"],
+            "size_bytes": upload["size_bytes"],
+            "sha256": upload["sha256"],
+            "dry_run": bool(args.dry_run),
+        }
+        fingerprint = hashlib.sha256(canonical_json(params).encode()).hexdigest()
+        return "document_import", params, [
+            {"key": "document-upload", "fingerprint": fingerprint},
+        ]
+    if tokens[:2] == ["document", "embed"]:
+        parser = _RestrictedParser(add_help=False)
+        parser.add_argument("--source-id", required=True)
+        parser.add_argument("--project", required=True)
+        parser.add_argument("--version", type=int)
+        parser.add_argument("--extraction-version", type=int)
+        parser.add_argument("--extraction-id")
+        parser.add_argument("--limit", type=int)
+        try:
+            args = parser.parse_args(tokens[2:])
+        except SystemExit:
+            raise JobsError("Unsupported document embed arguments") from None
+        if not re.fullmatch(r"document:[a-z0-9][a-z0-9._-]{0,62}", args.source_id):
+            raise JobsError("Invalid document source ID")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", args.project):
+            raise JobsError("Invalid project slug")
+        if args.version is not None and args.version < 1:
+            raise JobsError("Document version must be positive")
+        if args.extraction_version is not None and args.extraction_version < 1:
+            raise JobsError("Document extraction version must be positive")
+        if args.extraction_id is not None:
+            try:
+                args.extraction_id = str(uuid.UUID(args.extraction_id))
+            except (ValueError, TypeError, AttributeError):
+                raise JobsError("Invalid document extraction identifier") from None
+        if args.limit is not None and args.limit < 1:
+            raise JobsError("Document embedding limit must be positive")
+        from kiber_analyst.embedding_contract import MODEL_KEY
+
+        params = {
+            "source_id": args.source_id,
+            "project": args.project,
+            "version": args.version,
+            "extraction_version": args.extraction_version,
+            "extraction_id": args.extraction_id,
+            "limit": args.limit,
+        }
+        fingerprint = hashlib.sha256(
+            canonical_json({**params, "model": MODEL_KEY}).encode()
+        ).hexdigest()
+        return "document_embed", params, [{"key": "document-embedding", "fingerprint": fingerprint}]
     if tokens[:2] == ["telegram", "asr"]:
         parser = _RestrictedParser(add_help=False)
         parser.add_argument("--job", required=True)
@@ -238,12 +324,18 @@ def parse_job_command(argv: Sequence[str]) -> tuple[str, dict[str, Any], list[di
             "--source-kind",
             choices=("telegram", "document", "web", "video", "github", "gitlab", "gitverse"),
         )
-        parser.add_argument("--source", choices=("segment", "asr"), dest="source_filter")
+        parser.add_argument(
+            "--source", choices=("segment", "asr", "document"), dest="source_filter"
+        )
         parser.add_argument("--date-from")
         parser.add_argument("--date-to")
         parser.add_argument("--author")
         parser.add_argument("--topic")
         parser.add_argument("--source-id")
+        parser.add_argument("--document-id")
+        parser.add_argument("--document-version", type=int)
+        parser.add_argument("--document-status", choices=("undetermined", "proposal", "approved"))
+        parser.add_argument("--document-extraction-version", type=int)
         parser.add_argument("--json", action="store_true")
         try:
             args = parser.parse_args(tokens[1:])
@@ -257,6 +349,16 @@ def parse_job_command(argv: Sequence[str]) -> tuple[str, dict[str, Any], list[di
                     datetime.fromisoformat(item)
         except ValueError:
             raise JobsError("Search dates must use ISO format YYYY-MM-DD") from None
+        if args.document_id is not None:
+            try:
+                normalized_document_id = str(uuid.UUID(args.document_id))
+            except (ValueError, TypeError, AttributeError):
+                normalized_document_id = None
+            if normalized_document_id != args.document_id:
+                raise JobsError("Invalid document ID")
+        for version in (args.document_version, args.document_extraction_version):
+            if version is not None and version < 1:
+                raise JobsError("Document versions must be positive")
         params = {
             "query": args.query,
             "project": args.project,
@@ -269,11 +371,19 @@ def parse_job_command(argv: Sequence[str]) -> tuple[str, dict[str, Any], list[di
             "topic": args.topic,
             "source_id": args.source_id,
         }
+        document_filters = {
+            "document_id": args.document_id,
+            "document_version": args.document_version,
+            "document_status": args.document_status,
+            "document_extraction_version": args.document_extraction_version,
+        }
+        params.update({key: value for key, value in document_filters.items()
+                       if value is not None})
         fingerprint = hashlib.sha256(canonical_json(params).encode()).hexdigest()
         return "search", params, [{"key": "search-query", "fingerprint": fingerprint}]
     raise JobsError(
         "Supported operations: telegram asr, telegram ingest, embed, asr embed, search,"
-        " github/gitlab/gitverse ingest, external embed"
+        " github/gitlab/gitverse ingest, external embed, document embed"
     )
 
 
@@ -400,6 +510,6 @@ def wait_job(job_id: str, timeout: int = 30, *, socket_path: Path = DEFAULT_SOCK
 
 
 def api_call(action: str, *, socket_path: Path = DEFAULT_SOCKET, **payload: Any) -> dict[str, Any]:
-    if action not in {"status","result","ack","cancel","cancel-idempotency","backup","extend","set-deadline","reschedule","reset_profile","doctor","source-overview","asr-source-overview","queue-overview","provider-overview","provider-probe","job-log","project-catalog"}:
+    if action not in {"status","result","ack","cancel","cancel-idempotency","backup","extend","set-deadline","reschedule","reset_profile","doctor","source-overview","document-source-overview","document-upload-overview","asr-source-overview","queue-overview","provider-overview","provider-probe","job-log","project-catalog"}:
         raise JobsError("Unsupported worker operation")
     return request(socket_path,{"action":action,**payload},timeout=65)
