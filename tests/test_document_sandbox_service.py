@@ -483,18 +483,24 @@ def test_configured_code_tree_rejects_mutable_files_and_symlinks(
     assert service._root_owned_immutable_path_issue(worker, owner_uid=os.getuid()) is None
 
     package_dir.chmod(0o777)
-    assert service._root_owned_immutable_path_issue(worker, owner_uid=os.getuid()) == "PARENT_UNSAFE"
+    assert service._root_owned_immutable_path_issue(worker, owner_uid=os.getuid()) == (
+        "PARENT_MODE_UNSAFE", 6,
+    )
     package_dir.chmod(0o755)
 
     worker.chmod(0o664)
-    assert service._root_owned_immutable_path_issue(worker, owner_uid=os.getuid()) == "TARGET_UNSAFE"
+    assert service._root_owned_immutable_path_issue(worker, owner_uid=os.getuid()) == (
+        "TARGET_MODE_UNSAFE", None,
+    )
     assert not service._root_owned_immutable_tree(site_dir, owner_uid=os.getuid())
     worker.chmod(0o444)
     external = tmp_path / "external.py"
     external.write_text("# mutable external path\n", encoding="utf-8")
     linked = package_dir / "linked.py"
     linked.symlink_to(external)
-    assert service._root_owned_immutable_path_issue(linked, owner_uid=os.getuid()) == "TARGET_UNSAFE"
+    assert service._root_owned_immutable_path_issue(linked, owner_uid=os.getuid()) == (
+        "TARGET_TYPE_UNSAFE", None,
+    )
     assert not service._root_owned_immutable_tree(site_dir, owner_uid=os.getuid())
 
 
@@ -643,7 +649,9 @@ def test_main_logs_only_allowlisted_config_diagnostic(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     def fail_config() -> object:
-        error = service._ConfigValidationError("SANDBOX_CONFIG_SITE_DIR_PARENT_UNSAFE")
+        error = service._ConfigValidationError(
+            "SANDBOX_CONFIG_SITE_DIR_PARENT_MODE_UNSAFE", diagnostic_index=4,
+        )
         error.args = ("private path /opt/private/code",)
         raise error
 
@@ -653,7 +661,7 @@ def test_main_logs_only_allowlisted_config_diagnostic(
     assert service.main() == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == "SANDBOX_CONFIG_SITE_DIR_PARENT_UNSAFE\n"
+    assert captured.err == "SANDBOX_CONFIG_SITE_DIR_PARENT_MODE_UNSAFE_4\n"
     assert "/opt/private" not in captured.err
 
 

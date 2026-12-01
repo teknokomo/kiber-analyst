@@ -55,14 +55,18 @@ _CONFIG_DIAGNOSTIC_CODES = {
     "SANDBOX_CONFIG_WORKER_PATH_INVALID",
     "SANDBOX_CONFIG_FIXED_RUNTIME_INVALID", "SANDBOX_CONFIG_CODE_TREE_UNSAFE",
     "SANDBOX_CONFIG_UID_MISMATCH",
-    "SANDBOX_CONFIG_WORKER_EXECUTABLE_PARENT_UNSAFE",
-    "SANDBOX_CONFIG_WORKER_EXECUTABLE_TARGET_UNSAFE",
-    "SANDBOX_CONFIG_PYTHON_EXECUTABLE_PARENT_UNSAFE",
-    "SANDBOX_CONFIG_PYTHON_EXECUTABLE_TARGET_UNSAFE",
-    "SANDBOX_CONFIG_WORKER_SCRIPT_PARENT_UNSAFE",
-    "SANDBOX_CONFIG_WORKER_SCRIPT_TARGET_UNSAFE",
-    "SANDBOX_CONFIG_SITE_DIR_PARENT_UNSAFE", "SANDBOX_CONFIG_SITE_DIR_TARGET_UNSAFE",
 }
+_CONFIG_PATH_KEYS = ("worker_executable", "python_executable", "worker_script", "site_dir")
+_CONFIG_PATH_FAILURES = (
+    "PARENT_UNAVAILABLE", "PARENT_TYPE_UNSAFE", "PARENT_OWNER_UNSAFE", "PARENT_MODE_UNSAFE",
+    "TARGET_UNAVAILABLE", "TARGET_TYPE_UNSAFE", "TARGET_OWNER_UNSAFE", "TARGET_LINKED",
+    "TARGET_MODE_UNSAFE",
+)
+_CONFIG_DIAGNOSTIC_CODES.update(
+    f"SANDBOX_CONFIG_{key.upper()}_{failure}"
+    for key in _CONFIG_PATH_KEYS
+    for failure in _CONFIG_PATH_FAILURES
+)
 _STARTUP_DIAGNOSTIC_CODES = _CONFIG_DIAGNOSTIC_CODES | {
     "SANDBOX_CONFIG_INVALID", "SANDBOX_SERVICE_IDENTITY_CHECK_FAILED",
     "SANDBOX_SERVICE_IDENTITY_DENIED", "SANDBOX_SOCKET_ACTIVATION_INVALID",
@@ -86,9 +90,10 @@ class SandboxConfig:
 
 
 class _ConfigValidationError(ValueError):
-    def __init__(self, diagnostic_code: str) -> None:
+    def __init__(self, diagnostic_code: str, *, diagnostic_index: int | None = None) -> None:
         super().__init__("SANDBOX_CONFIG_INVALID")
         self.diagnostic_code = diagnostic_code
+        self.diagnostic_index = diagnostic_index
 
 
 def _safe_response(code: str) -> bytes:
@@ -96,9 +101,12 @@ def _safe_response(code: str) -> bytes:
     return json.dumps({"ok": False, "code": safe_code}, separators=(",", ":")).encode()
 
 
-def _startup_failure(code: str) -> int:
+def _startup_failure(code: str, *, diagnostic_index: int | None = None) -> int:
     """Log only a fixed startup code; never emit paths or exception details."""
     safe_code = code if code in _STARTUP_DIAGNOSTIC_CODES else "SANDBOX_STARTUP_CHECK_FAILED"
+    if (safe_code == code and "_PARENT_" in code and type(diagnostic_index) is int
+            and 0 <= diagnostic_index <= 32):
+        safe_code = f"{safe_code}_{diagnostic_index}"
     try:
         sys.stderr.write(safe_code + "\n")
         sys.stderr.flush()
@@ -194,7 +202,10 @@ def _read_config(path: Path = CONFIG_PATH) -> SandboxConfig:
     for key in ("worker_executable", "python_executable", "worker_script", "site_dir"):
         issue = _root_owned_immutable_path_issue(paths[key])
         if issue is not None:
-            raise _ConfigValidationError(f"SANDBOX_CONFIG_{key.upper()}_{issue}")
+            reason, index = issue
+            raise _ConfigValidationError(
+                f"SANDBOX_CONFIG_{key.upper()}_{reason}", diagnostic_index=index,
+            )
     if (paths["python_executable"] != Path("/usr/bin/python3.12")
             or paths["worker_executable"] != paths["python_executable"]):
         raise _ConfigValidationError("SANDBOX_CONFIG_FIXED_RUNTIME_INVALID")
@@ -217,27 +228,40 @@ def _root_owned_immutable_path(path: Path, *, owner_uid: int = 0) -> bool:
     return _root_owned_immutable_path_issue(path, owner_uid=owner_uid) is None
 
 
-def _root_owned_immutable_path_issue(path: Path, *, owner_uid: int = 0) -> str | None:
+def _root_owned_immutable_path_issue(
+    path: Path, *, owner_uid: int = 0,
+) -> tuple[str, int | None] | None:
     """Return a fixed, non-sensitive reason when a code path is not immutable."""
-    try:
-        for parent in reversed(path.parents):
+    for index, parent in enumerate(reversed(path.parents)):
+        try:
             info = parent.lstat()
-            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != owner_uid
-                    or stat.S_IMODE(info.st_mode) & 0o022):
-                return "PARENT_UNSAFE"
-    except OSError:
-        return "PARENT_UNSAFE"
+        except OSError:
+            return "PARENT_UNAVAILABLE", index
+        if not stat.S_ISDIR(info.st_mode):
+            return "PARENT_TYPE_UNSAFE", index
+        if info.st_uid != owner_uid:
+            return "PARENT_OWNER_UNSAFE", index
+        if stat.S_IMODE(info.st_mode) & 0o022:
+            return "PARENT_MODE_UNSAFE", index
     try:
         info = path.lstat()
     except OSError:
-        return "TARGET_UNSAFE"
+        return "TARGET_UNAVAILABLE", None
     if stat.S_ISDIR(info.st_mode):
-        safe_directory = info.st_uid == owner_uid and not stat.S_IMODE(info.st_mode) & 0o022
-        return None if safe_directory else "TARGET_UNSAFE"
-    if (stat.S_ISREG(info.st_mode) and info.st_uid == owner_uid and info.st_nlink == 1
-            and not stat.S_IMODE(info.st_mode) & 0o022):
+        if info.st_uid != owner_uid:
+            return "TARGET_OWNER_UNSAFE", None
+        if stat.S_IMODE(info.st_mode) & 0o022:
+            return "TARGET_MODE_UNSAFE", None
         return None
-    return "TARGET_UNSAFE"
+    if not stat.S_ISREG(info.st_mode):
+        return "TARGET_TYPE_UNSAFE", None
+    if info.st_uid != owner_uid:
+        return "TARGET_OWNER_UNSAFE", None
+    if info.st_nlink != 1:
+        return "TARGET_LINKED", None
+    if stat.S_IMODE(info.st_mode) & 0o022:
+        return "TARGET_MODE_UNSAFE", None
+    return None
 
 
 def _root_owned_immutable_tree(root: Path, *, owner_uid: int = 0) -> bool:
@@ -784,7 +808,10 @@ def main() -> int:
         code = getattr(exc, "diagnostic_code", "SANDBOX_CONFIG_INVALID")
         if code not in _CONFIG_DIAGNOSTIC_CODES:
             code = "SANDBOX_CONFIG_INVALID"
-        return _startup_failure(code)
+        diagnostic_index = (
+            exc.diagnostic_index if isinstance(exc, _ConfigValidationError) else None
+        )
+        return _startup_failure(code, diagnostic_index=diagnostic_index)
     try:
         if not _service_allowed(config):
             return _startup_failure("SANDBOX_SERVICE_IDENTITY_DENIED")
