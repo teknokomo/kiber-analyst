@@ -124,6 +124,40 @@ def test_markdown_setext_headings_keep_section_paths_without_promoting_rules(
                and row["locator"]["kind"] == "markdown_paragraph" for row in rows)
 
 
+def test_markdown_multiline_setext_heading_is_one_section_with_original_offsets(
+    tmp_path: Path,
+) -> None:
+    source_bytes = "First line\nSecond line\n=========\n\nBody 🌍\n".encode("utf-8")
+    source = tmp_path / "multiline-setext.md"
+    source.write_bytes(source_bytes)
+    output = tmp_path / "multiline-setext.jsonl"
+
+    extract_document(source, output)
+
+    rows = _rows(output)
+    heading = next(row for row in rows if row["locator"]["kind"] == "markdown_heading")
+    assert heading["text"] == "First line\nSecond line\n"
+    assert heading["locator"]["section_path"] == ["First line\nSecond line"]
+    assert source_bytes[heading["locator"]["byte_start"]:heading["locator"]["byte_end"]] == (
+        heading["text"].encode("utf-8")
+    )
+    body = next(row for row in rows if row["text"] == "Body 🌍\n")
+    assert body["locator"]["section_path"] == ["First line\nSecond line"]
+    assert not any(row["locator"]["kind"] == "markdown_paragraph"
+                   and row["text"].startswith("First line") for row in rows)
+
+
+def test_arm64_seccomp_aliases_share_the_complete_deny_policy() -> None:
+    aarch64 = document_sandbox._seccomp_policy_for_machine("aarch64")
+    arm64 = document_sandbox._seccomp_policy_for_machine("arm64")
+
+    assert arm64 == aarch64
+    assert {5, 6, 7, 14, 15, 16, 129, 130, 131, 463, 466}.issubset(
+        aarch64["denied"],
+    )
+    assert set(range(282, 289)).issubset(aarch64["denied"])
+
+
 def test_markdown_utf8_bom_offsets_point_to_original_bytes_and_keep_codepoints(
     tmp_path: Path,
 ) -> None:

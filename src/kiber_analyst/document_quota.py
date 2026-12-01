@@ -9,8 +9,9 @@ import shutil
 import stat
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Iterator
 
 
 class DocumentQuotaError(ValueError):
@@ -70,6 +71,16 @@ def _lock(root: Path) -> int:
         if descriptor >= 0:
             os.close(descriptor)
         _fail("DOCUMENT_STORAGE_QUOTA_UNAVAILABLE")
+
+
+@contextmanager
+def publication_guard(root: Path) -> Iterator[None]:
+    """Serialize only the brief create-only publication window with quota scans."""
+    descriptor = _lock(_check_root(root))
+    try:
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def _sync_directory(path: Path) -> None:
@@ -361,7 +372,8 @@ def _allocated_excluded(root: Path, paths: list[str]) -> int:
                 _fail("DOCUMENT_STORAGE_UNSAFE")
         if current is None:
             continue
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1):
             _fail("DOCUMENT_STORAGE_UNSAFE")
         inode = (info.st_dev, info.st_ino)
         if inode not in seen:
@@ -396,37 +408,69 @@ def reserve(
     descriptor = _lock(root)
     try:
         active = _read_active(root)
-        excluded = {path for item in active for path in item["paths"]} | set(normalized)
-        workspaces: dict[str, int] = {}
-        workspace_allocated = 0
+        active_paths: set[str] = set()
+        workspaces: set[str] = set()
         for item in active:
-            for cleanup_path in item["cleanup_paths"]:
-                workspaces[cleanup_path] = workspaces.get(cleanup_path, 0) + item["size_bytes"]
-        for cleanup_path, reserved_bytes in workspaces.items():
-            logical, allocated_bytes = _directory_usage(root / cleanup_path)
-            if logical > reserved_bytes:
-                _fail("DOCUMENT_STORAGE_QUOTA_EXCEEDED")
-            workspace_allocated += allocated_bytes
-        excluded_subtrees = set(workspaces)
+            for path in item["paths"]:
+                if path in active_paths:
+                    _fail("DOCUMENT_STORAGE_UNSAFE")
+                active_paths.add(path)
+            for path in item["cleanup_paths"]:
+                if path in workspaces:
+                    _fail("DOCUMENT_STORAGE_UNSAFE")
+                workspaces.add(path)
+        if workspaces.intersection(cleanup):
+            _fail("DOCUMENT_STORAGE_UNSAFE")
+        if active_paths.intersection(normalized):
+            _fail("DOCUMENT_STORAGE_UNSAFE")
+        if any(
+            path == workspace or path.startswith(workspace + "/")
+            or workspace.startswith(path + "/")
+            for path in normalized + cleanup for workspace in workspaces
+        ) or any(
+            path == workspace or path.startswith(workspace + "/")
+            or workspace.startswith(path + "/")
+            for path in active_paths for workspace in cleanup
+        ):
+            _fail("DOCUMENT_STORAGE_UNSAFE")
+
+        excluded = active_paths | set(normalized)
+        excluded_subtrees = workspaces
         used = _tree_size(root, excluded, excluded_subtrees)
         reserved = sum(item["size_bytes"] for item in active)
-        allocated = workspace_allocated
+        unallocated_reservations = 0
         for item in active:
+            reservation_size = item["size_bytes"]
+            allocated_for_item = 0
+            logical_for_item = 0
+            item_workspaces = item["cleanup_paths"]
+            for cleanup_path in item_workspaces:
+                logical, allocated_bytes = _directory_usage(root / cleanup_path)
+                logical_for_item += logical
+                allocated_for_item += allocated_bytes
+            if logical_for_item > reservation_size:
+                _fail("DOCUMENT_STORAGE_QUOTA_EXCEEDED")
             external_paths = [
                 path for path in item["paths"]
                 if not any(path == subtree or path.startswith(subtree + "/")
-                           for subtree in excluded_subtrees)
+                           for subtree in item_workspaces)
             ]
-            allocated += _allocated_excluded(root, external_paths)
+            allocated_for_item += _allocated_excluded(root, external_paths)
+            # Filesystem block granularity can make one tiny file occupy more
+            # blocks than its lease. Credit only this lease's own reservation;
+            # excess blocks must not satisfy another operation's outstanding
+            # budget.
+            credited = min(reservation_size, allocated_for_item)
+            unallocated_reservations += max(0, reservation_size - credited)
         own_allocated = _allocated_excluded(root, normalized)
+        own_unallocated = max(0, size_bytes - min(size_bytes, own_allocated))
         free = shutil.disk_usage(root).free
         # The configured quota is logical; the free-space gate reserves the
         # still-unallocated part as a conservative byte-for-byte upper bound.
         # Filesystems that compress or deduplicate may be rejected early, but
         # the check must never assume those savings before they are realized.
         if (used + reserved + size_bytes > storage_limit_bytes
-                or free - max(0, reserved - allocated)
-                - max(0, size_bytes - own_allocated) - min_free_bytes < 0):
+                or free - unallocated_reservations - own_unallocated - min_free_bytes < 0):
             _fail("DOCUMENT_STORAGE_QUOTA_EXCEEDED")
         lease_id = uuid.uuid4().hex
         directory = _reservation_directory(root)

@@ -25,6 +25,26 @@ MAX_WORKER_MEMORY_BYTES = 1024**3
 MAX_WORKER_FILE_BYTES = MAX_EXTRACTED_TEXT_BYTES + 16 * 1024**2
 _REQUEST_LIMIT = 16 * 1024
 _UNSHARE_BINARY = Path("/usr/bin/unshare")
+_AARCH64_POLICY = {
+    "arch": 0xC00000B7,
+    # Union of the previously maintained aliases: keep every deny rule while
+    # making kill/tkill/tgkill and xattr mutation rules identical on both.
+    "denied": tuple(sorted({
+        5, 6, 7, 14, 15, 16, 39, 40, 41, 52, 53, 54, 55, 88, 97, 117,
+        129, 130, 131, 138, 143, 144, 145, 146, 147, 149, 151, 152,
+        198, 199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209,
+        210, 211, 212, 220, 221, 240, 242, 243, 264, 265, 268, 269,
+        270, 271, 281, 282, 283, 284, 285, 286, 287, 288, 412, 424,
+        425, 426, 435, 442, 452, 463, 466,
+    })),
+}
+
+
+def _seccomp_policy_for_machine(machine: str) -> dict[str, Any] | None:
+    """Return the shared ARM64 policy for either platform.machine() alias."""
+    if isinstance(machine, str) and machine.lower() in {"aarch64", "arm64"}:
+        return _AARCH64_POLICY
+    return None
 
 
 def apply_worker_limits() -> None:
@@ -64,25 +84,8 @@ def install_no_network_filter() -> None:
                        304, 307, 308, 310, 311, 322, 425, 426, 435, 442, 452,
                        463, 466),
         },
-        "aarch64": {
-            "arch": 0xC00000B7,
-            "denied": (5, 6, 7, 14, 15, 16, 39, 40, 41, 52, 53, 54, 55, 88, 97, 117,
-                       138, 143, 144, 145, 146, 147, 149, 151, 152, 198, 199,
-                       200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210,
-                       211, 212, 220, 221, 240, 242, 243, 264, 265, 268, 269,
-                       270, 271, 281, 412, 424, 425, 426, 435, 442, 452, 463, 466),
-        },
-        "arm64": {
-            "arch": 0xC00000B7,
-            "denied": (39, 40, 41, 52, 53, 54, 55, 88, 97, 117, 129, 130, 131,
-                       138, 143, 144, 145, 146, 147, 149, 151, 152, 198, 199,
-                       200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210,
-                       211, 212, 220, 221, 240, 242, 243, 264, 265, 268, 269,
-                       270, 271, 281, 282, 283, 284, 285, 286, 287, 288, 425,
-                       426, 435, 442, 452, 412, 463, 466),
-        },
     }
-    policy = tables.get(machine)
+    policy = _seccomp_policy_for_machine(machine) or tables.get(machine)
     if policy is None:
         raise RuntimeError("unsupported seccomp architecture")
 

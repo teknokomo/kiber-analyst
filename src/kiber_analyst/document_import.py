@@ -18,6 +18,7 @@ from kiber_analyst.document_extract import (
 )
 from kiber_analyst.document_quota import (
     DocumentQuotaError,
+    publication_guard,
 )
 from kiber_analyst.document_quota import (
     load_policy as load_quota_policy,
@@ -238,22 +239,36 @@ def _copy_immutable(
             raise DocumentImportError("SOURCE_CHANGED", "Uploaded document changed before storage")
         descriptor, target_fd = target_fd, -1
         os.close(descriptor)
+        existing = False
         try:
-            os.link(temporary, target, follow_symlinks=False)
-            created = True
-        except FileExistsError:
+            # A quota scan validates link counts in each active workspace.
+            # Keep the temporary work/store hardlink window inside the same
+            # cross-process lock used by those scans.
+            with publication_guard(root):
+                try:
+                    os.link(temporary, target, follow_symlinks=False)
+                    created = True
+                except FileExistsError:
+                    existing = True
+                temporary.unlink()
+                for directory in {temporary.parent, target.parent}:
+                    parent_fd = os.open(
+                        directory,
+                        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+                        | getattr(os, "O_NOFOLLOW", 0),
+                    )
+                    try:
+                        os.fsync(parent_fd)
+                    finally:
+                        os.close(parent_fd)
+        except DocumentQuotaError as exc:
+            raise DocumentImportError(
+                exc.code, "Document storage publication is temporarily unavailable"
+            ) from exc
+        if existing:
             actual_hash, actual_size, _ = _hash_path(target)
             if actual_hash != expected_sha256 or actual_size != expected_size:
                 raise DocumentImportError("STORAGE_CONFLICT", "Immutable document object conflicts")
-        temporary.unlink()
-        parent_fd = os.open(
-            target.parent,
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
-        )
-        try:
-            os.fsync(parent_fd)
-        finally:
-            os.close(parent_fd)
         return created
     except DocumentImportError:
         raise

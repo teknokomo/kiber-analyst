@@ -12,6 +12,7 @@ import stat
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Iterable, Iterator
@@ -19,6 +20,7 @@ from typing import Any, BinaryIO, Iterable, Iterator
 MAX_DOCUMENT_BYTES = 4_000_000_000
 MAX_SEGMENT_CHARS = 4_000
 MAX_READ_BYTES = 64 * 1024
+MAX_SETEXT_LOOKAHEAD_BYTES = 1024 * 1024
 MAX_DOCX_ENTRIES = 10_000
 MAX_DOCX_EXPANDED_BYTES = 512 * 1024 * 1024
 MAX_DOCX_MEMBER_BYTES = 256 * 1024 * 1024
@@ -169,8 +171,7 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
     current_line: dict[str, Any] | None = None
     line_start = True
     first_chunk = True
-    pending_raw: bytes | None = None
-    skip_setext_underline = False
+    pending_raws: deque[bytes] = deque()
 
     heading_re = re.compile(r"^ {0,3}#{1,6}(?:[ \t]+|$).*$")
     list_re = re.compile(r"^ {0,3}(?:[-+*][ \t]+|[0-9]{1,9}[.)][ \t]+).*$")
@@ -179,8 +180,7 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
     setext_re = re.compile(rb" {0,3}(=+|-+)[ \t]*(?:\r?\n)?\Z")
 
     while True:
-        raw = pending_raw if pending_raw is not None else stream.readline(MAX_READ_BYTES)
-        pending_raw = None
+        raw = pending_raws.popleft() if pending_raws else stream.readline(MAX_READ_BYTES)
         final = not raw
         raw_start = byte_offset
         pending_bytes = len(decoder.getstate()[0])
@@ -197,46 +197,79 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
         if raw:
             first_chunk = False
         is_complete_line = final or raw.endswith(b"\n")
-
-        if skip_setext_underline:
-            line_number += 1
-            line_start = True
-            current_line = None
-            skip_setext_underline = False
-            if final:
-                break
-            continue
+        current_line_end = line_number
+        extra_line_count = 0
 
         if line_start and decoded:
             line_value = decoded.rstrip("\r\n")
             if "\x00" in decoded:
                 raise DocumentExtractionError("INVALID_TEXT_CONTENT", "Markdown contains a NUL byte")
             is_setext = False
-            if (code_fence is None and is_complete_line and line_value.strip()
+            if (code_fence is None and paragraph_id is None and is_complete_line
+                    and line_value.strip()
                     and not heading_re.match(line_value) and not list_re.match(line_value)
                     and not fence_re.match(line_value)
                     and not (table_re.match(line_value) and line_value.count("|") >= 2)):
+                probe_raws: list[bytes] = []
+                probe_size = 0
+                underline_raw: bytes | None = None
+                setext_match = None
                 next_raw = stream.readline(MAX_READ_BYTES)
-                complete_next_line = bool(next_raw) and (
-                    next_raw.endswith(b"\n") or len(next_raw) < MAX_READ_BYTES
-                )
-                setext_match = (
-                    setext_re.fullmatch(next_raw)
-                    if complete_next_line else None
-                )
-                if setext_match is not None:
-                    pending_raw = next_raw
-                    skip_setext_underline = True
+                while next_raw:
+                    probe_raws.append(next_raw)
+                    probe_size += len(next_raw)
+                    complete_next_line = next_raw.endswith(b"\n") or len(next_raw) < MAX_READ_BYTES
+                    candidate_underline = (
+                        setext_re.fullmatch(next_raw) if complete_next_line else None
+                    )
+                    if candidate_underline is not None:
+                        underline_raw = probe_raws.pop()
+                        setext_match = candidate_underline
+                        break
+                    if probe_size > MAX_SETEXT_LOOKAHEAD_BYTES or not complete_next_line:
+                        break
+                    try:
+                        next_value = next_raw.decode("utf-8").rstrip("\r\n")
+                    except UnicodeDecodeError as exc:
+                        raise DocumentExtractionError(
+                            "INVALID_UTF8", "Markdown input is not valid UTF-8",
+                        ) from exc
+                    if (not next_value.strip() or heading_re.match(next_value)
+                            or list_re.match(next_value) or fence_re.match(next_value)
+                            or (table_re.match(next_value) and next_value.count("|") >= 2)):
+                        break
+                    next_raw = stream.readline(MAX_READ_BYTES)
+
+                if setext_match is not None and underline_raw is not None:
+                    continuation: list[str] = []
+                    for buffered in probe_raws:
+                        try:
+                            continuation.append(decoder.decode(buffered, final=False))
+                        except UnicodeDecodeError as exc:
+                            raise DocumentExtractionError(
+                                "INVALID_UTF8", "Markdown input is not valid UTF-8",
+                            ) from exc
+                        byte_offset += len(buffered)
+                    decoded += "".join(continuation)
+                    try:
+                        decoder.decode(underline_raw, final=False)
+                    except UnicodeDecodeError as exc:
+                        raise DocumentExtractionError(
+                            "INVALID_UTF8", "Markdown input is not valid UTF-8",
+                        ) from exc
+                    byte_offset += len(underline_raw)
+                    extra_line_count = len(probe_raws) + 1
+                    current_line_end = line_number + len(probe_raws)
                     heading_level = 1 if setext_match.group(1).startswith(b"=") else 2
-                    heading_title = line_value.strip()
+                    heading_title = decoded.strip()
                     heading_path = [
                         (level, title) for level, title in heading_path
                         if level < heading_level
                     ]
                     heading_path.append((heading_level, heading_title))
                     is_setext = True
-                elif next_raw:
-                    pending_raw = next_raw
+                else:
+                    pending_raws.extend(probe_raws)
             if code_fence is not None:
                 kind = "markdown_code"
                 line_code_fence = code_fence[0]
@@ -350,7 +383,7 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
                     "kind": kind,
                     "block": current_line["block"],
                     "line_start": current_line["line_start"],
-                    "line_end": line_number,
+                    "line_end": current_line_end,
                     "start": current_line["line_char_offset"] + start,
                     "end": current_line["line_char_offset"] + end,
                     "byte_start": decoded_byte_start + len(decoded[:start].encode("utf-8")),
@@ -368,7 +401,7 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
         if is_complete_line:
             if current_line and current_line["kind"] == "markdown_paragraph":
                 paragraph_offset += current_line["line_char_offset"]
-            line_number += 1
+            line_number += 1 + extra_line_count
             line_start = True
             current_line = None
         if final:

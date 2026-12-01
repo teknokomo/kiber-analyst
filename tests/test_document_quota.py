@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import os
 import subprocess
 import sys
@@ -332,3 +333,177 @@ def test_sparse_workspace_keeps_unallocated_reservation_until_blocks_exist(
 
     assert full.value.code == "DOCUMENT_STORAGE_QUOTA_EXCEEDED"
     release(root, lease)
+
+
+def test_allocated_block_credit_is_limited_to_its_own_reservation(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    root = _root(tmp_path / "data")
+    work_a_rel = "document-work/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    work_b_rel = "document-work/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    lease_a = reserve(
+        root, 1, storage_limit_bytes=1_000, min_free_bytes=0,
+        excluded_paths=[], cleanup_paths=[work_a_rel],
+    )
+    lease_b = reserve(
+        root, 100, storage_limit_bytes=1_000, min_free_bytes=0,
+        excluded_paths=[], cleanup_paths=[work_b_rel],
+    )
+    work_a = root / work_a_rel
+    work_a.mkdir(mode=0o700)
+    partially_allocated = work_a / "one-byte.partial"
+    partially_allocated.write_bytes(b"x")
+    partially_allocated.chmod(0o600)
+    if getattr(partially_allocated.stat(), "st_blocks", 0) * 512 <= 1:
+        pytest.skip("filesystem does not allocate a block larger than one byte")
+
+    # The filesystem has already allocated one whole block to lease A. That
+    # block may satisfy A's one-byte lease only, never lease B's 100 bytes.
+    monkeypatch.setattr(
+        document_quota.shutil, "disk_usage",
+        lambda _path: SimpleNamespace(total=1_000, used=896, free=104),
+    )
+    with pytest.raises(DocumentQuotaError) as full:
+        reserve(root, 5, storage_limit_bytes=1_000, min_free_bytes=0, excluded_paths=[])
+
+    assert full.value.code == "DOCUMENT_STORAGE_QUOTA_EXCEEDED"
+    release(root, lease_a)
+    release(root, lease_b)
+
+
+def test_multiple_sparse_reservations_keep_full_unallocated_budget(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    root = _root(tmp_path / "data")
+    work_a_rel = "document-work/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    work_b_rel = "document-work/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    lease_a = reserve(
+        root, 1_000_000, storage_limit_bytes=2_000_000, min_free_bytes=0,
+        excluded_paths=[], cleanup_paths=[work_a_rel],
+    )
+    work_a = root / work_a_rel
+    work_a.mkdir(mode=0o700)
+    sparse = work_a / "sparse.partial"
+    with sparse.open("wb") as stream:
+        stream.truncate(1_000_000)
+    sparse.chmod(0o600)
+    if getattr(sparse.stat(), "st_blocks", None) != 0:
+        release(root, lease_a)
+        pytest.skip("filesystem does not support sparse allocation")
+    lease_b = reserve(
+        root, 100_000, storage_limit_bytes=2_000_000, min_free_bytes=0,
+        excluded_paths=[], cleanup_paths=[work_b_rel],
+    )
+
+    # Free space is modeled; sparse size and allocated blocks come from the
+    # actual filesystem. Neither lease has consumed its logical reservation.
+    monkeypatch.setattr(
+        document_quota.shutil, "disk_usage",
+        lambda _path: SimpleNamespace(total=2_000_000, used=950_000, free=1_050_000),
+    )
+    with pytest.raises(DocumentQuotaError) as full:
+        reserve(root, 1, storage_limit_bytes=2_000_000, min_free_bytes=0, excluded_paths=[])
+
+    assert full.value.code == "DOCUMENT_STORAGE_QUOTA_EXCEEDED"
+    release(root, lease_a)
+    release(root, lease_b)
+
+
+def test_parallel_object_publication_does_not_break_quota_reservation(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    from kiber_analyst import document_import
+
+    root = _root(tmp_path / "data")
+    work_rel = "document-work/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    work = root / work_rel
+    work_lease = reserve(
+        root, 1_000, storage_limit_bytes=10_000, min_free_bytes=0,
+        excluded_paths=[], cleanup_paths=[work_rel],
+    )
+    work.mkdir(mode=0o700)
+    target = root / "document-store" / "project" / "source" / "version.blob"
+    target_rel = target.relative_to(root).as_posix()
+    publish_lease = reserve(
+        root, 5, storage_limit_bytes=10_000, min_free_bytes=0,
+        excluded_paths=[target_rel],
+    )
+    source = root / "document-uploads" / "input.txt"
+    source.write_bytes(b"hello")
+    source.chmod(0o600)
+    link_created = threading.Event()
+    allow_publish = threading.Event()
+    real_link = document_import.os.link
+
+    def pause_after_link(*args, **kwargs):
+        result = real_link(*args, **kwargs)
+        link_created.set()
+        if not allow_publish.wait(timeout=5):
+            raise TimeoutError("test did not release the publication barrier")
+        return result
+
+    monkeypatch.setattr(document_import.os, "link", pause_after_link)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        publishing = executor.submit(
+            document_import._copy_immutable,
+            source,
+            target,
+            root=root,
+            expected_sha256=hashlib.sha256(b"hello").hexdigest(),
+            expected_size=5,
+            temporary_path=work / "original-0123456789abcdef.partial",
+        )
+        assert link_created.wait(timeout=5)
+        reserve_started = threading.Event()
+        reserve_finished = threading.Event()
+
+        def reserve_other_operation():
+            reserve_started.set()
+            try:
+                return reserve(
+                    root, 1, storage_limit_bytes=10_000,
+                    min_free_bytes=0, excluded_paths=[],
+                )
+            except DocumentQuotaError as exc:
+                return exc.code
+            finally:
+                reserve_finished.set()
+
+        concurrent_reservation = executor.submit(reserve_other_operation)
+        assert reserve_started.wait(timeout=5)
+        # Let the competing reserve reach the quota lock while both hardlinks
+        # exist. The fixed publisher holds that lock only for link+unlink.
+        try:
+            assert not reserve_finished.wait(timeout=0.2)
+        finally:
+            allow_publish.set()
+        assert publishing.result(timeout=5) is True
+        next_lease = concurrent_reservation.result(timeout=5)
+
+    assert isinstance(next_lease, str) and len(next_lease) == 32
+    assert target.read_bytes() == b"hello"
+    assert target.stat().st_nlink == 1
+    release(root, work_lease)
+    release(root, publish_lease)
+    release(root, next_lease)
+
+
+def test_external_hardlink_remains_unsafe(tmp_path: Path) -> None:
+    root = _root(tmp_path / "data")
+    external = tmp_path / "outside.blob"
+    external.write_bytes(b"outside")
+    external.chmod(0o600)
+    internal = root / "document-store" / "untrusted.blob"
+    os.link(external, internal)
+
+    with pytest.raises(DocumentQuotaError) as unsafe:
+        reserve(root, 1, storage_limit_bytes=10_000, min_free_bytes=0, excluded_paths=[])
+
+    assert unsafe.value.code == "DOCUMENT_STORAGE_UNSAFE"
+    with pytest.raises(DocumentQuotaError) as excluded_unsafe:
+        reserve(
+            root, 1, storage_limit_bytes=10_000, min_free_bytes=0,
+            excluded_paths=[internal.relative_to(root).as_posix()],
+        )
+    assert excluded_unsafe.value.code == "DOCUMENT_STORAGE_UNSAFE"
+    assert external.read_bytes() == b"outside"
