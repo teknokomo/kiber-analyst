@@ -52,11 +52,16 @@ _CONFIG_DIAGNOSTIC_CODES = {
     "SANDBOX_CONFIG_PATH_UNAVAILABLE", "SANDBOX_CONFIG_EXECUTABLE_UNAVAILABLE",
     "SANDBOX_CONFIG_EXECUTABLE_UNSAFE", "SANDBOX_CONFIG_EXECUTABLE_NOT_EXECUTABLE",
     "SANDBOX_CONFIG_DIRECTORY_UNAVAILABLE", "SANDBOX_CONFIG_DIRECTORY_UNSAFE",
-    "SANDBOX_CONFIG_WORKER_PATH_INVALID", "SANDBOX_CONFIG_CODE_PATH_UNSAFE",
+    "SANDBOX_CONFIG_WORKER_PATH_INVALID",
     "SANDBOX_CONFIG_FIXED_RUNTIME_INVALID", "SANDBOX_CONFIG_CODE_TREE_UNSAFE",
-    "SANDBOX_CONFIG_UID_MISMATCH", "SANDBOX_CONFIG_WORKER_EXECUTABLE_PATH_UNSAFE",
-    "SANDBOX_CONFIG_PYTHON_EXECUTABLE_PATH_UNSAFE",
-    "SANDBOX_CONFIG_WORKER_SCRIPT_PATH_UNSAFE", "SANDBOX_CONFIG_SITE_DIR_PATH_UNSAFE",
+    "SANDBOX_CONFIG_UID_MISMATCH",
+    "SANDBOX_CONFIG_WORKER_EXECUTABLE_PARENT_UNSAFE",
+    "SANDBOX_CONFIG_WORKER_EXECUTABLE_TARGET_UNSAFE",
+    "SANDBOX_CONFIG_PYTHON_EXECUTABLE_PARENT_UNSAFE",
+    "SANDBOX_CONFIG_PYTHON_EXECUTABLE_TARGET_UNSAFE",
+    "SANDBOX_CONFIG_WORKER_SCRIPT_PARENT_UNSAFE",
+    "SANDBOX_CONFIG_WORKER_SCRIPT_TARGET_UNSAFE",
+    "SANDBOX_CONFIG_SITE_DIR_PARENT_UNSAFE", "SANDBOX_CONFIG_SITE_DIR_TARGET_UNSAFE",
 }
 _STARTUP_DIAGNOSTIC_CODES = _CONFIG_DIAGNOSTIC_CODES | {
     "SANDBOX_CONFIG_INVALID", "SANDBOX_SERVICE_IDENTITY_CHECK_FAILED",
@@ -187,14 +192,9 @@ def _read_config(path: Path = CONFIG_PATH) -> SandboxConfig:
     if paths["worker_script"] != paths["site_dir"] / "kiber_analyst" / "document_extract_worker.py":
         raise _ConfigValidationError("SANDBOX_CONFIG_WORKER_PATH_INVALID")
     for key in ("worker_executable", "python_executable", "worker_script", "site_dir"):
-        if not _root_owned_immutable_path(paths[key]):
-            diagnostic = {
-                "worker_executable": "SANDBOX_CONFIG_WORKER_EXECUTABLE_PATH_UNSAFE",
-                "python_executable": "SANDBOX_CONFIG_PYTHON_EXECUTABLE_PATH_UNSAFE",
-                "worker_script": "SANDBOX_CONFIG_WORKER_SCRIPT_PATH_UNSAFE",
-                "site_dir": "SANDBOX_CONFIG_SITE_DIR_PATH_UNSAFE",
-            }[key]
-            raise _ConfigValidationError(diagnostic)
+        issue = _root_owned_immutable_path_issue(paths[key])
+        if issue is not None:
+            raise _ConfigValidationError(f"SANDBOX_CONFIG_{key.upper()}_{issue}")
     if (paths["python_executable"] != Path("/usr/bin/python3.12")
             or paths["worker_executable"] != paths["python_executable"]):
         raise _ConfigValidationError("SANDBOX_CONFIG_FIXED_RUNTIME_INVALID")
@@ -214,20 +214,30 @@ def _read_config(path: Path = CONFIG_PATH) -> SandboxConfig:
 
 def _root_owned_immutable_path(path: Path, *, owner_uid: int = 0) -> bool:
     """Require every code-path parent to be root-owned and non-writable by others."""
+    return _root_owned_immutable_path_issue(path, owner_uid=owner_uid) is None
+
+
+def _root_owned_immutable_path_issue(path: Path, *, owner_uid: int = 0) -> str | None:
+    """Return a fixed, non-sensitive reason when a code path is not immutable."""
     try:
         for parent in reversed(path.parents):
             info = parent.lstat()
             if (not stat.S_ISDIR(info.st_mode) or info.st_uid != owner_uid
                     or stat.S_IMODE(info.st_mode) & 0o022):
-                return False
-        info = path.lstat()
-        if path.is_dir():
-            return (stat.S_ISDIR(info.st_mode) and info.st_uid == owner_uid
-                    and not stat.S_IMODE(info.st_mode) & 0o022)
-        return (stat.S_ISREG(info.st_mode) and info.st_uid == owner_uid and info.st_nlink == 1
-                and not stat.S_IMODE(info.st_mode) & 0o022)
+                return "PARENT_UNSAFE"
     except OSError:
-        return False
+        return "PARENT_UNSAFE"
+    try:
+        info = path.lstat()
+    except OSError:
+        return "TARGET_UNSAFE"
+    if stat.S_ISDIR(info.st_mode):
+        safe_directory = info.st_uid == owner_uid and not stat.S_IMODE(info.st_mode) & 0o022
+        return None if safe_directory else "TARGET_UNSAFE"
+    if (stat.S_ISREG(info.st_mode) and info.st_uid == owner_uid and info.st_nlink == 1
+            and not stat.S_IMODE(info.st_mode) & 0o022):
+        return None
+    return "TARGET_UNSAFE"
 
 
 def _root_owned_immutable_tree(root: Path, *, owner_uid: int = 0) -> bool:

@@ -4,6 +4,7 @@ import array
 import json
 import os
 import socket
+import stat
 import sys
 import threading
 from dataclasses import replace
@@ -455,7 +456,11 @@ def test_config_reader_rejects_symlink_without_opening_target(tmp_path: Path) ->
     assert getattr(exc_info.value, "diagnostic_code", None) == "SANDBOX_CONFIG_FILE_UNSAFE"
 
 
-def test_configured_code_tree_rejects_mutable_files_and_symlinks(tmp_path: Path) -> None:
+def test_configured_code_tree_rejects_mutable_files_and_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
     site_dir = tmp_path / "site-packages"
     package_dir = site_dir / "kiber_analyst"
     package_dir.mkdir(parents=True)
@@ -466,13 +471,30 @@ def test_configured_code_tree_rejects_mutable_files_and_symlinks(tmp_path: Path)
     package_dir.chmod(0o755)
 
     assert service._root_owned_immutable_tree(site_dir, owner_uid=os.getuid())
+    real_lstat = Path.lstat
+    safe_parent_paths = set(worker.parents) - {package_dir}
+
+    def lstat_with_root_owned_test_parents(path: Path):
+        if path in safe_parent_paths:
+            return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=os.getuid(), st_nlink=1)
+        return real_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", lstat_with_root_owned_test_parents)
+    assert service._root_owned_immutable_path_issue(worker, owner_uid=os.getuid()) is None
+
+    package_dir.chmod(0o777)
+    assert service._root_owned_immutable_path_issue(worker, owner_uid=os.getuid()) == "PARENT_UNSAFE"
+    package_dir.chmod(0o755)
 
     worker.chmod(0o664)
+    assert service._root_owned_immutable_path_issue(worker, owner_uid=os.getuid()) == "TARGET_UNSAFE"
     assert not service._root_owned_immutable_tree(site_dir, owner_uid=os.getuid())
     worker.chmod(0o444)
     external = tmp_path / "external.py"
     external.write_text("# mutable external path\n", encoding="utf-8")
-    (package_dir / "linked.py").symlink_to(external)
+    linked = package_dir / "linked.py"
+    linked.symlink_to(external)
+    assert service._root_owned_immutable_path_issue(linked, owner_uid=os.getuid()) == "TARGET_UNSAFE"
     assert not service._root_owned_immutable_tree(site_dir, owner_uid=os.getuid())
 
 
@@ -621,7 +643,7 @@ def test_main_logs_only_allowlisted_config_diagnostic(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     def fail_config() -> object:
-        error = service._ConfigValidationError("SANDBOX_CONFIG_SITE_DIR_PATH_UNSAFE")
+        error = service._ConfigValidationError("SANDBOX_CONFIG_SITE_DIR_PARENT_UNSAFE")
         error.args = ("private path /opt/private/code",)
         raise error
 
@@ -631,7 +653,7 @@ def test_main_logs_only_allowlisted_config_diagnostic(
     assert service.main() == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == "SANDBOX_CONFIG_SITE_DIR_PATH_UNSAFE\n"
+    assert captured.err == "SANDBOX_CONFIG_SITE_DIR_PARENT_UNSAFE\n"
     assert "/opt/private" not in captured.err
 
 
