@@ -43,7 +43,20 @@ _SAFE_CODES = {
     "EXTRACTION_FAILED", "SANDBOX_PROBE_FAILED", "UNSUPPORTED_FORMAT",
     "INVALID_FILE_LIMIT", "EXTRACTION_ARTIFACT_INVALID",
 }
-_STARTUP_DIAGNOSTIC_CODES = {
+_CONFIG_DIAGNOSTIC_CODES = {
+    "SANDBOX_CONFIG_INVALID", "SANDBOX_CONFIG_FILE_UNAVAILABLE",
+    "SANDBOX_CONFIG_FILE_UNSAFE", "SANDBOX_CONFIG_FILE_CHANGED",
+    "SANDBOX_CONFIG_JSON_INVALID", "SANDBOX_CONFIG_SCHEMA_INVALID",
+    "SANDBOX_CONFIG_UID_INVALID", "SANDBOX_CONFIG_FIELD_INVALID",
+    "SANDBOX_CONFIG_PROFILE_INVALID", "SANDBOX_CONFIG_PATH_INVALID",
+    "SANDBOX_CONFIG_PATH_UNAVAILABLE", "SANDBOX_CONFIG_EXECUTABLE_UNAVAILABLE",
+    "SANDBOX_CONFIG_EXECUTABLE_UNSAFE", "SANDBOX_CONFIG_EXECUTABLE_NOT_EXECUTABLE",
+    "SANDBOX_CONFIG_DIRECTORY_UNAVAILABLE", "SANDBOX_CONFIG_DIRECTORY_UNSAFE",
+    "SANDBOX_CONFIG_WORKER_PATH_INVALID", "SANDBOX_CONFIG_CODE_PATH_UNSAFE",
+    "SANDBOX_CONFIG_FIXED_RUNTIME_INVALID", "SANDBOX_CONFIG_CODE_TREE_UNSAFE",
+    "SANDBOX_CONFIG_UID_MISMATCH",
+}
+_STARTUP_DIAGNOSTIC_CODES = _CONFIG_DIAGNOSTIC_CODES | {
     "SANDBOX_CONFIG_INVALID", "SANDBOX_SERVICE_IDENTITY_CHECK_FAILED",
     "SANDBOX_SERVICE_IDENTITY_DENIED", "SANDBOX_SOCKET_ACTIVATION_INVALID",
     "SANDBOX_SOCKET_INVALID", "SANDBOX_STARTUP_CHECK_FAILED", "SANDBOX_PROBE_FAILED",
@@ -63,6 +76,12 @@ class SandboxConfig:
     site_dir: Path
     data_root: Path
     apparmor_profile: str
+
+
+class _ConfigValidationError(ValueError):
+    def __init__(self, diagnostic_code: str) -> None:
+        super().__init__("SANDBOX_CONFIG_INVALID")
+        self.diagnostic_code = diagnostic_code
 
 
 def _safe_response(code: str) -> bytes:
@@ -91,72 +110,90 @@ def _close_fds(descriptors: list[int]) -> None:
 
 
 def _read_config(path: Path = CONFIG_PATH) -> SandboxConfig:
-    info = path.lstat()
+    try:
+        info = path.lstat()
+    except OSError:
+        raise _ConfigValidationError("SANDBOX_CONFIG_FILE_UNAVAILABLE") from None
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_nlink != 1
             or stat.S_IMODE(info.st_mode) & 0o022 or info.st_size > 8192):
-        raise ValueError("SANDBOX_CONFIG_INVALID")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        raise _ConfigValidationError("SANDBOX_CONFIG_FILE_UNSAFE")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise _ConfigValidationError("SANDBOX_CONFIG_FILE_UNAVAILABLE") from None
     try:
         opened = os.fstat(fd)
         if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != (
             info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
         ):
-            raise ValueError("SANDBOX_CONFIG_INVALID")
+            raise _ConfigValidationError("SANDBOX_CONFIG_FILE_CHANGED")
         raw = os.read(fd, 8193)
     finally:
         os.close(fd)
-    value = json.loads(raw)
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise _ConfigValidationError("SANDBOX_CONFIG_JSON_INVALID") from None
     keys = {
         "version", "service_uid", "worker_uid", "worker_cgroup", "service_cgroup",
         "worker_executable", "python_executable", "worker_script", "site_dir",
         "data_root", "apparmor_profile",
     }
     if not isinstance(value, dict) or set(value) != keys or value.get("version") != 1:
-        raise ValueError("SANDBOX_CONFIG_INVALID")
+        raise _ConfigValidationError("SANDBOX_CONFIG_SCHEMA_INVALID")
     for key in ("service_uid", "worker_uid"):
         if type(value[key]) is not int or value[key] <= 0:
-            raise ValueError("SANDBOX_CONFIG_INVALID")
+            raise _ConfigValidationError("SANDBOX_CONFIG_UID_INVALID")
     for key in ("worker_cgroup", "service_cgroup", "apparmor_profile"):
         if (not isinstance(value[key], str) or not value[key]
                 or any(char in value[key] for char in "\x00\r\n")):
-            raise ValueError("SANDBOX_CONFIG_INVALID")
+            raise _ConfigValidationError("SANDBOX_CONFIG_FIELD_INVALID")
     if value["apparmor_profile"] != APPARMOR_PROFILE:
-        raise ValueError("SANDBOX_CONFIG_INVALID")
+        raise _ConfigValidationError("SANDBOX_CONFIG_PROFILE_INVALID")
 
     paths: dict[str, Path] = {}
     for key in ("worker_executable", "python_executable", "worker_script", "site_dir", "data_root"):
         raw_path = value[key]
         if not isinstance(raw_path, str) or not Path(raw_path).is_absolute():
-            raise ValueError("SANDBOX_CONFIG_INVALID")
-        paths[key] = Path(raw_path).resolve(strict=True)
+            raise _ConfigValidationError("SANDBOX_CONFIG_PATH_INVALID")
+        try:
+            paths[key] = Path(raw_path).resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise _ConfigValidationError("SANDBOX_CONFIG_PATH_UNAVAILABLE") from None
         if str(paths[key]) != raw_path or paths[key] == Path("/"):
-            raise ValueError("SANDBOX_CONFIG_INVALID")
+            raise _ConfigValidationError("SANDBOX_CONFIG_PATH_INVALID")
     for key in ("worker_executable", "python_executable", "worker_script"):
-        file_info = paths[key].lstat()
+        try:
+            file_info = paths[key].lstat()
+        except OSError:
+            raise _ConfigValidationError("SANDBOX_CONFIG_EXECUTABLE_UNAVAILABLE") from None
         if (not stat.S_ISREG(file_info.st_mode) or file_info.st_uid != 0
                 or file_info.st_nlink != 1 or stat.S_IMODE(file_info.st_mode) & 0o022):
-            raise ValueError("SANDBOX_CONFIG_INVALID")
+            raise _ConfigValidationError("SANDBOX_CONFIG_EXECUTABLE_UNSAFE")
         if key != "worker_script" and not file_info.st_mode & 0o111:
-            raise ValueError("SANDBOX_CONFIG_INVALID")
-    site_info = paths["site_dir"].lstat()
-    data_info = paths["data_root"].lstat()
+            raise _ConfigValidationError("SANDBOX_CONFIG_EXECUTABLE_NOT_EXECUTABLE")
+    try:
+        site_info = paths["site_dir"].lstat()
+        data_info = paths["data_root"].lstat()
+    except OSError:
+        raise _ConfigValidationError("SANDBOX_CONFIG_DIRECTORY_UNAVAILABLE") from None
     if (not stat.S_ISDIR(site_info.st_mode) or site_info.st_uid != 0
             or stat.S_IMODE(site_info.st_mode) & 0o022 or not stat.S_ISDIR(data_info.st_mode)
             or data_info.st_uid != value["worker_uid"]
             or stat.S_IMODE(data_info.st_mode) != 0o700):
-        raise ValueError("SANDBOX_CONFIG_INVALID")
+        raise _ConfigValidationError("SANDBOX_CONFIG_DIRECTORY_UNSAFE")
     if paths["worker_script"] != paths["site_dir"] / "kiber_analyst" / "document_extract_worker.py":
-        raise ValueError("SANDBOX_CONFIG_INVALID")
+        raise _ConfigValidationError("SANDBOX_CONFIG_WORKER_PATH_INVALID")
     for key in ("worker_executable", "python_executable", "worker_script", "site_dir"):
         if not _root_owned_immutable_path(paths[key]):
-            raise ValueError("SANDBOX_CONFIG_INVALID")
+            raise _ConfigValidationError("SANDBOX_CONFIG_CODE_PATH_UNSAFE")
     if (paths["python_executable"] != Path("/usr/bin/python3.12")
             or paths["worker_executable"] != paths["python_executable"]):
-        raise ValueError("SANDBOX_CONFIG_INVALID")
+        raise _ConfigValidationError("SANDBOX_CONFIG_FIXED_RUNTIME_INVALID")
     if not _root_owned_immutable_tree(paths["site_dir"]):
-        raise ValueError("SANDBOX_CONFIG_INVALID")
+        raise _ConfigValidationError("SANDBOX_CONFIG_CODE_TREE_UNSAFE")
     if value["service_uid"] != value["worker_uid"]:
-        raise ValueError("SANDBOX_CONFIG_INVALID")
+        raise _ConfigValidationError("SANDBOX_CONFIG_UID_MISMATCH")
     return SandboxConfig(
         service_uid=value["service_uid"], worker_uid=value["worker_uid"],
         worker_cgroup=value["worker_cgroup"], service_cgroup=value["service_cgroup"],
@@ -725,8 +762,11 @@ def main() -> int:
         return 2
     try:
         config = _read_config()
-    except Exception:
-        return _startup_failure("SANDBOX_CONFIG_INVALID")
+    except Exception as exc:
+        code = getattr(exc, "diagnostic_code", "SANDBOX_CONFIG_INVALID")
+        if code not in _CONFIG_DIAGNOSTIC_CODES:
+            code = "SANDBOX_CONFIG_INVALID"
+        return _startup_failure(code)
     try:
         if not _service_allowed(config):
             return _startup_failure("SANDBOX_SERVICE_IDENTITY_DENIED")

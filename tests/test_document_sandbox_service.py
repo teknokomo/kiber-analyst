@@ -450,8 +450,9 @@ def test_config_reader_rejects_symlink_without_opening_target(tmp_path: Path) ->
     symlink = tmp_path / "config.json"
     symlink.symlink_to(target)
 
-    with pytest.raises(ValueError, match="SANDBOX_CONFIG_INVALID"):
+    with pytest.raises(ValueError, match="SANDBOX_CONFIG_INVALID") as exc_info:
         service._read_config(symlink)
+    assert getattr(exc_info.value, "diagnostic_code", None) == "SANDBOX_CONFIG_FILE_UNSAFE"
 
 
 def test_configured_code_tree_rejects_mutable_files_and_symlinks(tmp_path: Path) -> None:
@@ -614,6 +615,24 @@ def test_main_does_not_log_config_exception_details(
     captured = capsys.readouterr()
     assert captured.err == "SANDBOX_CONFIG_INVALID\n"
     assert "/private/config" not in captured.err
+
+
+def test_main_logs_only_allowlisted_config_diagnostic(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fail_config() -> object:
+        error = service._ConfigValidationError("SANDBOX_CONFIG_CODE_TREE_UNSAFE")
+        error.args = ("private path /opt/private/code",)
+        raise error
+
+    monkeypatch.setattr(service.sys, "argv", ["document_sandbox_service.py"])
+    monkeypatch.setattr(service, "_read_config", fail_config)
+
+    assert service.main() == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == "SANDBOX_CONFIG_CODE_TREE_UNSAFE\n"
+    assert "/opt/private" not in captured.err
 
 
 @pytest.mark.skipif(
