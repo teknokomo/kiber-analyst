@@ -1,0 +1,47 @@
+[Unit]
+Description=Kiber-analyst isolated document parser
+After=local-fs.target
+RequiresMountsFor=/var/lib/kiber-analyst
+
+[Service]
+Type=simple
+User=kiber-worker
+Group=kiber-worker
+UMask=0077
+ExecStart=/usr/bin/python3.12 -I -S /opt/kiber-analyst/.venv/lib/python3.12/site-packages/kiber_analyst/document_sandbox_service.py
+AppArmorProfile=kiber-analyst-document-sandbox
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+RuntimeDirectory=kiber-analyst-document-sandbox
+RuntimeDirectoryMode=0700
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_SYS_ADMIN
+AmbientCapabilities=
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectProc=invisible
+ProcSubset=pid
+ReadOnlyPaths=/var/lib/kiber-analyst/document-uploads /var/lib/kiber-analyst/document-store
+ReadWritePaths=/var/lib/kiber-analyst/document-work /run/kiber-analyst-document-sandbox
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=user pid net
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+MemoryMax=2G
+TasksMax=32
+LimitNOFILE=256
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

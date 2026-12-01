@@ -190,6 +190,7 @@ jobs:
       - name: Tests (unprivileged process with namespace support)
         env:
           KIBER_BETTER_TG_CLI_BIN: ${{ runner.temp }}/kiber-better-tg-cli/node_modules/.bin/telegram
+          KIBER_RUN_DOCUMENT_SANDBOX_INTEGRATION: "1"
         run: >-
           runuser -u nobody -- env PATH="$PATH"
           HOME=/tmp/kiber-ci/home

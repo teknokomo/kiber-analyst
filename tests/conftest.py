@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 from collections.abc import Mapping
@@ -177,6 +178,37 @@ def loopback_postgres_connector(connector: Callable[..., Any]) -> Callable[..., 
         return connect_loopback_postgres(connector, *args, **kwargs)
 
     return guarded_connect
+
+
+@pytest.fixture
+def synthetic_document_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise extraction semantics without claiming a live OS sandbox."""
+    from kiber_analyst import document_sandbox
+    from kiber_analyst.document_extract import _extract_document_local
+
+    def extract(request: dict[str, Any], *, source_fd: int | None = None) -> dict[str, Any]:
+        if request.get("mode") != "extract" or source_fd is None:
+            raise document_sandbox.DocumentSandboxError(
+                "SANDBOX_UNAVAILABLE", "Synthetic parser fixture only supports extraction",
+            )
+        report = _extract_document_local(
+            Path(f"/synthetic-input{request['format']}"),
+            Path(request["output"]),
+            expected_sha256=request["expected_sha256"],
+            expected_size_bytes=request["expected_size_bytes"],
+            max_file_bytes=request["max_file_bytes"],
+            source_fd=source_fd,
+        )
+        artifact = Path(request["output"])
+        digest = hashlib.sha256()
+        with artifact.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(64 * 1024), b""):
+                digest.update(chunk)
+        report["artifact_sha256"] = digest.hexdigest()
+        report["artifact_size_bytes"] = artifact.stat().st_size
+        return report
+
+    monkeypatch.setattr(document_sandbox, "_call_sandbox_service", extract)
 
 
 @pytest.fixture

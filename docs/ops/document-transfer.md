@@ -127,28 +127,111 @@ Staged uploads сохраняются для идемпотентного пов
 
 ## Изоляция извлечения и квота
 
-Извлекатель запускается отдельным дочерним процессом от того же
-непривилегированного service account, что и worker. Запуск от root запрещён.
-На Linux процесс запускается через systemный `/usr/bin/unshare` в отдельных
-user, PID и network namespaces. Затем обязательны seccomp и Landlock: сеть,
-создание процессов, сигнальные и межпроцессные операции, смена владельца и
-режима файлов, изменение временных меток и extended attributes закрыты;
-файловая система доступна только для чтения кода/runtime и оригинала через
-переданный открытый дескриптор, а запись разрешена только в отдельный
-`document-work/<id>`. Процесс остаётся непривилегированным вне user namespace.
-Если любой namespace или syscall filter не устанавливается, операция
-завершается `SANDBOX_UNAVAILABLE` до разбора документа.
+Парсер запускает отдельный socket-activated systemd service, а не вызывает
+`/usr/bin/unshare` из обычного worker-процесса. Только этот service получает
+именованный AppArmor-профиль с правилом `userns,`; глобальный AppArmor sysctl
+не отключается, и разрешение не выдаётся общему Python, shell или
+`/usr/bin/unshare`. Worker unit получает выделенную supplementary group для
+root-owned Unix `SOCK_SEQPACKET` socket. Группу не добавляйте в `/etc/group` для
+учётной записи worker: добавьте её только в worker systemd unit. Service
+дополнительно проверяет `SO_PEERCRED`, cgroup и `/proc/<pid>/exe` по
+root-owned конфигурации. Прямой запуск service-кода, запрос от другого
+процесса с тем же UID и соединение вне worker unit завершаются отказом.
 
-Требования к целевому Linux-хосту: `/usr/bin/unshare` от root, обычный файл без
-прав записи для группы/остальных; ядро с user, PID и network namespaces,
-seccomp и Landlock ABI 1 или новее; запуск user namespace должен быть разрешён
-для service account. Проверьте `user.max_user_namespaces > 0` и, если ядро
-предоставляет этот переключатель, `kernel.unprivileged_userns_clone=1`.
-Ограничения контейнера, systemd `RestrictNamespaces`, LSM и локальной политики
-не должны блокировать требуемые user/PID/network namespaces или Landlock.
-Поддержка этих возможностей и выполнение sandbox acceptance-теста должны быть
-проверены от фактического worker UID на целевом сервере; локальный CI этого не
-подтверждает.
+Установите [`kiber-analyst-document-sandbox.socket`](../../deploy/systemd/kiber-analyst-document-sandbox.socket),
+[`kiber-analyst-document-sandbox.service`](../../deploy/systemd/kiber-analyst-document-sandbox.service),
+worker drop-in [`kiber-analyst-worker-document-sandbox.conf`](../../deploy/systemd/kiber-analyst-worker-document-sandbox.conf),
+профиль [`kiber-analyst-document-sandbox`](../../deploy/apparmor/kiber-analyst-document-sandbox)
+и создайте `/etc/kiber-analyst/document-sandbox.json` по
+[`document-sandbox.example.json`](../../config/document-sandbox.example.json).
+Файл конфигурации должен принадлежать root и иметь режим `0640` или строже;
+его группа не должна включать exporter или control-channel accounts. Укажите
+фактический worker UID и cgroup unit. `worker_executable` и
+`python_executable` должны быть `/usr/bin/python3.12`; `worker_script` должен
+указывать на `document_extract_worker.py` внутри заданного `site_dir`. Loader
+проверяет корневое владение и отсутствие group/world-write у родителей,
+исполняемых файлов и всего import tree; символические ссылки в import tree
+отклоняются. `service_uid` и `worker_uid` должны совпадать с UID worker;
+извлечение от root запрещено. Data root должен быть реальным каталогом worker
+с режимом `0700`.
+
+Скопируйте профиль в `/etc/apparmor.d/kiber-analyst-document-sandbox`, замените
+только нейтральные install/data paths и загрузите его штатным AppArmor
+parser. Если профиль не компилируется или systemd не может назначить его
+service, не включайте service и не запускайте parser напрямую. Создайте
+root-owned группу `kiber-document-sandbox-client`, добавьте её только через
+drop-in к worker unit (объедините директиву с уже существующими
+`SupplementaryGroups=`), перечитайте конфигурацию systemd и включите socket
+unit. Socket создаётся root с режимом `0660`; service запускается только
+через активированный FD 3. В service unit AppArmor label и cgroup обязаны
+совпадать с root-owned config.
+
+Заявка не содержит команд, путей к интерпретатору/коду, параметров запуска,
+переменных окружения или списка FD. Probe принимает только `{ "mode": "probe" }`;
+service сам создаёт временную цель, проверяет syscall на собственном дочернем
+процессе и использует свой защищённый config как отрицательную Landlock-цель.
+Для извлечения передаётся ровно один
+read-only regular-file FD; service сверяет UID, inode, link count, размер,
+SHA-256 и выбранный формат, а output допускается только в заранее созданном
+private `document-work/<id>`. Service очищает environment перед запуском
+фиксированной пары `/usr/bin/unshare` + root-owned Python/worker paths,
+использует `close_fds`, отдельную process session, лимит ответа и timeout.
+Ошибки возвращаются безопасным кодом без traceback и путей.
+
+`unshare` создаёт user, PID и network namespaces. В worker-процессе обязательны
+seccomp и Landlock до разбора документа: сеть, создание процессов, сигнальные
+и межпроцессные операции, смена владельца/режима, метаданные и extended
+attributes закрыты; filesystem доступна только для чтения кода/runtime и
+входного FD, а запись разрешена только в отдельный `document-work/<id>`.
+Установленные нативные parser-модули отображаются только для чтения из
+root-owned immutable import tree.
+Лимиты сохраняются: CPU 90 секунд, wall time 120 секунд, память 1 GiB,
+открытые файлы 64, извлечённый текст и распакованный DOCX до 512 MiB. Любой
+отказ создания namespace, применения seccomp/Landlock или проверки источника
+возвращает `SANDBOX_UNAVAILABLE` либо конкретный безопасный код до разбора.
+
+Service запускается без root, с `NoNewPrivileges`, пустым ambient capability
+set и bounding set только из `CAP_SYS_ADMIN`. Профиль AppArmor разрешает этот
+capability фиксированному launcher: он нужен внутри нового user namespace
+для создания дочерних PID/network namespaces. Это не выдаёт service effective
+host capability. При acceptance проверьте effective и bounding sets под
+целевым UID.
+
+Целевой Linux должен поддерживать AppArmor-профили с правилом `userns,`,
+user/PID/network namespaces, seccomp и Landlock ABI 1+. На Ubuntu с
+`kernel.apparmor_restrict_unprivileged_userns=1` правило действует только на
+назначенный профиль service. Не меняйте этот sysctl глобально. Сверьте
+`/usr/bin/unshare`, `/usr/bin/python3.12`, cgroup v2, `RestrictNamespaces`,
+`ProtectSystem`, AppArmor parser и фактический label/cgroup под worker UID.
+Синтетические unit-тесты не доказывают, что эти ограничения разрешены ядром,
+LSM и systemd на конкретном сервере.
+
+### Развёртывание и откат sandbox-компонента
+
+1. Сохраните текущие worker unit/drop-in, AppArmor policy и значения sysctl;
+   этот PR сам не меняет sysctl.
+2. Установите пакет, root-owned JSON config, AppArmor profile и systemd units.
+   Проверьте синтаксис профиля через `apparmor_parser --skip-kernel-load`, затем
+   загрузите только этот профиль штатным AppArmor parser. Выполните
+   `systemd-analyze verify` для обоих units до их включения.
+3. Включите выделенную group только в worker unit drop-in, затем активируйте
+   sandbox socket. При первом запросе service запускает фиксированный startup
+   self-test под назначенным UID и AppArmor profile: проверяет user/PID/network
+   namespaces, seccomp, Landlock, запрет сети и чтения `/etc/passwd` и своего
+   config-файла, который AppArmor разрешает service читать, запрет собственного
+   `SIGTERM` и изменения режима временного файла, затем извлекает синтетический
+   TXT. Service не принимает рабочие запросы, если любой пункт
+   не прошёл. Проверьте socket owner/group/mode, `systemctl status`/journal
+   sandbox service и выполните синтетический TXT dry-run через обычный worker
+   unit. Это подтверждает путь под целевым worker UID, но не проверяет сигнал
+   произвольному соседнему сервису отдельным действием.
+4. При откате сначала остановите document imports и socket unit; дождитесь
+   отсутствия активных parser children. Удалите только worker drop-in и новые
+   sandbox units, перезагрузите systemd и выгрузите только профиль
+   `kiber-analyst-document-sandbox`. Восстановите сохранённые unit/config
+   файлы. Не удаляйте data root, staged files, worker/runtime и не ослабляйте
+   AppArmor sysctl. Если новые документные операции уже созданы, сохраняйте
+   их артефакты и сверяйте их отдельно перед повтором.
 
 Лимиты извлечения: входной файл не больше выбранного лимита до 4 000 000 000
 байт, CPU дочернего процесса — 90 секунд, общее время — 120 секунд, память —

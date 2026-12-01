@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
+import array
+import grp
 import hashlib
 import json
 import os
 import platform
 import resource
-import selectors
-import signal
+import socket
 import stat
-import subprocess
 import sys
 import sysconfig
-import time
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +23,19 @@ MAX_RESPONSE_BYTES = 128 * 1024
 MAX_WORKER_MEMORY_BYTES = 1024**3
 MAX_WORKER_FILE_BYTES = MAX_EXTRACTED_TEXT_BYTES + 16 * 1024**2
 _REQUEST_LIMIT = 16 * 1024
-_UNSHARE_BINARY = Path("/usr/bin/unshare")
+_SANDBOX_SOCKET = Path("/run/kiber-analyst-document-sandbox.sock")
+_SAFE_SERVICE_CODES = {
+    "SANDBOX_UNAVAILABLE", "SANDBOX_REQUEST_INVALID", "SANDBOX_CALLER_DENIED",
+    "SANDBOX_RESPONSE_INVALID", "SANDBOX_BUSY", "EXTRACTION_TIMEOUT",
+    "EXTRACTION_RESOURCE_LIMIT", "UNSAFE_FILE", "FILE_TOO_LARGE", "SIZE_MISMATCH",
+    "HASH_MISMATCH", "FORMAT_MISMATCH", "INVALID_UTF8", "INVALID_TEXT_CONTENT",
+    "PARSER_UNAVAILABLE", "ENCRYPTED_PDF", "PDF_PAGE_LIMIT", "PDF_PARSE_FAILED",
+    "DOCX_ENTRY_LIMIT", "DOCX_EXPANSION_LIMIT", "DOCX_COMPRESSION_RATIO", "INVALID_DOCX",
+    "DOCX_PARSE_FAILED", "SOURCE_UNREADABLE", "SOURCE_CHANGED", "OUTPUT_EXISTS",
+    "EXTRACTION_IO_ERROR", "EXTRACTION_SIZE_LIMIT", "EXTRACTION_FAILED",
+    "SANDBOX_PROBE_FAILED", "UNSUPPORTED_FORMAT", "INVALID_FILE_LIMIT",
+    "EXTRACTION_ARTIFACT_INVALID",
+}
 _AARCH64_POLICY = {
     "arch": 0xC00000B7,
     # Union of the previously maintained aliases: keep every deny rule while
@@ -235,176 +246,75 @@ def _private_regular_file(path: Path) -> os.stat_result:
     return info
 
 
-def _worker_path() -> Path:
-    path = Path(__file__).with_name("document_extract_worker.py")
+def _check_service_socket(path: Path) -> None:
     try:
         info = path.lstat()
-        resolved = path.resolve(strict=True)
-    except OSError as exc:
-        raise DocumentSandboxError("SANDBOX_UNAVAILABLE", "Document sandbox is unavailable") from exc
-    if not stat.S_ISREG(info.st_mode) or info.st_uid not in {0, os.geteuid()} or resolved != path:
-        raise DocumentSandboxError("SANDBOX_UNAVAILABLE", "Document sandbox is unavailable")
-    return path
+        parent = path.parent.lstat()
+        expected_gid = grp.getgrnam("kiber-document-sandbox-client").gr_gid
+    except (OSError, KeyError) as exc:
+        raise DocumentSandboxError("SANDBOX_UNAVAILABLE", "Document sandbox service is unavailable") from exc
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0
+            or stat.S_IMODE(parent.st_mode) & 0o022
+            or not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) != 0o660
+            or info.st_gid != expected_gid
+            or expected_gid not in {*os.getgroups(), os.getegid()}):
+        raise DocumentSandboxError("SANDBOX_UNAVAILABLE", "Document sandbox socket is unsafe")
 
 
-def _namespace_launcher() -> Path:
-    """Require the system-owned util-linux launcher used for process isolation."""
-    try:
-        info = _UNSHARE_BINARY.lstat()
-        resolved = _UNSHARE_BINARY.resolve(strict=True)
-    except OSError as exc:
-        raise DocumentSandboxError(
-            "SANDBOX_UNAVAILABLE", "Required process namespace launcher is unavailable",
-        ) from exc
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
-            or stat.S_IMODE(info.st_mode) & 0o022 or resolved != _UNSHARE_BINARY):
-        raise DocumentSandboxError(
-            "SANDBOX_UNAVAILABLE", "Required process namespace launcher is unsafe",
-        )
-    return _UNSHARE_BINARY
-
-
-def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-
-
-def _request_bytes(
-    source: Path,
-    output: Path,
-    *,
-    source_fd: int,
-    expected_sha256: str | None,
-    expected_size_bytes: int | None,
-    max_file_bytes: int,
-) -> bytes:
-    payload = {
-        "source": str(source),
-        "source_fd": source_fd,
-        "output": str(output),
-        "expected_sha256": expected_sha256,
-        "expected_size_bytes": expected_size_bytes,
-        "max_file_bytes": max_file_bytes,
-    }
-    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8") + b"\n"
+def _call_sandbox_service(request: dict[str, Any], *, source_fd: int | None = None) -> dict[str, Any]:
+    raw = json.dumps(request, separators=(",", ":")).encode("utf-8")
     if len(raw) > _REQUEST_LIMIT:
         raise DocumentSandboxError("SANDBOX_REQUEST_INVALID", "Document request is invalid")
-    return raw
-
-
-def _run_worker(
-    args: list[str], request: bytes, *, timeout: int, pass_fds: tuple[int, ...] = (),
-) -> dict[str, Any]:
-    site_dir = sysconfig.get_paths().get("purelib")
-    if not isinstance(site_dir, str) or not Path(site_dir).is_absolute():
-        raise DocumentSandboxError("SANDBOX_UNAVAILABLE", "Document sandbox is unavailable")
-    command = [
-        str(_namespace_launcher()), "--user", "--map-root-user", "--pid", "--fork",
-        "--net", "--kill-child", "--", sys.executable, "-I", "-S", str(_worker_path()),
-        "--site-dir", site_dir, *args,
-    ]
+    _check_service_socket(_SANDBOX_SOCKET)
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC)
+    received: list[int] = []
     try:
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            # Parser stderr can contain document text or local paths; expose
-            # only the structured, size-bounded error response on stdout.
-            stderr=subprocess.DEVNULL,
-            cwd="/",
-            env={"HOME": "/nonexistent", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PATH": "/usr/bin:/bin"},
-            close_fds=True,
-            pass_fds=pass_fds,
-            start_new_session=True,
+        connection.settimeout(MAX_WALL_SECONDS + 10)
+        connection.connect(str(_SANDBOX_SOCKET))
+        ancillary = []
+        if source_fd is not None:
+            descriptors = array.array("i", [source_fd])
+            ancillary.append((socket.SOL_SOCKET, socket.SCM_RIGHTS, descriptors.tobytes()))
+        sent = connection.sendmsg([raw], ancillary)
+        if sent != len(raw):
+            raise OSError("short sandbox request")
+        payload, ancillary_data, flags, _address = connection.recvmsg(
+            MAX_RESPONSE_BYTES + 1, socket.CMSG_SPACE(8 * array.array("i").itemsize),
+            getattr(socket, "MSG_CMSG_CLOEXEC", 0),
         )
-    except OSError as exc:
-        raise DocumentSandboxError("SANDBOX_UNAVAILABLE", "Document sandbox could not start") from exc
-    stdout = bytearray()
-    deadline = time.monotonic() + timeout
-    selector = selectors.DefaultSelector()
-    try:
-        if process.stdin is None or process.stdout is None:
-            raise DocumentSandboxError("SANDBOX_UNAVAILABLE", "Document sandbox pipes are unavailable")
-        process.stdin.write(request)
-        process.stdin.close()
-        os.set_blocking(process.stdout.fileno(), False)
-        selector.register(process.stdout, selectors.EVENT_READ)
-        while selector.get_map():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError
-            events = selector.select(remaining)
-            if not events:
-                raise TimeoutError
-            for key, _mask in events:
-                chunk = os.read(key.fd, min(64 * 1024, MAX_RESPONSE_BYTES + 1 - len(stdout)))
-                if not chunk:
-                    selector.unregister(key.fileobj)
-                    continue
-                stdout.extend(chunk)
-                if len(stdout) > MAX_RESPONSE_BYTES:
-                    raise DocumentSandboxError(
-                        "SANDBOX_RESPONSE_INVALID", "Document sandbox response exceeded its limit",
-                    )
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError
-        process.wait(timeout=remaining)
-    except TimeoutError:
-        _kill_process_group(process)
-        process.wait()
-        raise DocumentSandboxError("EXTRACTION_TIMEOUT", "Document extraction exceeded its time limit") from None
+        invalid_ancillary = False
+        for level, kind, data in ancillary_data:
+            if level != socket.SOL_SOCKET or kind != socket.SCM_RIGHTS:
+                invalid_ancillary = True
+                continue
+            fds = array.array("i")
+            usable = len(data) - len(data) % fds.itemsize
+            fds.frombytes(data[:usable])
+            received.extend(fds)
+            invalid_ancillary |= usable != len(data)
+        if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or invalid_ancillary or received:
+            raise DocumentSandboxError("SANDBOX_RESPONSE_INVALID", "Document sandbox response is invalid")
+        value = json.loads(payload)
     except DocumentSandboxError:
-        _kill_process_group(process)
-        process.wait()
         raise
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        _kill_process_group(process)
-        process.wait()
-        raise DocumentSandboxError("SANDBOX_UNAVAILABLE", "Document sandbox I/O failed") from exc
+    except (OSError, ValueError, json.JSONDecodeError, TimeoutError) as exc:
+        raise DocumentSandboxError("SANDBOX_UNAVAILABLE", "Document sandbox service did not respond") from exc
     finally:
-        selector.close()
-        if process.stdin is not None and not process.stdin.closed:
-            process.stdin.close()
-        if process.stdout is not None:
-            process.stdout.close()
-    raw_stdout = bytes(stdout)
-    if not raw_stdout and process.returncode not in {0, -signal.SIGXCPU, -signal.SIGKILL}:
-        raise DocumentSandboxError(
-            "SANDBOX_UNAVAILABLE", "Required process isolation could not be established",
-        )
-    try:
-        response = json.loads(raw_stdout)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        if process.returncode in {-signal.SIGXCPU, -signal.SIGKILL}:
-            raise DocumentSandboxError(
-                "EXTRACTION_RESOURCE_LIMIT", "Document extraction exceeded a resource limit"
-            ) from None
-        raise DocumentSandboxError("SANDBOX_RESPONSE_INVALID", "Document sandbox response is invalid") from None
-    if not isinstance(response, dict) or response.get("ok") is not True:
-        code = response.get("code") if isinstance(response, dict) else None
-        safe_code = code if isinstance(code, str) and code.isascii() and code.replace("_", "").isalnum() else None
-        if safe_code == "SANDBOX_UNAVAILABLE":
-            raise DocumentSandboxError(safe_code, "Required document isolation is unavailable")
-        if safe_code in {"INVALID_FILE_LIMIT", "UNSUPPORTED_FORMAT", "UNSAFE_FILE", "FILE_TOO_LARGE",
-                         "SIZE_MISMATCH", "HASH_MISMATCH", "FORMAT_MISMATCH", "INVALID_UTF8",
-                         "INVALID_TEXT_CONTENT", "PARSER_UNAVAILABLE", "ENCRYPTED_PDF",
-                         "PDF_PAGE_LIMIT", "PDF_PARSE_FAILED", "DOCX_ENTRY_LIMIT",
-                         "DOCX_EXPANSION_LIMIT", "DOCX_COMPRESSION_RATIO", "INVALID_DOCX",
-                         "DOCX_PARSE_FAILED", "SOURCE_UNREADABLE", "SOURCE_CHANGED",
-                         "OUTPUT_EXISTS", "EXTRACTION_IO_ERROR", "EXTRACTION_SIZE_LIMIT",
-                         "EXTRACTION_RESOURCE_LIMIT"}:
-            raise DocumentSandboxError(safe_code, "Document extraction was rejected")
-        if process.returncode in {-signal.SIGXCPU, -signal.SIGKILL}:
-            raise DocumentSandboxError(
-                "EXTRACTION_RESOURCE_LIMIT", "Document extraction exceeded a resource limit"
-            )
-        raise DocumentSandboxError("EXTRACTION_FAILED", "Document extraction could not finish")
-    if process.returncode != 0:
+        for descriptor in received:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        connection.close()
+    if not isinstance(value, dict) or value.get("ok") not in {True, False}:
         raise DocumentSandboxError("SANDBOX_RESPONSE_INVALID", "Document sandbox response is invalid")
-    report = response.get("report")
+    if value.get("ok") is False:
+        code = value.get("code")
+        if code not in _SAFE_SERVICE_CODES:
+            code = "SANDBOX_RESPONSE_INVALID"
+        raise DocumentSandboxError(code, "Document sandbox request failed")
+    report = value.get("report")
     if not isinstance(report, dict):
         raise DocumentSandboxError("SANDBOX_RESPONSE_INVALID", "Document sandbox response is invalid")
     return report
@@ -533,16 +443,16 @@ def extract_isolated(
             raise DocumentSandboxError("EXTRACTION_IO_ERROR", "Extraction output directory is unsafe")
         if output_jsonl.exists() or output_jsonl.is_symlink():
             raise DocumentSandboxError("OUTPUT_EXISTS", "Extraction output already exists")
-        request = _request_bytes(
-            source, output_jsonl,
-            source_fd=descriptor,
-            expected_sha256=expected_sha256,
-            expected_size_bytes=expected_size_bytes,
-            max_file_bytes=max_file_bytes,
-        )
-        report = _run_worker(
-            [], request, timeout=MAX_WALL_SECONDS, pass_fds=(descriptor,),
-        )
+        request = {
+            "mode": "extract",
+            "source": str(source),
+            "format": source.suffix.lower(),
+            "output": str(output_jsonl),
+            "expected_sha256": expected_sha256,
+            "expected_size_bytes": expected_size_bytes,
+            "max_file_bytes": max_file_bytes,
+        }
+        report = _call_sandbox_service(request, source_fd=descriptor)
         _verify_artifact(output_jsonl, report, opened_info)
         if report["source_size_bytes"] != expected_size_bytes:
             raise DocumentSandboxError("SIZE_MISMATCH", "Document size does not match the receipt")
@@ -559,17 +469,9 @@ def extract_isolated(
         os.close(descriptor)
 
 
-def sandbox_probe(
-    *, signal_pid: int | None = None, chmod_target: Path | None = None,
-) -> dict[str, Any]:
-    """Run a harmless child probe used to verify the configured isolation boundary."""
-    args = ["--sandbox-probe"]
-    if signal_pid is not None or chmod_target is not None:
-        if (type(signal_pid) is not int or signal_pid <= 0 or chmod_target is None
-                or not chmod_target.is_absolute()):
-            raise DocumentSandboxError("SANDBOX_REQUEST_INVALID", "Sandbox probe request is invalid")
-        args.extend(["--signal-pid", str(signal_pid), "--chmod-target", str(chmod_target)])
-    response = _run_worker(args, b"", timeout=10)
+def sandbox_probe() -> dict[str, Any]:
+    """Run the fixed service-owned isolation probe without caller-supplied paths or PIDs."""
+    response = _call_sandbox_service({"mode": "probe"})
     try:
         child_ids = response.get("namespace_ids")
         current_ids = {

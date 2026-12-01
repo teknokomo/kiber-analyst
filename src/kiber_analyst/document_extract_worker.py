@@ -6,17 +6,16 @@ import hashlib
 import json
 import os
 import resource
+import signal
 import sys
 from pathlib import Path
 from typing import Any
 
 
-def _bootstrap_package_path(site_dir: str) -> None:
+def _bootstrap_package_path() -> str:
     source_root = str(Path(__file__).resolve().parents[1])
     sys.path.insert(0, source_root)
-    if not Path(site_dir).is_absolute():
-        raise ValueError("sandbox dependency path must be absolute")
-    sys.path.append(site_dir)
+    return source_root
 
 
 def _write(value: dict[str, Any]) -> None:
@@ -26,7 +25,8 @@ def _write(value: dict[str, Any]) -> None:
 
 def _probe(
     landlock_abi: int, *, namespace_ids: dict[str, str],
-    signal_pid: int | None = None, chmod_target: str | None = None,
+    signal_self: bool = False, chmod_target: str | None = None,
+    landlock_target: str | None = None,
 ) -> int:
     import ctypes
     import errno
@@ -38,26 +38,41 @@ def _probe(
     )
 
     try:
-        socket.socket()
+        socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     except OSError as exc:
         socket_denied = exc.errno == errno.EPERM
     else:
         socket_denied = False
-    try:
-        with open("/etc/passwd", "rb") as stream:
-            stream.read(1)
-    except OSError as exc:
-        filesystem_denied = exc.errno in {errno.EACCES, errno.EPERM}
-    else:
-        filesystem_denied = False
-    signal_denied: bool | None = None
-    if signal_pid is not None:
+    denied_paths = []
+    for path in ("/etc/passwd", landlock_target):
+        if path is None:
+            continue
         try:
-            os.kill(signal_pid, 15)
+            with open(path, "rb") as stream:
+                stream.read(1)
         except OSError as exc:
-            signal_denied = exc.errno == errno.EPERM
+            denied_paths.append(exc.errno in {errno.EACCES, errno.EPERM})
         else:
-            signal_denied = False
+            denied_paths.append(False)
+    filesystem_denied = len(denied_paths) == 2 and all(denied_paths)
+    signal_denied: bool | None = None
+    if signal_self:
+        received_signal = False
+
+        def record_signal(_signum: int, _frame: Any) -> None:
+            nonlocal received_signal
+            received_signal = True
+
+        previous_handler = signal.signal(signal.SIGTERM, record_signal)
+        try:
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+            except OSError as exc:
+                signal_denied = exc.errno == errno.EPERM
+            else:
+                signal_denied = not received_signal
+        finally:
+            signal.signal(signal.SIGTERM, previous_handler)
     metadata_change_denied: bool | None = None
     if chmod_target is not None:
         try:
@@ -90,14 +105,13 @@ def _probe(
 
 def main() -> int:
     os.umask(0o077)
-    if len(sys.argv) < 3 or sys.argv[1] != "--site-dir":
+    if len(sys.argv) != 1:
         _write({"ok": False, "code": "SANDBOX_REQUEST_INVALID"})
         return 1
-    site_dir, remaining = sys.argv[2], sys.argv[3:]
     try:
-        _bootstrap_package_path(site_dir)
-    except ValueError:
-        _write({"ok": False, "code": "SANDBOX_REQUEST_INVALID"})
+        site_dir = _bootstrap_package_path()
+    except (OSError, RuntimeError):
+        _write({"ok": False, "code": "SANDBOX_UNAVAILABLE"})
         return 1
     try:
         from kiber_analyst.document_sandbox import (
@@ -118,32 +132,8 @@ def main() -> int:
     except OSError:
         _write({"ok": False, "code": "SANDBOX_UNAVAILABLE"})
         return 1
-
-    if remaining == ["--sandbox-probe"]:
-        try:
-            abi = install_filesystem_filter(site_dir, None)
-            return _probe(abi, namespace_ids=namespace_ids)
-        except Exception:
-            _write({"ok": False, "code": "SANDBOX_PROBE_FAILED"})
-            return 1
-    if (len(remaining) == 5 and remaining[0] == "--sandbox-probe"
-            and remaining[1] == "--signal-pid" and remaining[3] == "--chmod-target"):
-        try:
-            signal_pid = int(remaining[2])
-            chmod_target = Path(remaining[4])
-            if (signal_pid <= 0 or not chmod_target.is_absolute()
-                    or chmod_target.parent == chmod_target):
-                raise ValueError
-            abi = install_filesystem_filter(site_dir, str(chmod_target.parent))
-            return _probe(
-                abi, namespace_ids=namespace_ids,
-                signal_pid=signal_pid, chmod_target=str(chmod_target),
-            )
-        except Exception:
-            _write({"ok": False, "code": "SANDBOX_PROBE_FAILED"})
-            return 1
-    if remaining:
-        _write({"ok": False, "code": "SANDBOX_REQUEST_INVALID"})
+    if os.getpid() != 1:
+        _write({"ok": False, "code": "SANDBOX_UNAVAILABLE"})
         return 1
 
     try:
@@ -153,11 +143,52 @@ def main() -> int:
         request = json.loads(raw)
         if sys.stdin.buffer.read(1):
             raise ValueError
-        expected = {
-            "source", "source_fd", "output", "expected_sha256", "expected_size_bytes",
-            "max_file_bytes",
-        }
-        if not isinstance(request, dict) or set(request) != expected:
+        if not isinstance(request, dict) or request.get("mode") not in {"extract", "probe"}:
+            raise ValueError
+    except (ValueError, TypeError, json.JSONDecodeError):
+        _write({"ok": False, "code": "SANDBOX_REQUEST_INVALID"})
+        return 1
+
+    if request["mode"] == "probe":
+        try:
+            expected = {"mode", "signal_self", "chmod_target", "landlock_target"}
+            if set(request) - expected:
+                raise ValueError
+            signal_self = request.get("signal_self", False)
+            chmod_value = request.get("chmod_target")
+            landlock_value = request.get("landlock_target")
+            if type(signal_self) is not bool:
+                raise ValueError
+            if chmod_value is not None:
+                chmod_target = Path(chmod_value)
+                if not chmod_target.is_absolute() or chmod_target.parent == chmod_target:
+                    raise ValueError
+                output_dir = str(chmod_target.parent)
+            else:
+                chmod_target = None
+                output_dir = None
+            if landlock_value is not None:
+                landlock_target = Path(landlock_value)
+                if not landlock_target.is_absolute() or landlock_target.parent == landlock_target:
+                    raise ValueError
+            else:
+                landlock_target = None
+            abi = install_filesystem_filter(site_dir, output_dir)
+            return _probe(
+                abi, namespace_ids=namespace_ids,
+                signal_self=signal_self, chmod_target=str(chmod_target) if chmod_target else None,
+                landlock_target=str(landlock_target) if landlock_target else None,
+            )
+        except Exception:
+            _write({"ok": False, "code": "SANDBOX_PROBE_FAILED"})
+            return 1
+
+    expected = {
+        "mode", "source", "source_fd", "output", "expected_sha256", "expected_size_bytes",
+        "max_file_bytes",
+    }
+    try:
+        if set(request) != expected:
             raise ValueError
         if (not isinstance(request["source"], str) or not Path(request["source"]).is_absolute()
                 or type(request["source_fd"]) is not int or request["source_fd"] < 3
@@ -168,12 +199,12 @@ def main() -> int:
                     and type(request["expected_size_bytes"]) is not int)
                 or type(request["max_file_bytes"]) is not int):
             raise ValueError
-    except (ValueError, TypeError, json.JSONDecodeError):
+    except (ValueError, TypeError):
         _write({"ok": False, "code": "SANDBOX_REQUEST_INVALID"})
         return 1
 
     try:
-        install_filesystem_filter(site_dir, str(Path(request["output"]).parent))
+        landlock_abi = install_filesystem_filter(site_dir, str(Path(request["output"]).parent))
         from kiber_analyst.document_extract import _extract_document_local
 
         report = _extract_document_local(
@@ -199,6 +230,13 @@ def main() -> int:
             os.close(descriptor)
         report["artifact_sha256"] = digest.hexdigest()
         report["artifact_size_bytes"] = artifact_size
+        import ctypes
+
+        report["_sandbox_runtime"] = {
+            "pid": os.getpid(),
+            "seccomp": int(ctypes.CDLL(None, use_errno=True).prctl(21, 0, 0, 0, 0)),
+            "landlock_abi": landlock_abi, "namespace_ids": namespace_ids,
+        }
     except MemoryError:
         _write({"ok": False, "code": "EXTRACTION_RESOURCE_LIMIT"})
         return 1

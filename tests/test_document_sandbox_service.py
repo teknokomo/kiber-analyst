@@ -1,0 +1,488 @@
+from __future__ import annotations
+
+import array
+import json
+import os
+import socket
+import sys
+import threading
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from kiber_analyst import document_sandbox_service as service
+
+
+def _config(root: Path, *, worker_executable: Path | None = None) -> service.SandboxConfig:
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for name in ("document-uploads", "document-store", "document-work"):
+        path = root / name
+        path.mkdir(mode=0o700, exist_ok=True)
+        path.chmod(0o700)
+    return service.SandboxConfig(
+        service_uid=os.getuid(), worker_uid=os.getuid(),
+        worker_cgroup=service._cgroup_for(os.getpid()), service_cgroup="/test.service",
+        worker_executable=worker_executable or Path(os.readlink("/proc/self/exe")),
+        python_executable=Path(sys.executable).resolve(),
+        worker_script=Path(__file__).resolve(), site_dir=Path(__file__).resolve().parent,
+        data_root=root.resolve(), apparmor_profile="kiber-analyst-document-sandbox",
+    )
+
+
+def _request(source: Path, output: Path, digest: str, size: int) -> dict[str, object]:
+    return {
+        "mode": "extract", "source": str(source), "format": ".txt", "output": str(output),
+        "expected_sha256": digest, "expected_size_bytes": size, "max_file_bytes": 1000,
+    }
+
+
+def test_service_accepts_fixed_read_only_fd_request_over_seqpacket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    from kiber_analyst.document_extract import _extract_document_local
+
+    root = tmp_path / "data"
+    config = _config(root)
+    source = root / "document-uploads" / "input.txt"
+    source.write_text("sandbox request", encoding="utf-8")
+    source.chmod(0o600)
+    output_dir = root / "document-work" / "job"
+    output_dir.mkdir(mode=0o700)
+    output = output_dir / "segments.jsonl"
+    source_fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        request = _request(source, output, digest, source.stat().st_size)
+        parsed, passed_fd = service._validate_request(
+            json.dumps(request).encode(), [source_fd], config,
+        )
+        assert passed_fd == source_fd
+        assert parsed["source"].endswith(".txt")
+        assert parsed["source_path"] == str(source)
+        assert "worker_script" not in parsed and "python_executable" not in parsed
+
+        def parse_locally(request_value: dict[str, object], descriptor: int | None, _config):
+            report = _extract_document_local(
+                Path(str(request_value["source"])), Path(str(request_value["output"])),
+                expected_sha256=request_value["expected_sha256"],
+                expected_size_bytes=request_value["expected_size_bytes"],
+                max_file_bytes=request_value["max_file_bytes"], source_fd=descriptor,
+            )
+            artifact = output.read_bytes()
+            report["artifact_sha256"] = hashlib.sha256(artifact).hexdigest()
+            report["artifact_size_bytes"] = len(artifact)
+            return json.dumps({"ok": True, "report": report}).encode()
+
+        monkeypatch.setattr(service, "_run_parser", parse_locally)
+        server_connection, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        thread = threading.Thread(
+            target=service.serve_connection, args=(server_connection, config),
+        )
+        thread.start()
+        # socketpair credentials refer to the current same-UID process, which is
+        # the configured worker identity in this isolated unit test.
+        client.sendmsg(
+            [json.dumps(request, separators=(",", ":")).encode()],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [source_fd]).tobytes())],
+        )
+        response = json.loads(client.recv(64 * 1024))
+        client.close()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+        assert response["ok"] is True
+        assert output.exists()
+        assert response["report"]["source_sha256"] == digest
+    finally:
+        os.close(source_fd)
+
+
+@pytest.mark.parametrize("mismatch", ["cgroup", "executable"])
+def test_same_uid_process_outside_worker_identity_is_denied(
+    tmp_path: Path, mismatch: str,
+) -> None:
+    import subprocess
+
+    actual_executable = Path(os.readlink("/proc/self/exe"))
+    config = _config(tmp_path / "data", worker_executable=actual_executable)
+    if mismatch == "cgroup":
+        config = replace(config, worker_cgroup="/system.slice/unrelated.service")
+    else:
+        config = replace(config, worker_executable=Path("/bin/false"))
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    path = tmp_path / "denied.sock"
+    listener.bind(str(path))
+    listener.listen(1)
+    listener.settimeout(5)
+    def run_server() -> None:
+        connection, _ = listener.accept()
+        service.serve_connection(connection, config)
+
+    thread = threading.Thread(target=run_server)
+    thread.start()
+    child_code = (
+        "import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET); "
+        "s.connect(sys.argv[1]); s.send(b'{\\\"mode\\\":\\\"probe\\\"}'); "
+        "print(s.recv(4096).decode()); s.close()"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", child_code, str(path)],
+        check=False, capture_output=True, text=True, timeout=10,
+    )
+    thread.join(timeout=5)
+    listener.close()
+    assert not thread.is_alive()
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"ok": False, "code": "SANDBOX_CALLER_DENIED"}
+
+
+def test_socket_request_with_extra_rights_closes_every_received_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path / "data")
+    server_connection, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    received: list[int] = []
+    close_fds = service._close_fds
+
+    def track_close(descriptors: list[int]) -> None:
+        received.extend(descriptors)
+        close_fds(descriptors)
+
+    monkeypatch.setattr(service, "_close_fds", track_close)
+    one_r, one_w = os.pipe()
+    two_r, two_w = os.pipe()
+    thread = threading.Thread(
+        target=service.serve_connection, args=(server_connection, config),
+    )
+    thread.start()
+    client.sendmsg(
+        [b'{"mode":"probe"}'],
+        [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [one_r, two_r]).tobytes())],
+    )
+    response = json.loads(client.recv(1024))
+    client.close()
+    thread.join(timeout=5)
+    for descriptor in (one_r, one_w, two_r, two_w):
+        os.close(descriptor)
+
+    assert not thread.is_alive()
+    assert response == {"ok": False, "code": "SANDBOX_REQUEST_INVALID"}
+    assert len(received) == 2
+    for descriptor in received:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+
+
+def test_direct_service_invocation_fails_even_with_forged_activation_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path / "data")
+    monkeypatch.setattr(service, "_read_config", lambda: config)
+    monkeypatch.setattr(service, "_service_allowed", lambda _config: False)
+    monkeypatch.setattr(sys, "argv", ["document_sandbox_service.py"])
+    monkeypatch.setenv("LISTEN_PID", str(os.getpid()))
+    monkeypatch.setenv("LISTEN_FDS", "1")
+
+    assert service.main() == 1
+
+
+def test_service_rejects_path_command_and_extra_fd_substitution(tmp_path: Path) -> None:
+    import hashlib
+
+    root = tmp_path / "data"
+    config = _config(root)
+    source = root / "document-uploads" / "source.txt"
+    source.write_text("input", encoding="utf-8")
+    source.chmod(0o600)
+    output_dir = root / "document-work" / "job"
+    output_dir.mkdir(mode=0o700)
+    output = output_dir / "out.jsonl"
+    read_fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC)
+    extra_fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        request = _request(source, output, digest, source.stat().st_size)
+        request["source"] = str(source)
+        request["python_executable"] = "/bin/sh"
+        with pytest.raises(ValueError, match="SANDBOX_REQUEST_INVALID"):
+            service._validate_request(json.dumps(request).encode(), [read_fd], config)
+        del request["python_executable"]
+        request["source"] = str(root / "document-uploads" / ".." / "outside.txt")
+        with pytest.raises(ValueError, match="SANDBOX_REQUEST_INVALID"):
+            service._validate_request(json.dumps(request).encode(), [read_fd], config)
+        request["source"] = str(source)
+        request["output"] = str(root / "document-work" / ".." / "outside.txt")
+        with pytest.raises(ValueError, match="SANDBOX_REQUEST_INVALID"):
+            service._validate_request(json.dumps(request).encode(), [read_fd], config)
+        request["output"] = str(output)
+        request.pop("source")
+        with pytest.raises(ValueError, match="SANDBOX_REQUEST_INVALID"):
+            service._validate_request(json.dumps(request).encode(), [read_fd, extra_fd], config)
+
+        for probe_override in (
+            {"mode": "probe", "signal_pid": os.getpid()},
+            {"mode": "probe", "chmod_target": str(source)},
+            {"mode": "probe", "signal_self": True},
+        ):
+            with pytest.raises(ValueError, match="SANDBOX_REQUEST_INVALID"):
+                service._validate_request(json.dumps(probe_override).encode(), [], config)
+
+        outside = root / "outside.txt"
+        outside.write_text("outside", encoding="utf-8")
+        link = root / "document-uploads" / "linked.txt"
+        link.symlink_to(outside)
+        request["source"] = str(link)
+        request["output"] = str(output)
+        with pytest.raises(ValueError, match="SANDBOX_REQUEST_INVALID"):
+            service._validate_request(json.dumps(request).encode(), [read_fd], config)
+    finally:
+        os.close(read_fd)
+        os.close(extra_fd)
+
+
+def test_service_rejects_writable_and_hash_mismatched_descriptors(tmp_path: Path) -> None:
+    import hashlib
+
+    root = tmp_path / "data"
+    config = _config(root)
+    source = root / "document-uploads" / "source.txt"
+    source.write_text("input", encoding="utf-8")
+    source.chmod(0o600)
+    output_dir = root / "document-work" / "job"
+    output_dir.mkdir(mode=0o700)
+    output = output_dir / "out.jsonl"
+    alias_source = root / "document-uploads" / "alias.txt"
+    alias_source.write_text("input", encoding="utf-8")
+    alias_source.chmod(0o600)
+    read_write_fd = os.open(source, os.O_RDWR | os.O_CLOEXEC)
+    read_fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC)
+    alias_fd = os.open(alias_source, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        request = _request(source, output, digest, source.stat().st_size)
+        with pytest.raises(ValueError, match="UNSAFE_FILE"):
+            service._validate_request(json.dumps(request).encode(), [read_write_fd], config)
+        with pytest.raises(ValueError, match="UNSAFE_FILE"):
+            service._validate_request(json.dumps(request).encode(), [alias_fd], config)
+        request["expected_sha256"] = "0" * 64
+        with pytest.raises(ValueError, match="HASH_MISMATCH"):
+            service._validate_request(json.dumps(request).encode(), [read_fd], config)
+    finally:
+        os.close(read_write_fd)
+        os.close(read_fd)
+        os.close(alias_fd)
+
+
+def test_truncated_rights_packet_closes_received_descriptors() -> None:
+    read_fd, write_fd = os.pipe()
+    rights = array.array("i", [read_fd]).tobytes()
+
+    class TruncatedPacket:
+        def recvmsg(self, *_args):
+            return b"{}", [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)], socket.MSG_CTRUNC, None
+
+    try:
+        with pytest.raises(ValueError, match="SANDBOX_REQUEST_INVALID"):
+            service._read_packet(TruncatedPacket())  # type: ignore[arg-type]
+        with pytest.raises(OSError):
+            os.fstat(read_fd)
+    finally:
+        os.close(write_fd)
+
+
+def test_parser_command_and_environment_are_fixed() -> None:
+    config = service.SandboxConfig(
+        service_uid=os.getuid(), worker_uid=os.getuid(), worker_cgroup="/worker.service",
+        service_cgroup="/sandbox.service", worker_executable=Path("/usr/bin/python3.12"),
+        python_executable=Path("/usr/bin/python3.12"), worker_script=Path("/fixed/worker.py"),
+        site_dir=Path("/fixed/site-packages"), data_root=Path("/var/lib/kiber-analyst"),
+        apparmor_profile="kiber-analyst-document-sandbox",
+    )
+    command = service._parser_command(config)
+
+    assert command == [
+        "/usr/bin/unshare", "--user", "--map-root-user", "--pid", "--fork", "--net",
+        "--kill-child", "--", "/usr/bin/python3.12", "-I", "-S", "/fixed/worker.py",
+    ]
+    environment = service._parser_environment()
+    assert "PYTHONPATH" not in environment and "LD_PRELOAD" not in environment
+    assert environment["PATH"] == "/usr/bin:/bin"
+
+
+def test_parser_script_direct_invocation_fails_before_reading_request(tmp_path: Path) -> None:
+    import subprocess
+
+    script = Path(__file__).parents[1] / "src/kiber_analyst/document_extract_worker.py"
+    output = tmp_path / "untrusted.jsonl"
+    request = json.dumps({
+        "mode": "extract", "source": str(tmp_path / "untrusted.txt"), "source_fd": 3,
+        "output": str(output), "expected_sha256": "0" * 64,
+        "expected_size_bytes": 1, "max_file_bytes": 100,
+    }) + "\n"
+    direct = subprocess.run(
+        [sys.executable, "-I", "-S", str(script)], input=request,
+        check=False, capture_output=True, text=True, timeout=10,
+    )
+    path_override = subprocess.run(
+        [sys.executable, "-I", "-S", str(script), "--site-dir", "/tmp"],
+        input=request, check=False, capture_output=True, text=True, timeout=10,
+    )
+
+    assert direct.returncode == 1
+    assert json.loads(direct.stdout) == {"ok": False, "code": "SANDBOX_UNAVAILABLE"}
+    assert path_override.returncode == 1
+    assert json.loads(path_override.stdout) == {
+        "ok": False, "code": "SANDBOX_REQUEST_INVALID",
+    }
+    assert not output.exists()
+
+
+def test_config_reader_rejects_symlink_without_opening_target(tmp_path: Path) -> None:
+    target = tmp_path / "target.json"
+    target.write_text("{}", encoding="utf-8")
+    symlink = tmp_path / "config.json"
+    symlink.symlink_to(target)
+
+    with pytest.raises(ValueError, match="SANDBOX_CONFIG_INVALID"):
+        service._read_config(symlink)
+
+
+def test_configured_code_tree_rejects_mutable_files_and_symlinks(tmp_path: Path) -> None:
+    site_dir = tmp_path / "site-packages"
+    package_dir = site_dir / "kiber_analyst"
+    package_dir.mkdir(parents=True)
+    worker = package_dir / "document_extract_worker.py"
+    worker.write_text("# fixed worker\n", encoding="utf-8")
+    worker.chmod(0o444)
+    site_dir.chmod(0o755)
+    package_dir.chmod(0o755)
+
+    assert service._root_owned_immutable_tree(site_dir, owner_uid=os.getuid())
+
+    worker.chmod(0o664)
+    assert not service._root_owned_immutable_tree(site_dir, owner_uid=os.getuid())
+    worker.chmod(0o444)
+    external = tmp_path / "external.py"
+    external.write_text("# mutable external path\n", encoding="utf-8")
+    (package_dir / "linked.py").symlink_to(external)
+    assert not service._root_owned_immutable_tree(site_dir, owner_uid=os.getuid())
+
+
+def _probe_report(namespace_ids: dict[str, str]) -> dict[str, object]:
+    return {
+        "pid": os.getpid() + 1000, "seccomp": 2, "socket_denied": True,
+        "filesystem_denied": True, "signal_denied": True,
+        "metadata_change_denied": True, "landlock_abi": 1,
+        "namespace_ids": {name: f"child-{value}" for name, value in namespace_ids.items()},
+        "memory_limit_bytes": 1024**3, "cpu_limit_seconds": 90,
+        "file_limit_bytes": 528 * 1024 * 1024, "inherited_test_secret": False,
+    }
+
+
+def test_startup_self_test_checks_filters_and_synthetic_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    runtime_dir = tmp_path / "run"
+    runtime_dir.mkdir(mode=0o700)
+    runtime_dir.chmod(0o700)
+    monkeypatch.setattr(service, "STARTUP_CHECK_DIR", runtime_dir)
+    config_path = tmp_path / "document-sandbox.json"
+    config_path.write_text("{}", encoding="utf-8")
+    config_path.chmod(0o600)
+    monkeypatch.setattr(service, "CONFIG_PATH", config_path)
+    config = _config(tmp_path / "data")
+    calls: list[dict[str, object]] = []
+
+    def parser(request: dict[str, object], source_fd: int | None, _config) -> bytes:
+        calls.append(request)
+        if request["mode"] == "probe":
+            target = Path(str(request["chmod_target"]))
+            assert target.parent.parent == runtime_dir
+            assert request["landlock_target"] == str(config_path)
+            return json.dumps({"ok": True, "report": _probe_report({
+                name: os.readlink(f"/proc/self/ns/{name}") for name in ("user", "pid", "net")
+            })}).encode()
+        assert source_fd is not None
+        contents = os.pread(source_fd, 1024, 0)
+        output = Path(str(request["output"]))
+        artifact = (json.dumps({"text": contents.decode()}) + "\n").encode()
+        output.write_bytes(artifact)
+        output.chmod(0o600)
+        report = {
+            "status": "complete", "segment_count": 1,
+            "source_size_bytes": len(contents),
+            "source_sha256": hashlib.sha256(contents).hexdigest(),
+            "artifact_sha256": hashlib.sha256(artifact).hexdigest(),
+            "artifact_size_bytes": len(artifact),
+        }
+        return json.dumps({"ok": True, "report": report}).encode()
+
+    monkeypatch.setattr(service, "_run_parser", parser)
+    service._startup_self_test(config)
+
+    assert [call["mode"] for call in calls] == ["probe", "extract"]
+    assert calls[0]["signal_self"] is True
+    assert calls[0]["chmod_target"].startswith(str(runtime_dir))
+    assert calls[1]["source"] == "/kiber-sandbox-self-check.txt"
+    assert calls[1]["max_file_bytes"] == 1024
+    assert list(runtime_dir.iterdir()) == []
+
+
+def test_startup_self_test_fails_closed_if_any_restriction_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime_dir = tmp_path / "run"
+    runtime_dir.mkdir(mode=0o700)
+    runtime_dir.chmod(0o700)
+    monkeypatch.setattr(service, "STARTUP_CHECK_DIR", runtime_dir)
+    config_path = tmp_path / "document-sandbox.json"
+    config_path.write_text("{}", encoding="utf-8")
+    config_path.chmod(0o600)
+    monkeypatch.setattr(service, "CONFIG_PATH", config_path)
+    config = _config(tmp_path / "data")
+
+    def parser(request: dict[str, object], _source_fd: int | None, _config) -> bytes:
+        report = _probe_report({
+            name: os.readlink(f"/proc/self/ns/{name}") for name in ("user", "pid", "net")
+        })
+        report["socket_denied"] = False
+        return json.dumps({"ok": True, "report": report}).encode()
+
+    monkeypatch.setattr(service, "_run_parser", parser)
+    with pytest.raises(RuntimeError, match="SANDBOX_PROBE_FAILED"):
+        service._startup_self_test(config)
+    assert list(runtime_dir.iterdir()) == []
+
+
+@pytest.mark.skipif(
+    os.environ.get("KIBER_RUN_DOCUMENT_SANDBOX_INTEGRATION") != "1",
+    reason="opt-in: launches the real unshare/seccomp/Landlock boundary",
+)
+def test_real_namespace_seccomp_landlock_and_txt_startup_self_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not Path("/usr/bin/unshare").is_file() or not Path("/usr/bin/python3").is_file():
+        pytest.skip("the fixed Linux namespace launch tools are unavailable")
+    runtime_dir = tmp_path / "run"
+    runtime_dir.mkdir(mode=0o700)
+    runtime_dir.chmod(0o700)
+    monkeypatch.setattr(service, "STARTUP_CHECK_DIR", runtime_dir)
+    config_path = tmp_path / "document-sandbox.json"
+    config_path.write_text("{}", encoding="utf-8")
+    config_path.chmod(0o600)
+    monkeypatch.setattr(service, "CONFIG_PATH", config_path)
+    monkeypatch.setenv("KIBER_TEST_SECRET", "must-not-reach-parser")
+    config = _config(tmp_path / "data")
+    config = replace(
+        config,
+        python_executable=Path("/usr/bin/python3").resolve(),
+        worker_script=Path(service.__file__).with_name("document_extract_worker.py").resolve(),
+        site_dir=(Path(__file__).parents[1] / "src").resolve(),
+    )
+
+    service._startup_self_test(config)
+    assert list(runtime_dir.iterdir()) == []
