@@ -11,6 +11,7 @@ import pytest
 
 from kiber_analyst.embedding_contract import DIMENSIONS, MODEL_KEY
 from kiber_analyst.errors import SearchError
+from kiber_analyst.project_catalog import ProjectAccessPolicy
 from kiber_analyst.search_core import SEARCH_SQL, execute_search
 from kiber_analyst_mcp.config import ConfigError, MCPConfig, config_from_mapping
 from kiber_analyst_mcp.tools import ToolFailure, ToolService
@@ -36,6 +37,18 @@ class FakeCursor:
         if query.startswith(("SELECT 1 FROM projects", "SELECT id FROM projects WHERE slug =")):
             self.rows = [(PROJECT_ID,)]
             return
+        if "JOIN project_access a ON a.project_id=p.id" in query:
+            project, principal = params[:2]
+            self.rows = [(1,)] if (
+                project == "sample-project" and principal in self.connection.project_members
+            ) else []
+            return
+        if query.startswith("SELECT p.id FROM projects p"):
+            self.rows = [(PROJECT_ID,)] if (
+                params[0] == "sample-project"
+                and ("sample-project" in params[1] or params[2] in self.connection.project_members)
+            ) else []
+            return
         if query.startswith("SELECT 1 FROM sources so"):
             self.rows = [(1,)] if self.connection.source_exists else []
             return
@@ -48,7 +61,10 @@ class FakeCursor:
             self.rows = [
                 (DOCUMENT_ID, "telegram", "export", "ru", CREATED_AT, 403, 9,
                  None, None, None),
-            ]
+            ] if (
+                "sample-project" in params[1]
+                or params[2] in self.connection.project_members
+            ) else []
             return
         if "FROM segments WHERE document_id=%s AND id>%s" in query:
             assert isinstance(params, tuple)
@@ -65,7 +81,11 @@ class FakeCursor:
             ]
             return
         if "SELECT p.slug,p.title" in query:
-            self.rows = [("sample-project", "Great Ring", 1, 1, 403, 2, 9, 704, 1062)]
+            self.rows = [
+                ("sample-project", "Great Ring", 1, 1, 403, 2, 9, 704, 1062)
+            ] if (
+                "sample-project" in params[0] or params[1] in self.connection.project_members
+            ) else []
             return
         if query.startswith("SELECT id FROM projects WHERE slug=%s"):
             self.rows = [(PROJECT_ID,)]
@@ -92,11 +112,15 @@ class FakeCursor:
 
 
 class FakeConnection:
-    def __init__(self, *, asr_refs: set[str] | None = None, source_exists: bool = True) -> None:
+    def __init__(
+        self, *, asr_refs: set[str] | None = None, source_exists: bool = True,
+        project_members: set[str] | None = None,
+    ) -> None:
         self.statements: list[tuple[str, object]] = []
         self.search_params: list[dict] = []
         self.asr_refs = asr_refs or {f"tg:message:{i}" for i in range(1, 10)}
         self.source_exists = source_exists
+        self.project_members = project_members or set()
 
     def __enter__(self) -> Self:
         return self
@@ -158,7 +182,9 @@ def _config() -> MCPConfig:
     )
 
 
-def _service(connection: FakeConnection, worker_result: dict | None = None) -> ToolService:
+def _service(
+    connection: FakeConnection, worker_result: dict | None = None, *, principal: str = "client",
+) -> ToolService:
     @contextmanager
     def factory(_config: MCPConfig):
         yield connection
@@ -175,7 +201,20 @@ def _service(connection: FakeConnection, worker_result: dict | None = None) -> T
             "request_id": str(uuid.uuid4()),
         }
 
-    return ToolService(_config(), connection_factory=factory, worker_call=worker_call)
+    policy = ProjectAccessPolicy(
+        version=1,
+        installation_owner="client",
+        control_principal="client",
+        delegated_principals=frozenset(),
+        authorized_projects=frozenset({"sample-project"}),
+        legacy_project_owners={},
+        legacy_project_delegations={},
+        allow_project_create=False,
+    )
+    return ToolService(
+        _config(), connection_factory=factory, worker_call=worker_call,
+        principal_provider=lambda: principal, policy_provider=lambda: policy,
+    )
 
 
 def test_mcp_config_pins_database_and_never_reprs_secrets() -> None:
@@ -192,6 +231,34 @@ def test_mcp_config_pins_database_and_never_reprs_secrets() -> None:
     assert "c" * 64 not in repr(config)
     values["MCP_DB_PORT"] = "5434"
     with pytest.raises(ConfigError, match="database target"):
+        config_from_mapping(values)
+
+
+def test_mcp_config_maps_bearer_digest_to_principal_without_storing_raw_token() -> None:
+    import hashlib
+
+    values = {
+        "MCP_DB_HOST": "127.0.0.1",
+        "MCP_DB_PORT": "5433",
+        "MCP_DB_NAME": "knowledge",
+        "MCP_DB_USER": "knowledge_reader",
+        "MCP_DB_PASSWORD": "test-only-password",
+        "MCP_AUTH_TOKEN": "d" * 64,
+        "MCP_AUTH_PRINCIPAL": "control-agent",
+        "MCP_AUTH_TOKEN_PRINCIPALS": json.dumps({"a" * 64: "reader-agent"}),
+    }
+    config = config_from_mapping(values)
+    assert config.auth_principal == "control-agent"
+    assert dict(config.auth_token_principals) == {
+        hashlib.sha256(("d" * 64).encode()).hexdigest(): "control-agent",
+        "a" * 64: "reader-agent",
+    }
+    assert "reader-agent" not in repr(config)
+    values["MCP_AUTH_TOKEN_PRINCIPALS"] = json.dumps({"not-a-digest": "reader-agent"})
+    with pytest.raises(ConfigError, match="token principal map"):
+        config_from_mapping(values)
+    values["MCP_AUTH_TOKEN_PRINCIPALS"] = '{"' + "a" * 64 + '":"first","' + "a" * 64 + '":"second"}'
+    with pytest.raises(ConfigError, match="token principal map"):
         config_from_mapping(values)
 
 
@@ -317,7 +384,16 @@ def test_mcp_db_errors_are_safe_and_do_not_leak_exception_text(caplog: pytest.Lo
         raise RuntimeError("secret-dsn and private query text")
         yield  # pragma: no cover
 
-    service = ToolService(_config(), connection_factory=unavailable, worker_call=lambda *_a, **_k: {})
+    service = ToolService(
+        _config(), connection_factory=unavailable, worker_call=lambda *_a, **_k: {},
+        principal_provider=lambda: "client",
+        policy_provider=lambda: ProjectAccessPolicy(
+            version=1, installation_owner="client", control_principal="client",
+            delegated_principals=frozenset(), authorized_projects=frozenset(),
+            legacy_project_owners={}, legacy_project_delegations={},
+            allow_project_create=False,
+        ),
+    )
     caplog.set_level(logging.DEBUG)
 
     with pytest.raises(ToolFailure) as caught:
@@ -333,3 +409,18 @@ def test_mcp_query_text_is_not_logged(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.INFO)
     _service(FakeConnection()).search(secret_query, "sample-project")
     assert secret_query not in caplog.text
+
+
+def test_mcp_denies_foreign_project_search_document_and_listing() -> None:
+    connection = FakeConnection()
+    service = _service(connection, principal="intruder")
+
+    with pytest.raises(ToolFailure) as search_error:
+        service.search("private corpus", "foreign-project")
+    assert search_error.value.code == "not_found"
+
+    with pytest.raises(ToolFailure) as document_error:
+        service.get_document(DOCUMENT_ID)
+    assert document_error.value.code == "not_found"
+
+    assert service.list_projects()["projects"] == []

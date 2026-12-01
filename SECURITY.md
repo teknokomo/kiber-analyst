@@ -8,6 +8,8 @@ Report suspected vulnerabilities privately to the repository maintainers through
 - Keep credentials outside the repository and use restrictive file permissions.
 - Bind the MCP HTTP endpoint to loopback unless a separately reviewed authenticated gateway is used. Configure a dedicated database role with read-only table grants.
 - The restricted broker is designed for a local Unix socket and a fixed source registry. Do not expose the socket or permit arbitrary commands, paths, or SQL.
+- Scope broker and MCP access with the root-owned project policy and `project_access` roles. Map each MCP bearer to a principal by token digest; never store raw bearer values in the policy. Unknown legacy projects remain denied until their owner is explicitly established.
+- Keep the root-owned project policy mode `0600`, or `0640` for a dedicated broker/MCP service group. The restricted-channel account must not belong to that group; world access and group write/execute are rejected.
 - Run PostgreSQL integration tests only against an isolated disposable database.
 
 ## Discussion connectors (0.2.0)

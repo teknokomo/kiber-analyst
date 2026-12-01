@@ -68,6 +68,19 @@ def test_external_check_migration_adds_only_supported_provider_and_thread_values
     assert "on conflict do nothing;" in sql
 
 
+def test_project_access_migration_only_seeds_explicit_creator_metadata() -> None:
+    migration = Path(__file__).parents[1] / "migrations" / "0009_project_access.sql"
+    sql = migration.read_text(encoding="utf-8").lower()
+    assert "create table project_access" in sql
+    assert "role in ('reader', 'manager', 'owner')" in sql
+    assert "kiber_control_owner" in sql
+    assert "kiber_control_creator" in sql
+    assert "project_name" not in sql
+    assert "source contents" in sql
+    assert "insert into schema_migrations(version) values ('0009_project_access')" in sql
+    assert "on conflict do nothing;" in sql
+
+
 def test_base_schema_fixture_includes_external_columns() -> None:
     fixture = Path(__file__).parents[1] / "tests" / "fixtures" / "knowledge_base_test_schema.sql"
     sql = fixture.read_text(encoding="utf-8")

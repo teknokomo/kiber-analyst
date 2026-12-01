@@ -122,6 +122,15 @@ base AS (
          ((%(date_to)s::date + 1)::timestamp AT TIME ZONE 'Europe/Moscow'))
     AND (%(author)s::text IS NULL OR u.author ILIKE '%%' || %(author)s::text || '%%')
     AND (%(topic)s::text IS NULL OR u.meta->>'topic_id' = %(topic)s::text)
+    AND (
+      %(principal)s::text IS NULL
+      OR u.project_slug = ANY(%(policy_projects)s::text[])
+      OR EXISTS (
+        SELECT 1 FROM project_access pa
+        WHERE pa.project_id=u.project_id AND pa.principal=%(principal)s::text
+          AND pa.role IN ('reader','manager','owner')
+      )
+    )
     AND (%(source_id)s::text IS NULL OR u.source_id = %(source_id)s::text OR
          (%(source_id)s::text ~ '^telegram:-?[1-9][0-9]{0,18}:group$'
           AND u.source_kind = 'telegram'
@@ -205,6 +214,8 @@ def execute_search(
     topic: str | None = None,
     source_id: str | None = None,
     degraded_reason: str | None = None,
+    principal: str | None = None,
+    policy_projects: tuple[str, ...] | list[str] = (),
 ) -> dict[str, Any]:
     """Run the shared parameterized FTS/vector query on a caller-owned connection."""
     normalized_query = query.strip()
@@ -214,6 +225,15 @@ def execute_search(
         raise SearchError("Project is invalid")
     if source not in {None, "segment", "asr"}:
         raise SearchError("Source must be all, segment, or asr")
+    if principal is not None:
+        from kiber_analyst.project_access import valid_principal
+
+        if not valid_principal(principal):
+            raise SearchError("Project principal is invalid")
+    if not isinstance(policy_projects, (list, tuple)) or any(
+        not isinstance(item, str) or not item or len(item) > 128 for item in policy_projects
+    ):
+        raise SearchError("Project access scope is invalid")
     if source_kind not in {
         None,
         "telegram",
@@ -290,6 +310,8 @@ def execute_search(
                     "date_to": date_to.isoformat() if date_to else None,
                     "author": author,
                     "topic": topic,
+                    "principal": principal,
+                    "policy_projects": list(policy_projects),
                     "source_id": source_id,
                     "limit": limit,
                 },

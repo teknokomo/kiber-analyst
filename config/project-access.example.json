@@ -1,5 +1,10 @@
 {
-  "version": 1,
+  "version": 2,
+  "installation_owner": "installation-owner",
+  "control_principal": "delegate-agent",
+  "delegated_principals": ["delegate-agent"],
   "authorized_projects": [],
+  "legacy_project_owners": {},
+  "legacy_project_delegations": {},
   "allow_project_create": false
 }

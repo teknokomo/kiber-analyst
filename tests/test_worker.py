@@ -131,6 +131,63 @@ def test_root_control_does_not_require_media_account_lookup(tmp_path: Path, monk
         worker.handle(1001, {"action": "project-catalog", "mode": "list"})
 
 
+def test_worker_project_create_checks_root_policy_and_forwards_only_its_delegates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kiber_analyst import project_catalog
+    from kiber_analyst.project_catalog import ProjectAccessPolicy
+
+    store = JobStore(tmp_path / "queue", require_mount=False)
+    store.initialize()
+    worker = JobWorker(store=store, pools={"gemini_query": make_query_pool()})
+    policy = ProjectAccessPolicy(
+        version=2,
+        installation_owner="install-owner",
+        control_principal="control-agent",
+        delegated_principals=frozenset({"control-agent", "review-agent"}),
+        authorized_projects=frozenset(),
+        legacy_project_owners={},
+        legacy_project_delegations={},
+        allow_project_create=True,
+    )
+    calls = []
+
+    monkeypatch.setattr(
+        "kiber_analyst.project_catalog.read_project_access_policy", lambda _path: policy,
+    )
+    monkeypatch.setattr(
+        "kiber_analyst.config_paths.config_path", lambda _name: tmp_path / "project-access.json",
+    )
+    monkeypatch.setattr(
+        project_catalog, "create_project",
+        lambda *args, **kwargs: calls.append((args, kwargs)) or {
+            "slug": args[0], "title": args[1], "created": True,
+            "request_key": args[3],
+        },
+    )
+
+    request = {
+        "action": "project-catalog", "mode": "create", "slug": "new-project",
+        "title": "New project", "owner": "install-owner", "requester": "control-agent",
+        "delegated_principals": ["control-agent", "review-agent"],
+        "request_key": "d" * 64,
+    }
+    assert worker.handle(0, request)["created"] is True
+    assert calls[0][1] == {
+        "requester": "control-agent",
+        "delegated_principals": ("control-agent", "review-agent"),
+    }
+
+    for mutation in (
+        {"requester": "foreign-agent"},
+        {"owner": "foreign-owner"},
+        {"delegated_principals": ["foreign-agent"]},
+    ):
+        with pytest.raises(JobsError, match="Project policy rejected creation"):
+            worker.handle(0, {**request, **mutation})
+    assert len(calls) == 1
+
+
 def test_worker_cancels_broker_submission_by_idempotency_key(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

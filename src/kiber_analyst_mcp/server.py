@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
+from hashlib import sha256
 from typing import Any, Literal
 
 from mcp.server.fastmcp import FastMCP
@@ -99,7 +100,10 @@ def create_app(config:MCPConfig,service:ToolService|None=None)->Any:
     _register_tools(mcp,service or ToolService(config))
     app=mcp.streamable_http_app()
     app.routes.insert(0,Route("/healthz",_healthz,methods=["GET"]))
-    app.add_middleware(BearerAuthMiddleware,token=config.auth_token)
+    token_principals = config.auth_token_principals or (
+        (sha256(config.auth_token.encode("ascii")).hexdigest(), config.auth_principal),
+    )
+    app.add_middleware(BearerAuthMiddleware,token_principals=token_principals)
     return app
 
 

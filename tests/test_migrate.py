@@ -29,6 +29,7 @@ def test_catalog_checksums_and_self_registration() -> None:
         "0006_external_discussions",
         "0007_segments_tsv_generated",
         "0008_external_check_constraints",
+        "0009_project_access",
     )
     assert all(migration.sql for migration in catalog.migrations)
 

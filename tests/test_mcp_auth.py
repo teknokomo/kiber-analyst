@@ -1,7 +1,14 @@
 from __future__ import annotations
 
+import hashlib
+
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 from starlette.testclient import TestClient
 
+from kiber_analyst_mcp.auth import BearerAuthMiddleware, current_principal
 from kiber_analyst_mcp.config import MCPConfig
 from kiber_analyst_mcp.server import create_app
 
@@ -129,3 +136,31 @@ def test_mcp_tools_call_returns_structured_success() -> None:
     result = called.json()["result"]
     assert result["isError"] is False
     assert result["structuredContent"] == {"projects": [{"slug": "sample-project"}]}
+
+
+def test_mcp_bearer_tokens_bind_distinct_project_principals() -> None:
+    first = "first-fake-token-for-project-acl"
+    second = "second-fake-token-for-project-acl"
+
+    async def whoami(_request):
+        return JSONResponse({"principal": current_principal()})
+
+    app = Starlette(
+        routes=[Route("/mcp/whoami", whoami)],
+        middleware=[Middleware(
+            BearerAuthMiddleware,
+            token_principals=(
+                (hashlib.sha256(first.encode()).hexdigest(), "control-agent"),
+                (hashlib.sha256(second.encode()).hexdigest(), "reader-agent"),
+            ),
+        )],
+    )
+    with TestClient(app) as client:
+        assert client.get(
+            "/mcp/whoami", headers={"Authorization": f"Bearer {first}"},
+        ).json() == {"principal": "control-agent"}
+        assert client.get(
+            "/mcp/whoami", headers={"Authorization": f"Bearer {second}"},
+        ).json() == {"principal": "reader-agent"}
+        rejected = client.get("/mcp/whoami", headers={"Authorization": "Bearer " + "x" * 1000})
+    assert rejected.status_code == 401

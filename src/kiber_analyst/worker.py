@@ -285,11 +285,36 @@ class JobWorker:
                 from kiber_analyst.project_catalog import list_projects
 
                 return {"projects":list_projects()}
-            if mode=="create" and set(request)=={
+            legacy_create = set(request)=={
                 "action","mode","slug","title","owner","request_key"
-            }:
+            }
+            managed_create = set(request)=={
+                "action","mode","slug","title","owner","requester",
+                "delegated_principals","request_key",
+            }
+            if mode=="create" and (legacy_create or managed_create):
                 from kiber_analyst.project_catalog import create_project
 
+                if managed_create:
+                    from kiber_analyst.config_paths import config_path
+                    from kiber_analyst.project_catalog import read_project_access_policy
+
+                    policy=read_project_access_policy(config_path("project-access.json"))
+                    delegates=request.get("delegated_principals")
+                    if (
+                        request.get("owner") != policy.installation_owner
+                        or request.get("requester") != policy.control_principal
+                        or not policy.may_create_project(policy.control_principal)
+                        or not isinstance(delegates,list)
+                        or delegates != sorted(policy.delegated_principals)
+                    ):
+                        raise JobsError("Project policy rejected creation")
+                    return create_project(
+                        request.get("slug"),request.get("title"),
+                        request.get("owner"),request.get("request_key"),
+                        requester=request.get("requester"),
+                        delegated_principals=tuple(delegates),
+                    )
                 return create_project(
                     request.get("slug"),request.get("title"),
                     request.get("owner"),request.get("request_key"),
