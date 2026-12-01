@@ -171,7 +171,13 @@ drop-in к worker unit (объедините директиву с уже сущ
 `SupplementaryGroups=`), перечитайте конфигурацию systemd и включите socket
 unit. Socket создаётся root с режимом `0660`; service запускается только
 через активированный FD 3. В service unit AppArmor label и cgroup обязаны
-совпадать с root-owned config.
+совпадать с root-owned config. Изменение `SupplementaryGroups=` действует
+только на новые процессы: сначала дождитесь завершения/остановите приём новых
+jobs и убедитесь, что worker не выполняет активную работу, затем примените
+drop-in через `systemctl daemon-reload` и перезапустите worker unit. После
+перезапуска проверьте supplementary GID в `/proc/<worker-pid>/status`; один
+`daemon-reload` не меняет группы уже работающего процесса. В этой работе
+production worker не перезапускается.
 
 Заявка не содержит команд, путей к интерпретатору/коду, параметров запуска,
 переменных окружения или списка FD. Probe принимает только `{ "mode": "probe" }`;
@@ -222,33 +228,52 @@ LSM и systemd на конкретном сервере.
    и `systemd-analyze verify` для обоих units. Пока не включайте socket и не
    запускайте parser на целевом сервере.
 3. Перед целевым развёртыванием проверьте полную цепочку на disposable Ubuntu
-   VM с установленными candidate units и runtime. Остановите эти тестовые
-   units и убедитесь, что они не обслуживают работу. Из корня checkout
-   выполните:
+   VM с установленными candidate units и runtime. Для тестов нужны `pytest`
+   из `.[test]`, системный `/usr/bin/python3.12`, `apparmor_parser`, активный
+   systemd как PID 1, AppArmor и `systemd-run`. Создайте тестовый root-owned
+   config с `worker_cgroup=/system.slice/kiber-document-sandbox-acceptance-worker.service`,
+   отдельными UID `kiber-worker`, группами `kiber-worker` и
+   `kiber-document-sandbox-client`, остановленными sandbox units и пустыми
+   тестовыми каталогами. Только в этой disposable VM установите test extra
+   отдельно от установки runtime на целевом сервере:
+
+   ```bash
+   cd /opt/kiber-analyst/checkout
+   /usr/bin/python3.12 -m venv /opt/kiber-analyst/.venv
+   /opt/kiber-analyst/.venv/bin/python -m pip install -e '.[test]'
+   ```
+
+   Затем из корня checkout выполните:
 
    ```bash
    sudo env KIBER_DOCUMENT_SANDBOX_DISPOSABLE=1 \
      /opt/kiber-analyst/.venv/bin/python -m pytest -q \
-     /opt/kiber-analyst/tests/test_document_sandbox_enforce.py
+     /opt/kiber-analyst/checkout/tests/test_document_sandbox_enforce.py
    ```
 
    Тест требует явного маркера, root, systemd PID 1 и остановленные units. Он
-   сверяет установленные units, профиль и три файла кода с checkout, загружает
-   этот профиль через `apparmor_parser --replace` и проверяет режим `enforce`,
-   затем активирует socket и отправляет запрос,
-   который root caller обязан получить как `SANDBOX_CALLER_DENIED`. Service
-   принимает соединения только после startup self-test: он запускает
-   синтетический TXT через установленный parser под этим AppArmor профилем и
-   проверяет публикацию артефакта через hard link. Ответ вместе с активным
-   service, ожидаемой UID и `enforce` label подтверждает цепочку socket
-   activation → startup self-test → извлечение → публикация на проверенных
-   установленных файлах. Тест останавливает только units, которые сам
-   активировал. В обычном CI этот тест пропускается; проверка синтаксиса policy
-   не заменяет enforce acceptance. В текущем локальном окружении профиль нельзя
-   загрузить или проверить в `enforce`, поэтому этот acceptance остаётся
-   обязательным на disposable Ubuntu VM до установки на целевой сервер. Тест
-   оставляет candidate profile загруженным на этой VM; после проверки удалите
-   disposable VM либо выполните шаг 5, чтобы выгрузить только этот профиль.
+   сверяет установленные units, профиль и файлы кода с checkout, загружает
+   поставляемый профиль через `apparmor_parser --replace` и проверяет режим
+   `enforce`. Затем socket activation запускает service и его startup
+   self-test: тот проверяет ограничения namespace/seccomp/Landlock, выполняет
+   синтетическое извлечение и публикует JSONL через hard link в runtime
+   каталоге. Root-запрос должен получить `SANDBOX_CALLER_DENIED`. После этого
+   тест запускает краткоживущий transient systemd worker под `worker_uid`, с
+   `SupplementaryGroups=kiber-document-sandbox-client` и заданным cgroup;
+   worker проверяет, что дополнительная группа действительно применена, и
+   передаёт тестовый файл через `SCM_RIGHTS`. Проверяются полный ответ,
+   текст, размер, SHA-256 и атрибуты опубликованного артефакта. Таким образом,
+   тест покрывает socket activation → startup self-test → извлечение → hard-link
+   публикацию → авторизованный worker request. Он останавливает только
+   запущенные им transient/sandbox units и проверяет завершение sandbox PID.
+   Профиль разрешает только чтение proc identity metadata для проверки peer
+   (`ptrace (read)`); это не разрешает `ptrace attach` или `trace`. Сигналы
+   SIGTERM/SIGKILL/SIGCONT принимаются от systemd для штатной остановки;
+   остальные сигналы от unconfined peer не разрешены. Тест удаляет собственные
+   синтетические файлы; загруженный профиль остаётся в disposable VM до её
+   удаления или шага 5. CI запускает этот acceptance отдельной root job на
+   Ubuntu 24.04; обычные unprivileged tests и syntax-only проверка не заменяют
+   этот результат.
 4. Только после успешного disposable acceptance на целевом сервере загрузите
    этот профиль штатным AppArmor parser. Включите выделенную group только в
    worker unit drop-in, активируйте sandbox socket и проверьте socket

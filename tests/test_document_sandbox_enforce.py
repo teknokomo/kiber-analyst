@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -10,6 +11,7 @@ import socket
 import stat
 import subprocess
 import time
+import uuid
 from pathlib import Path
 
 import pytest
@@ -21,6 +23,8 @@ PROFILE = "kiber-analyst-document-sandbox"
 PROFILE_PATH = Path("/etc/apparmor.d/kiber-analyst-document-sandbox")
 CONFIG_PATH = Path("/etc/kiber-analyst/document-sandbox.json")
 APPARMOR_PROFILES = Path("/sys/kernel/security/apparmor/profiles")
+ACCEPTANCE_WORKER_CGROUP = "/system.slice/kiber-document-sandbox-acceptance-worker.service"
+ACCEPTANCE_WORKER_UNIT = "kiber-document-sandbox-acceptance-worker.service"
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("KIBER_DOCUMENT_SANDBOX_DISPOSABLE") != "1",
@@ -87,6 +91,9 @@ def _require_disposable_enforce_host() -> dict[str, object]:
     assert config.get("python_executable") == "/usr/bin/python3.12"
     assert config.get("worker_executable") == "/usr/bin/python3.12"
     assert config.get("data_root") == "/var/lib/kiber-analyst"
+    assert config.get("worker_cgroup") == ACCEPTANCE_WORKER_CGROUP, (
+        "disposable config must target the dedicated transient acceptance worker"
+    )
     site_dir = Path(str(config.get("site_dir", "")))
     expected_site = Path("/opt/kiber-analyst/.venv/lib/python3.12/site-packages")
     assert site_dir == expected_site, "installed paths do not match the shipped systemd/AppArmor policy"
@@ -131,7 +138,21 @@ def _require_disposable_enforce_host() -> dict[str, object]:
 def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
     config = _require_disposable_enforce_host()
     socket_started = False
+    acceptance_id = uuid.uuid4().hex
+    data_root = Path(str(config["data_root"]))
+    source = data_root / "document-uploads" / f"enforce-{acceptance_id}.txt"
+    output_dir = data_root / "document-work" / f"enforce-{acceptance_id}"
+    output = output_dir / "segments.jsonl"
+    client_script: Path | None = None
     try:
+        worker_unit_state = _run(
+            "systemctl", "show", "--property", "LoadState", "--value",
+            ACCEPTANCE_WORKER_UNIT,
+        )
+        assert worker_unit_state.stdout.strip() == "not-found", (
+            "acceptance worker unit name is already in use"
+        )
+        assert shutil.which("systemd-run") is not None, "systemd transient-unit launcher is unavailable"
         parser = shutil.which("apparmor_parser")
         assert parser is not None, "AppArmor parser is unavailable"
         loaded = _run(parser, "--replace", str(PROFILE_PATH))
@@ -148,7 +169,7 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         connection: socket.socket | None = None
         while time.monotonic() < deadline:
             candidate = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-            candidate.settimeout(10)
+            candidate.settimeout(300)
             try:
                 candidate.connect(endpoint)
                 connection = candidate
@@ -159,6 +180,7 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         assert connection is not None, "socket activation did not create the service endpoint"
 
         with connection:
+            connection.settimeout(300)
             connection.sendall(b'{"mode":"probe"}')
             response = json.loads(connection.recv(4096))
         # Root is deliberately not an accepted worker peer. Receiving this
@@ -175,7 +197,91 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         assert int(uid_line.split()[1]) == config["service_uid"]
         label = Path(f"/proc/{main_pid}/attr/current").read_text(encoding="ascii").strip()
         assert label == f"{PROFILE} (enforce)"
+
+        worker_uid = int(config["worker_uid"])
+        worker_gid = pwd.getpwuid(worker_uid).pw_gid
+        source_bytes = b"AppArmor enforce acceptance extraction\n"
+        source_digest = hashlib.sha256(source_bytes).hexdigest()
+        source_fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        try:
+            written = os.write(source_fd, source_bytes)
+            assert written == len(source_bytes)
+            os.fsync(source_fd)
+        finally:
+            os.close(source_fd)
+        os.chown(source, worker_uid, worker_gid, follow_symlinks=False)
+        output_dir.mkdir(mode=0o700)
+        os.chown(output_dir, worker_uid, worker_gid, follow_symlinks=False)
+
+        client_script = Path("/run/kiber-analyst-document-sandbox") / (
+            f"acceptance-client-{acceptance_id}.py"
+        )
+        client_script.write_text(
+            "import array, grp, json, os, socket, sys\n"
+            "source, output, digest, size = sys.argv[1:]\n"
+            "if grp.getgrnam('kiber-document-sandbox-client').gr_gid not in os.getgroups(): "
+            "raise SystemExit('supplementary group was not applied')\n"
+            "request = {'mode': 'extract', 'source': source, 'format': '.txt', 'output': output, "
+            "'expected_sha256': digest, 'expected_size_bytes': int(size), 'max_file_bytes': 1024}\n"
+            "payload = json.dumps(request, separators=(',', ':')).encode()\n"
+            "fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)\n"
+            "client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)\n"
+            "try:\n"
+            "  client.settimeout(30)\n"
+            "  client.connect('/run/kiber-analyst-document-sandbox.sock')\n"
+            "  sent = client.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, "
+            "array.array('i', [fd]))])\n"
+            "  if sent != len(payload): raise SystemExit('short request send')\n"
+            "  response = client.recv(128 * 1024)\n"
+            "finally:\n"
+            "  client.close()\n"
+            "  os.close(fd)\n"
+            "print(response.decode('utf-8'))\n",
+            encoding="utf-8",
+        )
+        os.chown(client_script, worker_uid, worker_gid, follow_symlinks=False)
+        client_script.chmod(0o500)
+        launched = _run(
+            "systemd-run", "--quiet", "--collect", "--wait", "--pipe",
+            f"--unit={ACCEPTANCE_WORKER_UNIT.removesuffix('.service')}",
+            f"--uid={worker_uid}", f"--gid={worker_gid}",
+            "--property=SupplementaryGroups=kiber-document-sandbox-client",
+            "/usr/bin/python3.12", "-I", "-S", str(client_script),
+            str(source), str(output), source_digest, str(len(source_bytes)), timeout=45,
+        )
+        assert launched.returncode == 0, f"authorized worker request failed: {launched.stderr}"
+        worker_response = json.loads(launched.stdout)
+        assert worker_response.get("ok") is True
+        report = worker_response.get("report")
+        assert isinstance(report, dict)
+        artifact = output.read_bytes()
+        rows = [json.loads(line) for line in artifact.splitlines()]
+        artifact_info = output.lstat()
+        assert stat.S_ISREG(artifact_info.st_mode) and artifact_info.st_uid == worker_uid
+        assert artifact_info.st_nlink == 1 and stat.S_IMODE(artifact_info.st_mode) == 0o600
+        assert report.get("status") == "complete"
+        assert report.get("segment_count") == 1
+        assert report.get("source_size_bytes") == len(source_bytes)
+        assert report.get("source_sha256") == source_digest
+        assert report.get("artifact_size_bytes") == len(artifact)
+        assert report.get("artifact_sha256") == hashlib.sha256(artifact).hexdigest()
+        assert len(rows) == 1 and rows[0].get("text") == source_bytes.decode()
+        assert rows[0].get("content_hash") == hashlib.sha256(source_bytes).hexdigest()
     finally:
+        if client_script is not None:
+            client_script.unlink(missing_ok=True)
+        output.unlink(missing_ok=True)
+        try:
+            output_dir.rmdir()
+        except FileNotFoundError:
+            pass
+        source.unlink(missing_ok=True)
         if socket_started:
-            _run("systemctl", "stop", SERVICE, timeout=25)
-            _run("systemctl", "stop", SOCKET, timeout=25)
+            service_stop = _run("systemctl", "stop", SERVICE, timeout=25)
+            socket_stop = _run("systemctl", "stop", SOCKET, timeout=25)
+            assert service_stop.returncode == 0, "systemd could not stop the confined sandbox service"
+            assert socket_stop.returncode == 0, "systemd could not stop the sandbox socket"
+            assert _systemd_value(SERVICE, "MainPID") == "0", (
+                "service process remained after systemd stop"
+            )
+            assert _systemd_value(SOCKET, "ActiveState") == "inactive"

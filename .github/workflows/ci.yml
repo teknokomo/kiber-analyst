@@ -150,6 +150,83 @@ jobs:
       - name: Exercise the restricted document upload with separate UIDs
         run: pytest -v tests/test_document_transfer_uid.py
 
+  document-sandbox-enforce:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install AppArmor runtime tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y apparmor apparmor-utils
+          sudo systemctl start apparmor.service
+          test -x /usr/bin/python3.12
+          test -x /usr/bin/unshare
+          sudo test -r /sys/kernel/security/apparmor/profiles
+      - name: Install acceptance test dependencies
+        run: python -m pip install -e '.[test]'
+      - name: Install disposable fixed-path runtime and units
+        run: |
+          sudo groupadd --system kiber-worker
+          sudo groupadd --system kiber-document-sandbox-client
+          sudo useradd --system --gid kiber-worker --home-dir /nonexistent \
+            --shell /usr/sbin/nologin kiber-worker
+          worker_uid="$(id -u kiber-worker)"
+          worker_gid="$(id -g kiber-worker)"
+          site_dir=/opt/kiber-analyst/.venv/lib/python3.12/site-packages
+          sudo install -d -o root -g root -m 0755 "$site_dir"
+          sudo cp -a src/kiber_analyst "$site_dir/"
+          sudo chown -R root:root "$site_dir/kiber_analyst"
+          sudo find "$site_dir/kiber_analyst" -type d -exec chmod 0755 {} +
+          sudo find "$site_dir/kiber_analyst" -type f -exec chmod 0644 {} +
+          sudo install -d -o root -g root -m 0755 /etc/kiber-analyst
+          sudo install -d -o kiber-worker -g kiber-worker -m 0700 \
+            /var/lib/kiber-analyst \
+            /var/lib/kiber-analyst/document-uploads \
+            /var/lib/kiber-analyst/document-store \
+            /var/lib/kiber-analyst/document-work
+          cat > "$RUNNER_TEMP/document-sandbox.json" <<EOF
+          {
+            "version": 1,
+            "service_uid": $worker_uid,
+            "worker_uid": $worker_uid,
+            "worker_cgroup": "/system.slice/kiber-document-sandbox-acceptance-worker.service",
+            "service_cgroup": "/system.slice/kiber-analyst-document-sandbox.service",
+            "worker_executable": "/usr/bin/python3.12",
+            "python_executable": "/usr/bin/python3.12",
+            "worker_script": "$site_dir/kiber_analyst/document_extract_worker.py",
+            "site_dir": "$site_dir",
+            "data_root": "/var/lib/kiber-analyst",
+            "apparmor_profile": "kiber-analyst-document-sandbox"
+          }
+          EOF
+          sudo install -o root -g kiber-worker -m 0640 \
+            "$RUNNER_TEMP/document-sandbox.json" \
+            /etc/kiber-analyst/document-sandbox.json
+          sudo install -o root -g root -m 0644 \
+            deploy/apparmor/kiber-analyst-document-sandbox \
+            /etc/apparmor.d/kiber-analyst-document-sandbox
+          sudo install -o root -g root -m 0644 \
+            deploy/systemd/kiber-analyst-document-sandbox.service \
+            /etc/systemd/system/kiber-analyst-document-sandbox.service
+          sudo install -o root -g root -m 0644 \
+            deploy/systemd/kiber-analyst-document-sandbox.socket \
+            /etc/systemd/system/kiber-analyst-document-sandbox.socket
+          sudo systemctl daemon-reload
+          sudo systemd-analyze verify \
+            /etc/systemd/system/kiber-analyst-document-sandbox.service \
+            /etc/systemd/system/kiber-analyst-document-sandbox.socket
+          test "$(sudo systemctl show --property=ActiveState --value kiber-analyst-document-sandbox.service)" = inactive
+          test "$(sudo systemctl show --property=ActiveState --value kiber-analyst-document-sandbox.socket)" = inactive
+      - name: Exercise socket activation and real AppArmor enforce request
+        run: |
+          pytest_python="$(python -c 'import sys; print(sys.executable)')"
+          sudo env KIBER_DOCUMENT_SANDBOX_DISPOSABLE=1 \
+            "$pytest_python" -m pytest -q tests/test_document_sandbox_enforce.py
+
   test:
     runs-on: ubuntu-latest
     container:
