@@ -621,7 +621,7 @@ def test_main_logs_only_allowlisted_config_diagnostic(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     def fail_config() -> object:
-        error = service._ConfigValidationError("SANDBOX_CONFIG_CODE_TREE_UNSAFE")
+        error = service._ConfigValidationError("SANDBOX_CONFIG_SITE_DIR_PATH_UNSAFE")
         error.args = ("private path /opt/private/code",)
         raise error
 
@@ -631,7 +631,7 @@ def test_main_logs_only_allowlisted_config_diagnostic(
     assert service.main() == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == "SANDBOX_CONFIG_CODE_TREE_UNSAFE\n"
+    assert captured.err == "SANDBOX_CONFIG_SITE_DIR_PATH_UNSAFE\n"
     assert "/opt/private" not in captured.err
 
 

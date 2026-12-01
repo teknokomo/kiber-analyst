@@ -54,7 +54,9 @@ _CONFIG_DIAGNOSTIC_CODES = {
     "SANDBOX_CONFIG_DIRECTORY_UNAVAILABLE", "SANDBOX_CONFIG_DIRECTORY_UNSAFE",
     "SANDBOX_CONFIG_WORKER_PATH_INVALID", "SANDBOX_CONFIG_CODE_PATH_UNSAFE",
     "SANDBOX_CONFIG_FIXED_RUNTIME_INVALID", "SANDBOX_CONFIG_CODE_TREE_UNSAFE",
-    "SANDBOX_CONFIG_UID_MISMATCH",
+    "SANDBOX_CONFIG_UID_MISMATCH", "SANDBOX_CONFIG_WORKER_EXECUTABLE_PATH_UNSAFE",
+    "SANDBOX_CONFIG_PYTHON_EXECUTABLE_PATH_UNSAFE",
+    "SANDBOX_CONFIG_WORKER_SCRIPT_PATH_UNSAFE", "SANDBOX_CONFIG_SITE_DIR_PATH_UNSAFE",
 }
 _STARTUP_DIAGNOSTIC_CODES = _CONFIG_DIAGNOSTIC_CODES | {
     "SANDBOX_CONFIG_INVALID", "SANDBOX_SERVICE_IDENTITY_CHECK_FAILED",
@@ -186,7 +188,13 @@ def _read_config(path: Path = CONFIG_PATH) -> SandboxConfig:
         raise _ConfigValidationError("SANDBOX_CONFIG_WORKER_PATH_INVALID")
     for key in ("worker_executable", "python_executable", "worker_script", "site_dir"):
         if not _root_owned_immutable_path(paths[key]):
-            raise _ConfigValidationError("SANDBOX_CONFIG_CODE_PATH_UNSAFE")
+            diagnostic = {
+                "worker_executable": "SANDBOX_CONFIG_WORKER_EXECUTABLE_PATH_UNSAFE",
+                "python_executable": "SANDBOX_CONFIG_PYTHON_EXECUTABLE_PATH_UNSAFE",
+                "worker_script": "SANDBOX_CONFIG_WORKER_SCRIPT_PATH_UNSAFE",
+                "site_dir": "SANDBOX_CONFIG_SITE_DIR_PATH_UNSAFE",
+            }[key]
+            raise _ConfigValidationError(diagnostic)
     if (paths["python_executable"] != Path("/usr/bin/python3.12")
             or paths["worker_executable"] != paths["python_executable"]):
         raise _ConfigValidationError("SANDBOX_CONFIG_FIXED_RUNTIME_INVALID")
