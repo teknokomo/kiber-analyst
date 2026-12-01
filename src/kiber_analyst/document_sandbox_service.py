@@ -43,6 +43,11 @@ _SAFE_CODES = {
     "EXTRACTION_FAILED", "SANDBOX_PROBE_FAILED", "UNSUPPORTED_FORMAT",
     "INVALID_FILE_LIMIT", "EXTRACTION_ARTIFACT_INVALID",
 }
+_STARTUP_DIAGNOSTIC_CODES = {
+    "SANDBOX_CONFIG_INVALID", "SANDBOX_SERVICE_IDENTITY_CHECK_FAILED",
+    "SANDBOX_SERVICE_IDENTITY_DENIED", "SANDBOX_SOCKET_ACTIVATION_INVALID",
+    "SANDBOX_SOCKET_INVALID", "SANDBOX_STARTUP_CHECK_FAILED", "SANDBOX_PROBE_FAILED",
+}
 _FORMATS = {".txt", ".md", ".markdown", ".pdf", ".docx"}
 
 
@@ -63,6 +68,17 @@ class SandboxConfig:
 def _safe_response(code: str) -> bytes:
     safe_code = code if code in _SAFE_CODES else "SANDBOX_UNAVAILABLE"
     return json.dumps({"ok": False, "code": safe_code}, separators=(",", ":")).encode()
+
+
+def _startup_failure(code: str) -> int:
+    """Log only a fixed startup code; never emit paths or exception details."""
+    safe_code = code if code in _STARTUP_DIAGNOSTIC_CODES else "SANDBOX_STARTUP_CHECK_FAILED"
+    try:
+        sys.stderr.write(safe_code + "\n")
+        sys.stderr.flush()
+    except OSError:
+        pass
+    return 1
 
 
 def _close_fds(descriptors: list[int]) -> None:
@@ -709,26 +725,34 @@ def main() -> int:
         return 2
     try:
         config = _read_config()
+    except Exception:
+        return _startup_failure("SANDBOX_CONFIG_INVALID")
+    try:
         if not _service_allowed(config):
-            return 1
-        if (os.environ.get("LISTEN_PID") != str(os.getpid())
-                or os.environ.get("LISTEN_FDS") != "1"):
-            return 1
+            return _startup_failure("SANDBOX_SERVICE_IDENTITY_DENIED")
+    except Exception:
+        return _startup_failure("SANDBOX_SERVICE_IDENTITY_CHECK_FAILED")
+    if (os.environ.get("LISTEN_PID") != str(os.getpid())
+            or os.environ.get("LISTEN_FDS") != "1"):
+        return _startup_failure("SANDBOX_SOCKET_ACTIVATION_INVALID")
+    try:
         listener = socket.socket(fileno=3)
         if (listener.family != socket.AF_UNIX
                 or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_SEQPACKET
                 or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
-            return 1
+            return _startup_failure("SANDBOX_SOCKET_INVALID")
     except Exception:
-        return 1
+        return _startup_failure("SANDBOX_SOCKET_INVALID")
     os.environ.clear()
     os.environ.update({"HOME": "/nonexistent", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
                        "PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"})
     try:
         _startup_self_test(config)
-    except Exception:
-        sys.stderr.write("SANDBOX_STARTUP_CHECK_FAILED\n")
-        return 1
+    except Exception as exc:
+        code = str(exc)
+        if code not in {"SANDBOX_STARTUP_CHECK_FAILED", "SANDBOX_PROBE_FAILED"}:
+            code = "SANDBOX_STARTUP_CHECK_FAILED"
+        return _startup_failure(code)
     slots = threading.BoundedSemaphore(MAX_ACTIVE_PARSERS)
     while True:
         try:

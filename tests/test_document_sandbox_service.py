@@ -335,7 +335,10 @@ def test_service_detects_source_mutation_during_bounded_hash(
 
     monkeypatch.setattr(service.os, "pread", mutate_after_first_chunk)
     try:
-        with pytest.raises(ValueError, match="SOURCE_CHANGED"):
+        # Some disposable filesystems have coarse timestamp resolution, so a
+        # concurrent mutation can be detected by the final digest comparison
+        # instead of the fstat snapshot check.
+        with pytest.raises(ValueError, match="SOURCE_CHANGED|HASH_MISMATCH"):
             service._validate_request(json.dumps(request).encode(), [read_fd], config)
         assert changed is True
     finally:
@@ -558,6 +561,59 @@ def test_startup_self_test_fails_closed_if_any_restriction_is_missing(
     with pytest.raises(RuntimeError, match="SANDBOX_PROBE_FAILED"):
         service._startup_self_test(config)
     assert list(runtime_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("startup_error", "expected_log"),
+    [
+        ("SANDBOX_PROBE_FAILED", "SANDBOX_PROBE_FAILED"),
+        ("sensitive /private/path", "SANDBOX_STARTUP_CHECK_FAILED"),
+    ],
+)
+def test_main_logs_only_fixed_startup_diagnostic_codes(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    startup_error: str, expected_log: str,
+) -> None:
+    class Listener:
+        family = socket.AF_UNIX
+
+        @staticmethod
+        def getsockopt(_level: int, option: int) -> int:
+            return socket.SOCK_SEQPACKET if option == socket.SO_TYPE else 1
+
+    def fail_startup(_config: object) -> None:
+        raise RuntimeError(startup_error)
+
+    monkeypatch.setattr(service.sys, "argv", ["document_sandbox_service.py"])
+    monkeypatch.setattr(service, "_read_config", lambda: object())
+    monkeypatch.setattr(service, "_service_allowed", lambda _config: True)
+    monkeypatch.setattr(service.socket, "socket", lambda **_kwargs: Listener())
+    monkeypatch.setattr(service, "_startup_self_test", fail_startup)
+    monkeypatch.setattr(
+        service.os, "environ",
+        {"LISTEN_PID": str(os.getpid()), "LISTEN_FDS": "1"},
+    )
+
+    assert service.main() == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == expected_log + "\n"
+    assert "/private/path" not in captured.err
+
+
+def test_main_does_not_log_config_exception_details(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fail_config() -> object:
+        raise ValueError("sensitive /private/config")
+
+    monkeypatch.setattr(service.sys, "argv", ["document_sandbox_service.py"])
+    monkeypatch.setattr(service, "_read_config", fail_config)
+
+    assert service.main() == 1
+    captured = capsys.readouterr()
+    assert captured.err == "SANDBOX_CONFIG_INVALID\n"
+    assert "/private/config" not in captured.err
 
 
 @pytest.mark.skipif(

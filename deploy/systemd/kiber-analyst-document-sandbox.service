@@ -9,6 +9,7 @@ User=kiber-worker
 Group=kiber-worker
 UMask=0077
 ExecStart=/usr/bin/python3.12 -I -S /opt/kiber-analyst/.venv/lib/python3.12/site-packages/kiber_analyst/document_sandbox_service.py
+StandardError=journal
 AppArmorProfile=kiber-analyst-document-sandbox
 Restart=on-failure
 RestartSec=2

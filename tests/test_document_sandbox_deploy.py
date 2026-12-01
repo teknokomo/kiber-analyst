@@ -18,6 +18,7 @@ def test_systemd_socket_and_service_scope_permission_to_one_worker_unit() -> Non
     assert "SocketGroup=kiber-document-sandbox-client" in socket_unit
     assert "SocketMode=0660" in socket_unit
     assert "User=kiber-worker" in service_unit
+    assert "StandardError=journal" in service_unit
     assert "AppArmorProfile=kiber-analyst-document-sandbox" in service_unit
     assert "RestrictNamespaces=user pid net" in service_unit
     assert "RestrictAddressFamilies=AF_UNIX" in service_unit
