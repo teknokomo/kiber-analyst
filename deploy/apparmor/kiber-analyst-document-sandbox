@@ -77,8 +77,10 @@ profile kiber-analyst-document-sandbox flags=(attach_disconnected,mediate_delete
   owner @{KIBER_DATA}/document-store/** r,
   owner @{KIBER_DATA}/document-work/ rw,
   owner @{KIBER_DATA}/document-work/**/ rw,
-  owner @{KIBER_DATA}/document-work/** rwk,
+  owner @{KIBER_DATA}/document-work/** rwkl,
 
-  unix (accept, receive, send) type=seqpacket,
+  # The service inspects the activated listener and SO_PEERCRED, then sets a
+  # bounded socket timeout on each accepted peer.
+  unix (accept, receive, send, getopt, setopt) type=seqpacket,
   signal (send, receive) peer=kiber-analyst-document-sandbox,
 }

@@ -134,9 +134,16 @@ Staged uploads сохраняются для идемпотентного пов
 `/usr/bin/unshare`. Worker unit получает выделенную supplementary group для
 root-owned Unix `SOCK_SEQPACKET` socket. Группу не добавляйте в `/etc/group` для
 учётной записи worker: добавьте её только в worker systemd unit. Service
-дополнительно проверяет `SO_PEERCRED`, cgroup и `/proc/<pid>/exe` по
-root-owned конфигурации. Прямой запуск service-кода, запрос от другого
-процесса с тем же UID и соединение вне worker unit завершаются отказом.
+дополнительно проверяет `SO_PEERCRED`, cgroup, executable и время старта
+процесса по root-owned конфигурации. Эти признаки сужают круг допущенных
+вызывающих процессов, но не являются уникальной идентичностью процесса: другой
+процесс с тем же UID, executable и разрешённой cgroup может пройти проверку.
+Дескриптор socket также можно передать другому процессу. Эти пути отдельно не
+проверялись, и подтверждённого доступа к чужим данным не обнаружено. Граница
+доверия предполагает, что worker unit остаётся доверенным; недоверенный документ
+всё равно разбирается только внутри отдельного parser sandbox. Тесты проверяют
+отказ same-UID процесса с отличающейся cgroup либо executable и отказ прямого
+запуска service-кода с поддельным activation environment.
 
 Установите [`kiber-analyst-document-sandbox.socket`](../../deploy/systemd/kiber-analyst-document-sandbox.socket),
 [`kiber-analyst-document-sandbox.service`](../../deploy/systemd/kiber-analyst-document-sandbox.service),
@@ -211,21 +218,50 @@ LSM и systemd на конкретном сервере.
 1. Сохраните текущие worker unit/drop-in, AppArmor policy и значения sysctl;
    этот PR сам не меняет sysctl.
 2. Установите пакет, root-owned JSON config, AppArmor profile и systemd units.
-   Проверьте синтаксис профиля через `apparmor_parser --skip-kernel-load`, затем
-   загрузите только этот профиль штатным AppArmor parser. Выполните
-   `systemd-analyze verify` для обоих units до их включения.
-3. Включите выделенную group только в worker unit drop-in, затем активируйте
-   sandbox socket. При первом запросе service запускает фиксированный startup
-   self-test под назначенным UID и AppArmor profile: проверяет user/PID/network
-   namespaces, seccomp, Landlock, запрет сети и чтения `/etc/passwd` и своего
-   config-файла, который AppArmor разрешает service читать, запрет собственного
+   Выполните `apparmor_parser --skip-kernel-load` только для проверки синтаксиса
+   и `systemd-analyze verify` для обоих units. Пока не включайте socket и не
+   запускайте parser на целевом сервере.
+3. Перед целевым развёртыванием проверьте полную цепочку на disposable Ubuntu
+   VM с установленными candidate units и runtime. Остановите эти тестовые
+   units и убедитесь, что они не обслуживают работу. Из корня checkout
+   выполните:
+
+   ```bash
+   sudo env KIBER_DOCUMENT_SANDBOX_DISPOSABLE=1 \
+     /opt/kiber-analyst/.venv/bin/python -m pytest -q \
+     /opt/kiber-analyst/tests/test_document_sandbox_enforce.py
+   ```
+
+   Тест требует явного маркера, root, systemd PID 1 и остановленные units. Он
+   сверяет установленные units, профиль и три файла кода с checkout, загружает
+   этот профиль через `apparmor_parser --replace` и проверяет режим `enforce`,
+   затем активирует socket и отправляет запрос,
+   который root caller обязан получить как `SANDBOX_CALLER_DENIED`. Service
+   принимает соединения только после startup self-test: он запускает
+   синтетический TXT через установленный parser под этим AppArmor профилем и
+   проверяет публикацию артефакта через hard link. Ответ вместе с активным
+   service, ожидаемой UID и `enforce` label подтверждает цепочку socket
+   activation → startup self-test → извлечение → публикация на проверенных
+   установленных файлах. Тест останавливает только units, которые сам
+   активировал. В обычном CI этот тест пропускается; проверка синтаксиса policy
+   не заменяет enforce acceptance. В текущем локальном окружении профиль нельзя
+   загрузить или проверить в `enforce`, поэтому этот acceptance остаётся
+   обязательным на disposable Ubuntu VM до установки на целевой сервер. Тест
+   оставляет candidate profile загруженным на этой VM; после проверки удалите
+   disposable VM либо выполните шаг 5, чтобы выгрузить только этот профиль.
+4. Только после успешного disposable acceptance на целевом сервере загрузите
+   этот профиль штатным AppArmor parser. Включите выделенную group только в
+   worker unit drop-in, активируйте sandbox socket и проверьте socket
+   owner/group/mode и `systemctl status`/journal. При первом запросе service
+   запускает фиксированный startup self-test под назначенным UID и AppArmor
+   profile: проверяет user/PID/network namespaces, seccomp, Landlock, запрет
+   сети и чтения `/etc/passwd` и своего config-файла, запрет собственного
    `SIGTERM` и изменения режима временного файла, затем извлекает синтетический
-   TXT. Service не принимает рабочие запросы, если любой пункт
-   не прошёл. Проверьте socket owner/group/mode, `systemctl status`/journal
-   sandbox service и выполните синтетический TXT dry-run через обычный worker
-   unit. Это подтверждает путь под целевым worker UID, но не проверяет сигнал
+   TXT. Service не принимает рабочие запросы, если любой пункт не прошёл.
+   После этого выполните синтетический TXT dry-run через обычный worker unit.
+   Это подтверждает путь под целевым worker UID, но не проверяет сигнал
    произвольному соседнему сервису отдельным действием.
-4. При откате сначала остановите document imports и socket unit; дождитесь
+5. При откате сначала остановите document imports и socket unit; дождитесь
    отсутствия активных parser children. Удалите только worker drop-in и новые
    sandbox units, перезагрузите systemd и выгрузите только профиль
    `kiber-analyst-document-sandbox`. Восстановите сохранённые unit/config

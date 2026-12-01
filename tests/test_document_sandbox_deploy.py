@@ -40,6 +40,8 @@ def test_apparmor_exception_is_scoped_to_dedicated_service_profile() -> None:
     assert "/usr/lib/@{multiarch}/** mr" in profile
     assert "/lib/@{multiarch}/** mr" in profile
     assert "@{KIBER_SITE}/** mr" in profile
+    assert "owner @{KIBER_DATA}/document-work/** rwkl," in profile
+    assert "unix (accept, receive, send, getopt, setopt) type=seqpacket," in profile
     assert "/bin/sh" not in profile and "/bin/bash" not in profile
 
     parser = shutil.which("apparmor_parser")

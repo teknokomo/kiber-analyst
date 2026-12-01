@@ -275,22 +275,33 @@ def _validate_path(path_value: Any, root: Path, *, must_exist: bool) -> Path:
     return resolved
 
 
-def _hash_descriptor(descriptor: int) -> tuple[str, os.stat_result]:
+def _stat_snapshot(info: os.stat_result) -> tuple[int, int, int, int, int, int, int, int, int]:
+    return (
+        info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid, info.st_nlink,
+        info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    )
+
+
+def _hash_descriptor(
+    descriptor: int, *, max_bytes: int,
+) -> tuple[str, os.stat_result]:
     import hashlib
 
     before = os.fstat(descriptor)
+    if before.st_size > max_bytes:
+        raise ValueError("FILE_TOO_LARGE")
     digest = hashlib.sha256()
     offset = 0
-    while True:
-        chunk = os.pread(descriptor, 64 * 1024, offset)
+    while offset <= max_bytes:
+        chunk = os.pread(descriptor, min(64 * 1024, max_bytes + 1 - offset), offset)
         if not chunk:
             break
         digest.update(chunk)
         offset += len(chunk)
+        if offset > max_bytes:
+            raise ValueError("FILE_TOO_LARGE")
     after = os.fstat(descriptor)
-    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
-    ) or offset != after.st_size:
+    if _stat_snapshot(before) != _stat_snapshot(after) or offset != after.st_size:
         raise ValueError("SOURCE_CHANGED")
     return digest.hexdigest(), after
 
@@ -301,9 +312,12 @@ def _validate_request(
     if len(raw) > MAX_REQUEST_BYTES:
         raise ValueError("SANDBOX_REQUEST_INVALID")
     request = json.loads(raw)
-    if not isinstance(request, dict) or request.get("mode") not in {"extract", "probe"}:
+    if not isinstance(request, dict):
         raise ValueError("SANDBOX_REQUEST_INVALID")
-    if request["mode"] == "probe":
+    mode = request.get("mode")
+    if not isinstance(mode, str) or mode not in {"extract", "probe"}:
+        raise ValueError("SANDBOX_REQUEST_INVALID")
+    if mode == "probe":
         if set(request) != {"mode"} or fds:
             raise ValueError("SANDBOX_REQUEST_INVALID")
         return request, None
@@ -343,18 +357,28 @@ def _validate_request(
         raise ValueError("UNSAFE_FILE")
     if (source_info.st_dev, source_info.st_ino) != (opened.st_dev, opened.st_ino):
         raise ValueError("UNSAFE_FILE")
-    actual_sha, opened = _hash_descriptor(descriptor)
+
+    limit = request["max_file_bytes"]
+    if type(limit) is not int or not 1 <= limit <= MAX_DOCUMENT_BYTES:
+        raise ValueError("INVALID_FILE_LIMIT")
+    if opened.st_size > limit:
+        raise ValueError("FILE_TOO_LARGE")
+    expected_size = request["expected_size_bytes"]
+    if type(expected_size) is not int or expected_size < 0:
+        raise ValueError("SANDBOX_REQUEST_INVALID")
+    if expected_size != opened.st_size:
+        raise ValueError("SIZE_MISMATCH")
     expected_sha = request["expected_sha256"]
     if (not isinstance(expected_sha, str) or len(expected_sha) != 64
             or any(char not in "0123456789abcdef" for char in expected_sha)):
         raise ValueError("SANDBOX_REQUEST_INVALID")
-    if type(request["expected_size_bytes"]) is not int or request["expected_size_bytes"] != opened.st_size:
-        raise ValueError("SIZE_MISMATCH")
+    if _stat_snapshot(source_info) != _stat_snapshot(opened):
+        raise ValueError("SOURCE_CHANGED")
+    actual_sha, hashed = _hash_descriptor(descriptor, max_bytes=limit)
+    if _stat_snapshot(opened) != _stat_snapshot(hashed):
+        raise ValueError("SOURCE_CHANGED")
     if actual_sha != expected_sha:
         raise ValueError("HASH_MISMATCH")
-    limit = request["max_file_bytes"]
-    if type(limit) is not int or not 1 <= limit <= MAX_DOCUMENT_BYTES or opened.st_size > limit:
-        raise ValueError("FILE_TOO_LARGE")
     if output.exists() or output.is_symlink():
         raise ValueError("OUTPUT_EXISTS")
     os.lseek(descriptor, 0, os.SEEK_SET)
@@ -650,7 +674,7 @@ def serve_connection(connection: socket.socket, config: SandboxConfig) -> None:
         else:
             response = _run_parser(request, source_fd, config)
         connection.send(response)
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         code = str(exc)
         if code not in _SAFE_CODES:
             code = "SANDBOX_REQUEST_INVALID"

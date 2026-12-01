@@ -275,6 +275,108 @@ def test_service_rejects_writable_and_hash_mismatched_descriptors(tmp_path: Path
         os.close(alias_fd)
 
 
+def test_service_rejects_oversize_before_hashing_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    root = tmp_path / "data"
+    config = _config(root)
+    source = root / "document-uploads" / "oversize.txt"
+    source.write_bytes(b"five!")
+    source.chmod(0o600)
+    output_dir = root / "document-work" / "job"
+    output_dir.mkdir(mode=0o700)
+    output = output_dir / "out.jsonl"
+    read_fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC)
+    request = _request(source, output, hashlib.sha256(b"five!").hexdigest(), 5)
+    request["max_file_bytes"] = 4
+
+    def hashing_is_a_bug(*_args, **_kwargs):
+        raise AssertionError("oversized input must be rejected before reading bytes")
+
+    monkeypatch.setattr(service, "_hash_descriptor", hashing_is_a_bug)
+    try:
+        with pytest.raises(ValueError, match="FILE_TOO_LARGE"):
+            service._validate_request(json.dumps(request).encode(), [read_fd], config)
+    finally:
+        os.close(read_fd)
+
+
+def test_service_detects_source_mutation_during_bounded_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    root = tmp_path / "data"
+    config = _config(root)
+    source = root / "document-uploads" / "changing.txt"
+    original = b"a" * (128 * 1024)
+    source.write_bytes(original)
+    source.chmod(0o600)
+    output_dir = root / "document-work" / "job"
+    output_dir.mkdir(mode=0o700)
+    output = output_dir / "out.jsonl"
+    read_fd = os.open(source, os.O_RDONLY | os.O_CLOEXEC)
+    write_fd = os.open(source, os.O_WRONLY | os.O_CLOEXEC)
+    request = _request(source, output, hashlib.sha256(original).hexdigest(), len(original))
+    request["max_file_bytes"] = len(original)
+    original_pread = os.pread
+    changed = False
+
+    def mutate_after_first_chunk(descriptor: int, count: int, offset: int) -> bytes:
+        nonlocal changed
+        chunk = original_pread(descriptor, count, offset)
+        if descriptor == read_fd and offset == 0 and not changed:
+            changed = True
+            os.pwrite(write_fd, b"z", len(original) - 1)
+            os.fsync(write_fd)
+        return chunk
+
+    monkeypatch.setattr(service.os, "pread", mutate_after_first_chunk)
+    try:
+        with pytest.raises(ValueError, match="SOURCE_CHANGED"):
+            service._validate_request(json.dumps(request).encode(), [read_fd], config)
+        assert changed is True
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+@pytest.mark.parametrize("mode", [[], {}])
+def test_unhashable_json_mode_returns_safe_response_and_closes_received_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: object,
+) -> None:
+    config = _config(tmp_path / "data")
+    server_connection, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    received: list[int] = []
+    close_fds = service._close_fds
+
+    def track_close(descriptors: list[int]) -> None:
+        received.extend(descriptors)
+        close_fds(descriptors)
+
+    monkeypatch.setattr(service, "_close_fds", track_close)
+    read_fd, write_fd = os.pipe()
+    thread = threading.Thread(target=service.serve_connection, args=(server_connection, config))
+    thread.start()
+    client.sendmsg(
+        [json.dumps({"mode": mode}).encode()],
+        [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [read_fd]).tobytes())],
+    )
+    response = json.loads(client.recv(1024))
+    client.close()
+    thread.join(timeout=5)
+    os.close(read_fd)
+    os.close(write_fd)
+
+    assert not thread.is_alive()
+    assert response == {"ok": False, "code": "SANDBOX_REQUEST_INVALID"}
+    assert len(received) == 1
+    with pytest.raises(OSError):
+        os.fstat(received[0])
+
+
 def test_truncated_rights_packet_closes_received_descriptors() -> None:
     read_fd, write_fd = os.pipe()
     rights = array.array("i", [read_fd]).tobytes()
