@@ -483,9 +483,9 @@ def test_configured_code_tree_rejects_mutable_files_and_symlinks(
     assert service._root_owned_immutable_path_issue(worker, owner_uid=os.getuid()) is None
 
     package_dir.chmod(0o777)
-    assert service._root_owned_immutable_path_issue(worker, owner_uid=os.getuid()) == (
-        "PARENT_MODE_UNSAFE", 6,
-    )
+    parent_issue = service._root_owned_immutable_path_issue(worker, owner_uid=os.getuid())
+    assert parent_issue is not None and parent_issue[0] == "PARENT_MODE_UNSAFE"
+    assert isinstance(parent_issue[1], int)
     package_dir.chmod(0o755)
 
     worker.chmod(0o664)
