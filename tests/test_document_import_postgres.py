@@ -28,6 +28,7 @@ pytestmark = [
         reason="set KIBER_ANALYST_MIGRATION_TEST_ADMIN_DSN for disposable PostgreSQL",
     ),
     pytest.mark.usefixtures("loopback_postgres_driver"),
+    pytest.mark.usefixtures("synthetic_document_parser"),
 ]
 
 

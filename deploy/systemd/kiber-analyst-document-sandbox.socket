@@ -1,0 +1,13 @@
+[Unit]
+Description=Kiber-analyst fixed document sandbox socket
+
+[Socket]
+ListenSequentialPacket=/run/kiber-analyst-document-sandbox.sock
+SocketUser=root
+SocketGroup=kiber-document-sandbox-client
+SocketMode=0660
+RemoveOnStop=yes
+Service=kiber-analyst-document-sandbox.service
+
+[Install]
+WantedBy=sockets.target

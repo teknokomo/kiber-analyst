@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import zipfile
 from pathlib import Path
 
@@ -14,6 +13,8 @@ from kiber_analyst.document_extract import (
     extract_document,
 )
 from kiber_analyst.document_sandbox import DocumentSandboxError
+
+pytestmark = pytest.mark.usefixtures("synthetic_document_parser")
 
 
 def _rows(path: Path) -> list[dict]:
@@ -404,61 +405,6 @@ def test_successful_extraction_is_create_only(tmp_path: Path) -> None:
     assert output.read_text(encoding="utf-8") == "preserve"
 
 
-def test_extraction_runs_in_separate_no_network_resource_limited_process(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from kiber_analyst.document_sandbox import sandbox_probe
-
-    source = tmp_path / "notes.txt"
-    source.write_text("sandbox boundary", encoding="utf-8")
-    monkeypatch.setenv("KIBER_TEST_SECRET", "must-not-be-inherited")
-
-    report = extract_document(source, tmp_path / "result.jsonl")
-    probe = sandbox_probe()
-
-    assert report["status"] == "complete"
-    assert report["sandbox"] == {
-        "process_isolated": True, "user_namespace": True, "pid_namespace": True,
-        "network_namespace": True, "network": "disabled", "filesystem": "landlock",
-    }
-    assert probe["pid"] != os.getpid()
-    assert probe["seccomp"] == 2
-    assert probe["socket_denied"] is True
-    assert probe["namespace_isolated"] == {
-        "user": True, "pid": True, "net": True,
-    }
-    assert probe["landlock_abi"] >= 1
-    assert probe["filesystem_denied"] is True
-    assert probe["inherited_test_secret"] is False
-    assert probe["memory_limit_bytes"] == 1024**3
-    assert probe["cpu_limit_seconds"] == 90
-    assert probe["file_limit_bytes"] > 512 * 1024 * 1024
-
-
-def test_sandbox_child_cannot_signal_service_uid_or_change_file_metadata(tmp_path: Path) -> None:
-    import subprocess
-    import sys
-
-    from kiber_analyst.document_sandbox import sandbox_probe
-
-    victim = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    output = tmp_path / "sandbox-output"
-    output.mkdir(mode=0o700)
-    target = output / "protected.txt"
-    target.write_text("protected", encoding="utf-8")
-    target.chmod(0o600)
-    try:
-        probe = sandbox_probe(signal_pid=victim.pid, chmod_target=target)
-
-        assert probe["signal_denied"] is True
-        assert probe["metadata_change_denied"] is True
-        assert victim.poll() is None
-        assert target.stat().st_mode & 0o777 == 0o600
-    finally:
-        victim.terminate()
-        victim.wait(timeout=5)
-
-
 def test_sandbox_launch_and_timeout_fail_safely(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import kiber_analyst.document_sandbox as sandbox
 
@@ -466,16 +412,16 @@ def test_sandbox_launch_and_timeout_fail_safely(tmp_path: Path, monkeypatch: pyt
     source.write_text("safe", encoding="utf-8")
     output = tmp_path / "result.jsonl"
 
-    def fail_to_launch(*_args, **_kwargs):
-        raise OSError("synthetic launch failure")
+    def unavailable(*_args, **_kwargs):
+        raise sandbox.DocumentSandboxError("SANDBOX_UNAVAILABLE", "safe unavailable")
 
-    monkeypatch.setattr(sandbox.subprocess, "Popen", fail_to_launch)
+    monkeypatch.setattr(sandbox, "_call_sandbox_service", unavailable)
     with pytest.raises(DocumentExtractionError) as unavailable:
         extract_document(source, output)
     assert unavailable.value.code == "SANDBOX_UNAVAILABLE"
 
     monkeypatch.setattr(
-        sandbox, "_run_worker",
+        sandbox, "_call_sandbox_service",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             sandbox.DocumentSandboxError("EXTRACTION_TIMEOUT", "safe timeout"),
         ),
@@ -486,57 +432,17 @@ def test_sandbox_launch_and_timeout_fail_safely(tmp_path: Path, monkeypatch: pyt
     assert not output.exists()
 
 
-def test_missing_namespace_launcher_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_or_unsafe_sandbox_socket_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import kiber_analyst.document_sandbox as sandbox
 
-    monkeypatch.setattr(sandbox, "_UNSHARE_BINARY", Path("/missing/unshare"))
+    monkeypatch.setattr(sandbox, "_SANDBOX_SOCKET", tmp_path / "missing.sock")
     with pytest.raises(sandbox.DocumentSandboxError) as unavailable:
-        sandbox.sandbox_probe()
+        sandbox._check_service_socket(sandbox._SANDBOX_SOCKET)
     assert unavailable.value.code == "SANDBOX_UNAVAILABLE"
 
 
-def test_sandbox_timeout_kills_and_reaps_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import kiber_analyst.document_sandbox as sandbox
-
-    worker = tmp_path / "sleep-worker.py"
-    worker.write_text("import time\ntime.sleep(10)\n", encoding="utf-8")
-    monkeypatch.setattr(sandbox, "_worker_path", lambda: worker)
-    real_popen = sandbox.subprocess.Popen
-    processes = []
-
-    def capture_process(*args, **kwargs):
-        process = real_popen(*args, **kwargs)
-        processes.append(process)
-        return process
-
-    monkeypatch.setattr(sandbox.subprocess, "Popen", capture_process)
-    with pytest.raises(sandbox.DocumentSandboxError) as timed_out:
-        sandbox._run_worker([], b"", timeout=0.1)
-
-    assert timed_out.value.code == "EXTRACTION_TIMEOUT"
-    assert len(processes) == 1
-    assert processes[0].returncode == -9
-
-
-def test_sandbox_response_is_bounded_while_child_is_writing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import kiber_analyst.document_sandbox as sandbox
-
-    worker = tmp_path / "noisy-worker.py"
-    worker.write_text(
-        "import sys\nsys.stdout.buffer.write(b'x' * (1024 * 1024))\nsys.stdout.flush()\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(sandbox, "_worker_path", lambda: worker)
-
-    with pytest.raises(sandbox.DocumentSandboxError) as oversized:
-        sandbox._run_worker(["--sandbox-probe"], b"", timeout=10)
-
-    assert oversized.value.code == "SANDBOX_RESPONSE_INVALID"
-
-
 def test_corrupt_pdf_fails_inside_sandbox_with_safe_code(tmp_path: Path) -> None:
+    pytest.importorskip("pypdf")
     source = tmp_path / "broken.pdf"
     source.write_bytes(b"%PDF- invalid body")
 

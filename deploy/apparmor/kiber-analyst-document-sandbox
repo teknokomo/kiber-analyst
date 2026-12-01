@@ -1,0 +1,102 @@
+# Replace only the neutral paths below for the local installation, then load
+# this profile before enabling the systemd service. Do not add this permission
+# to an unconfined interpreter or to /usr/bin/unshare globally.
+#include <tunables/global>
+
+@{KIBER_ROOT}=/opt/kiber-analyst
+@{KIBER_SITE}=@{KIBER_ROOT}/.venv/lib/python3.12/site-packages
+@{KIBER_DATA}=/var/lib/kiber-analyst
+
+profile kiber-analyst-document-sandbox flags=(attach_disconnected,mediate_deleted) {
+  # AppArmor 4's userns rule scopes the Ubuntu unprivileged-userns exception to
+  # this service profile. The parser still installs its own seccomp and
+  # Landlock filters before opening the untrusted document.
+  userns,
+  # util-linux needs SYS_ADMIN inside the new user namespace to create the
+  # nested PID/network namespaces. The unit starts as an unprivileged user,
+  # sets no ambient capabilities and forbids privilege gain; its bounding set
+  # contains only this capability so it can be acquired inside the new userns.
+  capability sys_admin,
+
+  /usr/bin/unshare ix,
+  /usr/bin/python3.12 ix,
+  /opt/ r,
+  @{KIBER_ROOT}/ r,
+  @{KIBER_ROOT}/.venv/ r,
+  @{KIBER_ROOT}/.venv/lib/ r,
+  @{KIBER_ROOT}/.venv/lib/python3.12/ r,
+  @{KIBER_SITE}/ r,
+  @{KIBER_SITE}/** r,
+  # Native parser dependencies (for example lxml) need read-only executable
+  # mappings. The complete import tree is root-owned and immutable at startup.
+  @{KIBER_SITE}/** mr,
+  /usr/ r,
+  /usr/lib/ r,
+  /usr/lib/python3.12/ r,
+  /usr/lib/python3.12/** r,
+  /usr/lib/python3.12/lib-dynload/** mr,
+  /usr/local/ r,
+  /usr/local/lib/ r,
+  /usr/local/lib/python3.12/ r,
+  /usr/local/lib/python3.12/** r,
+  /usr/lib/@{multiarch}/ r,
+  /usr/lib/@{multiarch}/** mr,
+  /lib/ r,
+  /lib/@{multiarch}/ r,
+  /lib/@{multiarch}/** mr,
+  /etc/ r,
+  /etc/kiber-analyst/ r,
+  /etc/ssl/ r,
+  /etc/ssl/openssl.cnf r,
+  /etc/ld.so.cache r,
+  /etc/locale.alias r,
+  /etc/kiber-analyst/document-sandbox.json r,
+  /usr/share/locale/** r,
+  /usr/share/ r,
+  /usr/share/zoneinfo/ r,
+  /usr/share/zoneinfo/** r,
+  /usr/lib/locale/** r,
+  /dev/ r,
+  /dev/null rw,
+  /run/ r,
+  owner /run/kiber-analyst-document-sandbox/ rw,
+  owner /run/kiber-analyst-document-sandbox/**/ rw,
+  owner /run/kiber-analyst-document-sandbox/** rwkl,
+
+  /proc/ r,
+  /proc/self/** r,
+  /proc/thread-self/ r,
+  /proc/self/uid_map rw,
+  /proc/self/gid_map rw,
+  /proc/self/setgroups w,
+  owner /proc/[0-9]*/uid_map rw,
+  owner /proc/[0-9]*/gid_map rw,
+  owner /proc/[0-9]*/setgroups w,
+  /proc/[0-9]*/attr/current r,
+  /proc/[0-9]*/stat r,
+  /proc/[0-9]*/ r,
+  /proc/[0-9]*/cgroup r,
+  /proc/[0-9]*/exe r,
+  # SO_PEERCRED authorization reads peer proc metadata. `read` is only the
+  # procfs read permission; no ptrace attach/trace permission is granted.
+  ptrace (read) peer=unconfined,
+
+  /var/ r,
+  /var/lib/ r,
+  @{KIBER_DATA}/ r,
+  @{KIBER_DATA}/document-uploads/ r,
+  owner @{KIBER_DATA}/document-uploads/** r,
+  @{KIBER_DATA}/document-store/ r,
+  owner @{KIBER_DATA}/document-store/** r,
+  owner @{KIBER_DATA}/document-work/ rw,
+  owner @{KIBER_DATA}/document-work/**/ rw,
+  owner @{KIBER_DATA}/document-work/** rwkl,
+
+  # The service inspects the activated listener and SO_PEERCRED, then sets a
+  # bounded socket timeout on each accepted peer.
+  unix (accept, receive, send, getopt, setopt) type=seqpacket,
+  signal (send, receive) peer=kiber-analyst-document-sandbox,
+  # Permit the service manager's normal stop sequence, and no other signals
+  # from unconfined processes.
+  signal (receive) set=(term, kill, cont) peer=unconfined,
+}
