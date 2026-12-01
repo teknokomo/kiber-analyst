@@ -38,6 +38,38 @@ def _run(*args: str, timeout: int = 15) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _startup_diagnostics() -> str:
+    def output(*args: str) -> str:
+        try:
+            result = _run(*args, timeout=10)
+            return result.stdout if result.returncode == 0 else (
+                f"exit={result.returncode}\n{result.stdout}{result.stderr}"
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"diagnostic command unavailable ({type(exc).__name__})"
+
+    state = output(
+        "systemctl", "show", SERVICE, "--property=ActiveState", "--property=SubState",
+        "--property=MainPID", "--property=Result",
+    )
+    service_log = output(
+        "journalctl", "--boot", "--no-pager", "--unit", SERVICE, "--lines", "60",
+    )
+    kernel_log = output(
+        "journalctl", "--boot", "--no-pager", "--dmesg", "--lines", "300",
+    )
+    denials = [
+        line for line in kernel_log.splitlines()
+        if 'apparmor="DENIED"' in line and PROFILE in line
+    ]
+    denial_log = "\n".join(denials[-40:])
+    return (
+        f"service state:\n{state[-4000:]}\n"
+        f"service journal:\n{service_log[-10000:]}\n"
+        f"AppArmor denials:\n{denial_log}"
+    )
+
+
 def _systemd_value(unit: str, property_name: str) -> str:
     result = _run("systemctl", "show", "--property", property_name, "--value", unit)
     assert result.returncode == 0, "required systemd unit is not installed"
@@ -144,6 +176,7 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
     output_dir = data_root / "document-work" / f"enforce-{acceptance_id}"
     output = output_dir / "segments.jsonl"
     client_script: Path | None = None
+    primary_error: BaseException | None = None
     try:
         worker_unit_state = _run(
             "systemctl", "show", "--property", "LoadState", "--value",
@@ -180,9 +213,41 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         assert connection is not None, "socket activation did not create the service endpoint"
 
         with connection:
-            connection.settimeout(300)
             connection.sendall(b'{"mode":"probe"}')
-            response = json.loads(connection.recv(4096))
+            deadline = time.monotonic() + 300
+            response_bytes: bytes | None = None
+            while response_bytes is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise AssertionError(
+                        "socket-activated service did not finish startup self-test within 300s\n"
+                        + _startup_diagnostics()
+                    )
+                connection.settimeout(min(1, remaining))
+                try:
+                    response_bytes = connection.recv(4096)
+                except TimeoutError:
+                    service_state = _run(
+                        "systemctl", "show", SERVICE,
+                        "--property=ActiveState", "--property=NRestarts", "--value",
+                    )
+                    state_lines = service_state.stdout.splitlines()
+                    if service_state.returncode != 0 or len(state_lines) != 2:
+                        raise AssertionError(
+                            "could not inspect sandbox startup state\n" + _startup_diagnostics()
+                        )
+                    active_state, restart_count = state_lines
+                    if active_state in {"failed", "inactive"} or restart_count != "0":
+                        raise AssertionError(
+                            "sandbox service failed or restarted before answering the probe\n"
+                            + _startup_diagnostics()
+                        )
+            try:
+                response = json.loads(response_bytes)
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise AssertionError(
+                    "sandbox service returned no valid startup response\n" + _startup_diagnostics()
+                ) from exc
         # Root is deliberately not an accepted worker peer. Receiving this
         # response proves the service completed startup checks and reached its
         # accept loop; startup checks include isolated TXT extraction and
@@ -267,6 +332,9 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         assert report.get("artifact_sha256") == hashlib.sha256(artifact).hexdigest()
         assert len(rows) == 1 and rows[0].get("text") == source_bytes.decode()
         assert rows[0].get("content_hash") == hashlib.sha256(source_bytes).hexdigest()
+    except BaseException as exc:
+        primary_error = exc
+        raise
     finally:
         if client_script is not None:
             client_script.unlink(missing_ok=True)
@@ -277,11 +345,35 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
             pass
         source.unlink(missing_ok=True)
         if socket_started:
-            service_stop = _run("systemctl", "stop", SERVICE, timeout=25)
-            socket_stop = _run("systemctl", "stop", SOCKET, timeout=25)
-            assert service_stop.returncode == 0, "systemd could not stop the confined sandbox service"
-            assert socket_stop.returncode == 0, "systemd could not stop the sandbox socket"
-            assert _systemd_value(SERVICE, "MainPID") == "0", (
-                "service process remained after systemd stop"
-            )
-            assert _systemd_value(SOCKET, "ActiveState") == "inactive"
+            cleanup_errors: list[str] = []
+            try:
+                socket_stop = _run("systemctl", "stop", SOCKET, timeout=25)
+                if socket_stop.returncode != 0:
+                    cleanup_errors.append("systemd could not stop the sandbox socket")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                cleanup_errors.append(f"systemd socket stop failed ({type(exc).__name__})")
+            try:
+                service_stop = _run("systemctl", "stop", SERVICE, timeout=25)
+                if service_stop.returncode != 0:
+                    cleanup_errors.append("systemd could not stop the confined sandbox service")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                cleanup_errors.append(f"systemd service stop failed ({type(exc).__name__})")
+            stop_deadline = time.monotonic() + 10
+            while time.monotonic() < stop_deadline:
+                try:
+                    stopped = (_systemd_value(SERVICE, "MainPID") == "0"
+                               and _systemd_value(SOCKET, "ActiveState") == "inactive")
+                except AssertionError:
+                    stopped = False
+                if stopped:
+                    break
+                time.sleep(0.1)
+            else:
+                cleanup_errors.append(
+                    "sandbox service/socket remained after stop: " + _startup_diagnostics()
+                )
+            if cleanup_errors:
+                message = "; ".join(cleanup_errors)
+                if primary_error is None:
+                    raise AssertionError(message)
+                primary_error.add_note(message)
