@@ -499,6 +499,21 @@ LSM и systemd на конкретном сервере.
    test "$(readlink -f "$RELEASE_ROOT")" = "$RELEASE_ROOT"
    ```
 
+   Не добавляйте pytest и прочие тестовые инструменты в runtime release. Для
+   acceptance используйте отдельное root-owned окружение из того же полного
+   wheelhouse; так тестовая зависимость не попадёт в рабочий runtime:
+
+   ```bash
+   ACCEPTANCE_ROOT="/opt/kiber-analyst/acceptance-envs/main-${TARGET_COMMIT}"
+   sudo install -d -o root -g root -m 0755 "$ACCEPTANCE_ROOT"
+   sudo /usr/bin/python3.12 -m venv "$ACCEPTANCE_ROOT/.venv"
+   sudo "$ACCEPTANCE_ROOT/.venv/bin/python" -m pip install \
+     --no-index --find-links /opt/kiber-analyst/wheelhouse \
+     "kiber-analyst[documents,test]==${PACKAGE_VERSION}"
+   sudo chown -R root:root "$ACCEPTANCE_ROOT"
+   sudo chmod -R go-w "$ACCEPTANCE_ROOT"
+   ```
+
    Сгенерируйте согласованные config, service unit и AppArmor profile из
    поставляемых шаблонов. Renderer проверяет канонические пути и неизменяемое
    дерево release; он не выдаёт разрешение на все release-каталоги:
@@ -525,7 +540,7 @@ LSM и systemd на конкретном сервере.
 
    ```bash
    sudo env KIBER_DOCUMENT_SANDBOX_DISPOSABLE=1 \
-     "$RELEASE_ROOT/.venv/bin/python" -m pytest -q \
+     "$ACCEPTANCE_ROOT/.venv/bin/python" -m pytest -q \
      /opt/kiber-analyst/acceptance-source/tests/test_document_sandbox_enforce.py
    ```
 
