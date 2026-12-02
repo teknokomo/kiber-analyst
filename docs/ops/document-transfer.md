@@ -27,9 +27,17 @@ Transfer identity получает только
 `document-upload-authorize`. В shared-UID режиме выделенная primary group,
 которую не назначают worker account или другим сервисам, снижает риск
 ошибочной классификации, но не создаёт отдельную файловую идентичность.
-Ограничьте unit до штатного executable и не запускайте под этим UID shell,
-произвольные helper или недоверенный код. Root и процессы, способные менять
-credentials, остаются доверенными.
+Если Telegram-transfer и document-transfer разделяют worker UID, настройте
+для каждой службы свою primary GID. Broker сверяет точную пару UID/GID из
+`SCM_CREDENTIALS`: document-transfer получает только
+`document-upload-authorize`, а Telegram-transfer — только `project-list` и
+`source-add`. Эти GID должны быть разными, существовать в NSS и отсутствовать
+в primary/supplementary группах worker account. Обычные broker-команды должны
+использовать отдельный client UID. GID не доказывает принадлежность к unit:
+любой процесс, который может принять этот UID/GID или передать запрос от него,
+остаётся в этой доверенной границе. Ограничьте unit штатным executable и не
+запускайте под worker UID shell, произвольные helper или недоверенный код.
+Root и процессы с возможностью менять credentials остаются доверенными.
 
 ## Установка
 
@@ -135,6 +143,19 @@ supplementary групп worker account; не назначайте его обы
 или другим сервисам. При отдельном transfer UID worker socket, очередь, SQL и
 секреты этому UID не открываются. Совместимый shared-UID режим имеет файловое
 ограничение, описанное выше, и требует systemd confinement.
+
+Если на этой же worker UID работает legacy `kiber-analyst-telegram-transfer`,
+не оставляйте ему обычный broker-доступ и не назначайте document-transfer
+GID. Введите для него отдельную restricted identity:
+`KIBER_ANALYST_TELEGRAM_TRANSFER_UID` и
+`KIBER_ANALYST_TELEGRAM_TRANSFER_GID`. Этот peer допускает только `project-list`
+и `source-add`, нужные Telegram-transfer для проверки проекта и регистрации
+источника. В shared-worker-root конфигурации обе restricted identity могут
+использовать worker UID, но обязаны иметь разные выделенные primary GID. UID
+обычного broker-клиента задайте отдельно через
+`KIBER_ANALYST_BROKER_PEER_UID`; не включайте worker UID в список обычных
+клиентов. Не задавайте Telegram GID, если он присутствует в NSS-группах worker
+account или других сервисов.
 
 Для shared-root режима подготовьте локальные, не отслеживаемые Git drop-ins.
 В transfer unit замените placeholders на worker account, выделенную группу,

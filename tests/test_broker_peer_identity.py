@@ -69,6 +69,32 @@ def test_ambiguous_transfer_identity_is_rejected() -> None:
         broker._transfer_peer_identity("994", "981", client_uids=frozenset({994}))
 
 
+def test_telegram_transfer_requires_a_dedicated_primary_gid(monkeypatch) -> None:
+    monkeypatch.setattr(broker.grp, "getgrgid", lambda gid: SimpleNamespace(gr_gid=gid))
+    monkeypatch.setattr(
+        broker.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_name="worker", pw_gid=984),
+    )
+    monkeypatch.setattr(broker.os, "getgrouplist", lambda _name, primary: [primary, 985])
+    assert broker._telegram_transfer_peer_identity(
+        "994", "983", client_uids=frozenset({1001}),
+    ) == (994, 983)
+    with pytest.raises(broker.JobsError, match="GID is required"):
+        broker._telegram_transfer_peer_identity("994", None, client_uids=frozenset({1001}))
+    with pytest.raises(broker.JobsError, match="must not be an account group"):
+        broker._telegram_transfer_peer_identity("994", "985", client_uids=frozenset({1001}))
+    with pytest.raises(broker.JobsError, match="separate from broker client UIDs"):
+        broker._telegram_transfer_peer_identity("994", "983", client_uids=frozenset({994}))
+
+
+def test_restricted_peer_identity_pairs_must_not_overlap() -> None:
+    broker._validate_restricted_peer_identities((994, 990), (994, 991))
+    broker._validate_restricted_peer_identities((994, None), (995, 991))
+    with pytest.raises(broker.JobsError, match="identities overlap"):
+        broker._validate_restricted_peer_identities((994, 990), (994, 990))
+    with pytest.raises(broker.JobsError, match="identities overlap"):
+        broker._validate_restricted_peer_identities((994, None), (994, 991))
+
+
 def test_roles_preserve_ordinary_access_and_restrict_transfer() -> None:
     identity = {
         "client_uids": frozenset({994}), "transfer_uid": 1002, "transfer_gid": None,
@@ -83,6 +109,28 @@ def test_roles_preserve_ordinary_access_and_restrict_transfer() -> None:
         broker._validate_peer_command("document-transfer", "project-list")
     with pytest.raises(broker.Refused, match="COMMAND_NOT_ALLOWED"):
         broker._validate_peer_command("client", "document-upload-authorize")
+
+
+def test_shared_uid_uses_distinct_restricted_primary_gid_roles() -> None:
+    identity = {
+        "client_uids": frozenset({1001}),
+        "transfer_uid": 994,
+        "transfer_gid": 990,
+        "telegram_transfer_uid": 994,
+        "telegram_transfer_gid": 991,
+    }
+    assert broker._broker_peer_role(994, 990, **identity) == "document-transfer"
+    assert broker._broker_peer_role(994, 991, **identity) == "telegram-transfer"
+    with pytest.raises(broker.Refused, match="PEER_NOT_ALLOWED"):
+        broker._broker_peer_role(994, 984, **identity)
+    broker._validate_peer_command("telegram-transfer", "project-list")
+    broker._validate_peer_command("telegram-transfer", "source-add")
+    with pytest.raises(broker.Refused, match="COMMAND_NOT_ALLOWED"):
+        broker._validate_peer_command("telegram-transfer", "document-upload-authorize")
+    with pytest.raises(broker.Refused, match="COMMAND_NOT_ALLOWED"):
+        broker._validate_peer_command("telegram-transfer", "ingest")
+    with pytest.raises(broker.Refused, match="COMMAND_NOT_ALLOWED"):
+        broker._validate_peer_command("document-transfer", "source-add")
 
 
 def test_shared_uid_transfer_rejects_process_without_dedicated_gid() -> None:
@@ -111,12 +159,15 @@ class _FakeBroker:
 
 
 def _running_server(directory: Path, *, client_uids: frozenset[int], transfer_uid: int | None,
-                    transfer_gid: int | None):
+                    transfer_gid: int | None, telegram_transfer_uid: int | None = None,
+                    telegram_transfer_gid: int | None = None):
     path = directory / "broker.sock"
     server = broker._BrokerUnixStreamServer(str(path), broker.Handler)
     server.client_uids = client_uids
     server.document_transfer_uid = transfer_uid
     server.document_transfer_gid = transfer_gid
+    server.telegram_transfer_uid = telegram_transfer_uid
+    server.telegram_transfer_gid = telegram_transfer_gid
     server.broker = _FakeBroker()
     path.chmod(0o666)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -289,18 +340,24 @@ def test_systemd_uid_gid_pair_keeps_transfer_rpc_restricted() -> None:
     transfer_user = os.environ["KIBER_BROKER_TEST_TRANSFER_USER"]
     client_group = os.environ["KIBER_BROKER_TEST_CLIENT_GROUP"]
     transfer_group = os.environ["KIBER_BROKER_TEST_TRANSFER_GROUP"]
+    telegram_group = os.environ["KIBER_BROKER_TEST_TELEGRAM_GROUP"]
     client_account = pwd.getpwnam(client_user)
     transfer_account = pwd.getpwnam(transfer_user)
     client_gid = grp.getgrnam(client_group).gr_gid
     transfer_gid = grp.getgrnam(transfer_group).gr_gid
+    telegram_gid = grp.getgrnam(telegram_group).gr_gid
     assert client_gid == client_account.pw_gid == transfer_account.pw_gid
     assert transfer_gid not in os.getgrouplist(transfer_user, transfer_account.pw_gid)
+    assert telegram_gid not in os.getgrouplist(transfer_user, transfer_account.pw_gid)
+    assert telegram_gid != transfer_gid
     root = Path(tempfile.mkdtemp(prefix="kiber-systemd-broker-"))
     root.chmod(0o711)
     server, thread, path = _running_server(
         root, client_uids=frozenset({client_account.pw_uid}),
         transfer_uid=transfer_account.pw_uid,
         transfer_gid=transfer_gid,
+        telegram_transfer_uid=transfer_account.pw_uid,
+        telegram_transfer_gid=telegram_gid,
     )
     client_script = r"""
 import json, socket, sys
@@ -336,7 +393,20 @@ print(data.decode(), end="")
             "transfer-authorize", transfer_user, transfer_group,
             ["document-upload-authorize", "research", "document:sample"],
         ) == {"ok": True, "authorized": True}
-        assert server.broker.calls == ["project-list", "document-upload-authorize"]
+        assert invoke(
+            "telegram-transfer-list", transfer_user, telegram_group, ["project-list"],
+        ) == {"ok": True, "authorized": True}
+        assert invoke(
+            "telegram-transfer-register", transfer_user, telegram_group,
+            ["source-add", "telegram:-7:topic:1", "research"],
+        ) == {"ok": True, "authorized": True}
+        assert invoke(
+            "telegram-transfer-denied-doc-auth", transfer_user, telegram_group,
+            ["document-upload-authorize", "research", "document:sample"],
+        ) == {"ok": False, "error_code": "COMMAND_NOT_ALLOWED"}
+        assert server.broker.calls == [
+            "project-list", "document-upload-authorize", "project-list", "source-add",
+        ]
         assert invoke("shared-uid-other-gid", transfer_user, client_group, ["project-list"]) == {
             "ok": False, "error_code": "PEER_NOT_ALLOWED",
         }

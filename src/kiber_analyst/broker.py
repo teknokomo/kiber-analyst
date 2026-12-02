@@ -176,55 +176,89 @@ def _broker_client_uids(primary_value, additional_value, *, default_uid):
     return frozenset(result)
 
 
-def _transfer_peer_identity(uid_value, gid_value, *, client_uids):
-    """Validate the broker's optional transfer peer identity.
-
-    A distinct transfer UID remains the default. Existing installations may
-    share a worker-owned data root with the transfer service; in that case a
-    dedicated primary GID configured for that service distinguishes its
-    restricted RPC role. The transfer UID must remain outside the ordinary
-    client allowlist. A GID is a kernel credential, not cryptographic proof of
-    a particular systemd unit.
-    """
+def _restricted_peer_identity(
+    uid_value, gid_value, *, client_uids, role_name, require_gid=False,
+):
+    """Validate one non-client service identity from per-message credentials."""
     if uid_value is None:
         if gid_value is not None:
-            raise JobsError('Document transfer GID requires a UID')
+            raise JobsError(f'{role_name} GID requires a UID')
         return None, None
-    transfer_uid = _parse_linux_id(uid_value, name='Document transfer peer UID')
-    if transfer_uid in client_uids:
-        raise JobsError('Document transfer UID must be separate from broker client UIDs')
+    peer_uid = _parse_linux_id(uid_value, name=f'{role_name} peer UID')
+    if peer_uid in client_uids:
+        raise JobsError(f'{role_name} UID must be separate from broker client UIDs')
     if gid_value is None:
-        return transfer_uid, None
-    transfer_gid = _parse_linux_id(gid_value, name='Document transfer peer GID')
+        if require_gid:
+            raise JobsError(f'{role_name} GID is required')
+        return peer_uid, None
+    peer_gid = _parse_linux_id(gid_value, name=f'{role_name} peer GID')
     try:
-        grp.getgrgid(transfer_gid)
-        account = pwd.getpwuid(transfer_uid)
+        grp.getgrgid(peer_gid)
+        account = pwd.getpwuid(peer_uid)
         account_groups = set(os.getgrouplist(account.pw_name, account.pw_gid))
     except (KeyError, OSError):
-        raise JobsError('Document transfer peer identity is unavailable in NSS') from None
-    if transfer_gid in account_groups:
-        raise JobsError('Document transfer GID must not be an account group')
-    return transfer_uid, transfer_gid
+        raise JobsError(f'{role_name} peer identity is unavailable in NSS') from None
+    if peer_gid in account_groups:
+        raise JobsError(f'{role_name} GID must not be an account group')
+    return peer_uid, peer_gid
 
 
-def _broker_peer_role(uid, gid, *, client_uids, transfer_uid, transfer_gid):
+def _transfer_peer_identity(uid_value, gid_value, *, client_uids):
+    """Validate the document-transfer identity, distinct from broker clients."""
+    return _restricted_peer_identity(
+        uid_value, gid_value, client_uids=client_uids, role_name='Document transfer',
+    )
+
+
+def _telegram_transfer_peer_identity(uid_value, gid_value, *, client_uids):
+    """Validate Telegram transfer's exact UID/primary-GID identity pair."""
+    return _restricted_peer_identity(
+        uid_value, gid_value, client_uids=client_uids,
+        role_name='Telegram transfer', require_gid=True,
+    )
+
+
+def _validate_restricted_peer_identities(document_identity, telegram_identity):
+    """Reject overlapping identities before binding the broker socket."""
+    document_uid, document_gid = document_identity
+    telegram_uid, telegram_gid = telegram_identity
+    if (document_uid is not None and telegram_uid == document_uid
+            and (document_gid is None or telegram_gid == document_gid)):
+        raise JobsError('Restricted broker peer identities overlap')
+
+
+def _broker_peer_role(
+    uid, gid, *, client_uids, transfer_uid, transfer_gid,
+    telegram_transfer_uid=None, telegram_transfer_gid=None,
+):
     """Classify the process that sent this request, not the connect-time peer."""
     if (transfer_uid is not None and uid == transfer_uid
             and (transfer_gid is None or gid == transfer_gid)):
         return 'document-transfer'
+    if (telegram_transfer_uid is not None and uid == telegram_transfer_uid
+            and gid == telegram_transfer_gid):
+        return 'telegram-transfer'
     if uid in client_uids:
         return 'client'
     raise Refused('PEER_NOT_ALLOWED')
 
 
 def _validate_peer_command(owner, command, endpoint='combined'):
-    if owner == 'document-transfer' and command != 'document-upload-authorize':
+    role_commands = {
+        'document-transfer': {'document-upload-authorize'},
+        'telegram-transfer': {'project-list', 'source-add'},
+    }
+    if owner not in {'client', *role_commands}:
+        raise Refused('PEER_NOT_ALLOWED')
+    if owner in role_commands and command not in role_commands[owner]:
         raise Refused('COMMAND_NOT_ALLOWED')
     if command == 'document-upload-authorize' and owner != 'document-transfer':
         raise Refused('COMMAND_NOT_ALLOWED')
     if endpoint == 'client' and owner != 'client':
         raise Refused('TRANSFER_ENDPOINT_REQUIRED')
     if endpoint == 'document-transfer' and owner != 'document-transfer':
+        raise Refused('PEER_NOT_ALLOWED')
+    if endpoint == 'telegram-transfer' and owner != 'telegram-transfer':
         raise Refused('PEER_NOT_ALLOWED')
 
 
@@ -4661,6 +4695,8 @@ class Handler(socketserver.StreamRequestHandler):
                 client_uids=self.server.client_uids,
                 transfer_uid=getattr(self.server, 'document_transfer_uid', None),
                 transfer_gid=getattr(self.server, 'document_transfer_gid', None),
+                telegram_transfer_uid=getattr(self.server, 'telegram_transfer_uid', None),
+                telegram_transfer_gid=getattr(self.server, 'telegram_transfer_gid', None),
             )
             allowed_peer = True
             tokens = json.loads(line.decode('utf-8'))
@@ -4710,6 +4746,15 @@ def main():
             os.environ.get('KIBER_ANALYST_DOCUMENT_TRANSFER_GID'),
             client_uids=client_uids,
         )
+        telegram_transfer_uid, telegram_transfer_gid = _telegram_transfer_peer_identity(
+            os.environ.get('KIBER_ANALYST_TELEGRAM_TRANSFER_UID'),
+            os.environ.get('KIBER_ANALYST_TELEGRAM_TRANSFER_GID'),
+            client_uids=client_uids,
+        )
+        _validate_restricted_peer_identities(
+            (transfer_uid, transfer_gid),
+            (telegram_transfer_uid, telegram_transfer_gid),
+        )
         project_policy = read_project_access_policy(PROJECT_ACCESS)
         broker = Broker(ROOT, registry(CONFIG), project_policy=project_policy)
         staging = ROOT / 'imports' / '.broker'
@@ -4723,6 +4768,8 @@ def main():
             server.client_uids = client_uids
             server.document_transfer_uid = transfer_uid
             server.document_transfer_gid = transfer_gid
+            server.telegram_transfer_uid = telegram_transfer_uid
+            server.telegram_transfer_gid = telegram_transfer_gid
             server.broker = broker
             SOCKET.chmod(0o660)
             server.serve_forever()
