@@ -2,10 +2,12 @@
 import contextlib
 import datetime
 import fcntl
+import grp
 import hashlib
 import io
 import json
 import os
+import pwd
 import re
 import shutil
 import socket
@@ -130,6 +132,61 @@ DOCUMENT_IMPORT_PUBLIC_CODES = {
 
 class Refused(Exception):
     pass
+
+
+def _transfer_peer_identity(uid_value, gid_value, *, client_uid, client_gid, client_groups):
+    """Validate the broker's optional unit-scoped transfer peer identity.
+
+    A distinct transfer UID remains the default. Existing installations may
+    share a worker-owned data root with the transfer service; in that case a
+    dedicated effective GID from the systemd unit distinguishes the restricted
+    transfer peer from ordinary clients that share its UID.
+    """
+    if uid_value is None:
+        if gid_value is not None:
+            raise JobsError('Document transfer GID requires a UID')
+        return None, None
+    try:
+        transfer_uid = int(uid_value)
+    except (TypeError, ValueError):
+        raise JobsError('Document transfer peer UID is invalid') from None
+    if transfer_uid <= 0:
+        raise JobsError('Document transfer peer UID is invalid')
+    if gid_value is None:
+        if transfer_uid == client_uid:
+            raise JobsError('A shared document transfer UID requires a dedicated GID')
+        return transfer_uid, None
+    try:
+        transfer_gid = int(gid_value)
+    except (TypeError, ValueError):
+        raise JobsError('Document transfer peer GID is invalid') from None
+    if (transfer_gid <= 0 or transfer_uid != client_uid
+            or transfer_gid == client_gid or transfer_gid in client_groups):
+        raise JobsError('Document transfer peer GID must be dedicated to its systemd unit')
+    try:
+        grp.getgrgid(transfer_gid)
+        account = pwd.getpwuid(client_uid)
+        account_groups = set(os.getgrouplist(account.pw_name, account.pw_gid))
+    except (KeyError, OSError):
+        raise JobsError('Document transfer peer identity is unavailable in NSS') from None
+    if transfer_gid in account_groups:
+        raise JobsError('Document transfer peer GID must not be an account group')
+    return transfer_uid, transfer_gid
+
+
+def _broker_peer_role(uid, gid, *, client_uid, transfer_uid, transfer_gid):
+    """Classify a Unix peer without treating a shared UID as transfer-only."""
+    if (transfer_uid is not None and uid == transfer_uid
+            and (transfer_gid is None or gid == transfer_gid)):
+        return 'document-transfer'
+    if uid == client_uid:
+        return 'client'
+    raise Refused('PEER_NOT_ALLOWED')
+
+
+def _validate_peer_command(owner, command):
+    if owner == 'document-transfer' and command != 'document-upload-authorize':
+        raise Refused('COMMAND_NOT_ALLOWED')
 
 
 def _validated_asr_plan(plan, source_id, input_fingerprint):
@@ -4470,13 +4527,14 @@ class Handler(socketserver.StreamRequestHandler):
         command, args = '', []
         audit_seq = None
         try:
-            _pid, uid, _gid = struct.unpack('3i', self.request.getsockopt(
+            _pid, uid, gid = struct.unpack('3i', self.request.getsockopt(
                 socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
-            transfer_peer = getattr(self.server, 'document_transfer_uid', None)
-            if uid == transfer_peer:
-                audit_owner = 'document-transfer'
-            elif uid != self.server.uid:
-                raise Refused('PEER_NOT_ALLOWED')
+            audit_owner = _broker_peer_role(
+                uid, gid,
+                client_uid=self.server.uid,
+                transfer_uid=getattr(self.server, 'document_transfer_uid', None),
+                transfer_gid=getattr(self.server, 'document_transfer_gid', None),
+            )
             allowed_peer = True
             line = self.rfile.readline(1025)
             if len(line) > 1024 or not line.endswith(b'\n'):
@@ -4487,8 +4545,7 @@ class Handler(socketserver.StreamRequestHandler):
             ):
                 raise Refused('INVALID_REQUEST')
             command, *args = tokens
-            if audit_owner == 'document-transfer' and command != 'document-upload-authorize':
-                raise Refused('COMMAND_NOT_ALLOWED')
+            _validate_peer_command(audit_owner, command)
             try:
                 audit_seq = self.server.broker.audit_start(audit_owner, command)
             except sqlite3.Error:
@@ -4525,16 +4582,16 @@ def main():
         SOCKET.unlink(missing_ok=True)
         with socketserver.UnixStreamServer(str(SOCKET), Handler) as server:
             server.uid = int(os.environ.get("KIBER_ANALYST_BROKER_PEER_UID", str(os.getuid())))
-            transfer_uid = os.environ.get("KIBER_ANALYST_DOCUMENT_TRANSFER_UID")
-            if transfer_uid is None:
-                server.document_transfer_uid = None
-            else:
-                try:
-                    server.document_transfer_uid = int(transfer_uid)
-                except ValueError:
-                    raise JobsError('Document transfer peer UID is invalid') from None
-                if server.document_transfer_uid <= 0 or server.document_transfer_uid == server.uid:
-                    raise JobsError('Document transfer peer UID is invalid')
+            if server.uid <= 0:
+                raise JobsError('Broker client peer UID is invalid')
+            client_groups = set(os.getgroups()) | {os.getgid()}
+            server.document_transfer_uid, server.document_transfer_gid = _transfer_peer_identity(
+                os.environ.get("KIBER_ANALYST_DOCUMENT_TRANSFER_UID"),
+                os.environ.get("KIBER_ANALYST_DOCUMENT_TRANSFER_GID"),
+                client_uid=server.uid,
+                client_gid=os.getgid(),
+                client_groups=client_groups,
+            )
             project_policy = read_project_access_policy(PROJECT_ACCESS)
             server.broker = Broker(
                 ROOT, registry(CONFIG), project_policy=project_policy,

@@ -211,6 +211,7 @@ def test_service_accepts_fixed_read_only_fd_request_over_seqpacket(
             lambda *_args, **_kwargs: (_ for _ in ()).throw(
                 AssertionError("authorization must use kernel-bound socket pidfds")
             ),
+            raising=False,
         )
         server_connection, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         thread = threading.Thread(
