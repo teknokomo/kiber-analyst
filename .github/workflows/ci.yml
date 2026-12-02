@@ -167,12 +167,20 @@ jobs:
           test -x /usr/bin/python3.12
           test -x /usr/bin/unshare
           sudo test -r /sys/kernel/security/apparmor/profiles
-      - name: Install acceptance test dependencies
-        run: python -m pip install '.[test]'
-      - name: Build a non-editable candidate release wheelhouse
+      - name: Build a complete non-editable offline wheelhouse
         run: |
           mkdir -p "$RUNNER_TEMP/kiber-wheelhouse"
-          python -m pip wheel --wheel-dir "$RUNNER_TEMP/kiber-wheelhouse" '.[documents]'
+          # Include runtime, document parser, test, and build requirements so
+          # both the candidate release and acceptance environment install
+          # without reaching package indexes.
+          python -m pip wheel --wheel-dir "$RUNNER_TEMP/kiber-wheelhouse" \
+            '.[documents,test]' 'build>=1.2' 'setuptools>=77' wheel
+          (cd "$RUNNER_TEMP/kiber-wheelhouse" && sha256sum ./*.whl > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Install acceptance test dependencies from the wheelhouse
+        run: |
+          package_version="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          python -m pip install --no-index --find-links "$RUNNER_TEMP/kiber-wheelhouse" \
+            "kiber-analyst[documents,test]==${package_version}" build
       - name: Install disposable versioned release and rendered units
         run: |
           # The product rejects writable code-path parents. Keep the versioned

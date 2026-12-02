@@ -30,6 +30,7 @@ sys.modules[RENDERER_SPEC.name] = RENDERER
 RENDERER_SPEC.loader.exec_module(RENDERER)
 render_artifacts = RENDERER.render_artifacts
 verify_release_tree = RENDERER.verify_release_tree
+verify_template_tree = RENDERER.verify_template_tree
 SERVICE = "kiber-analyst-document-sandbox.service"
 SOCKET = "kiber-analyst-document-sandbox.socket"
 PROFILE = "kiber-analyst-document-sandbox"
@@ -155,6 +156,9 @@ def _require_disposable_enforce_host() -> dict[str, object]:
         "enforce acceptance requires systemd as PID 1"
     )
     assert APPARMOR_PROFILES.is_file(), "AppArmor securityfs profiles interface is unavailable"
+    # Verify the actual immutable acceptance bundle and every parent path
+    # before reading privileged profile, unit, or renderer templates.
+    verify_template_tree(ROOT)
 
     config_bytes = _assert_root_owned_private_regular_file(CONFIG_PATH)
     config = json.loads(config_bytes)

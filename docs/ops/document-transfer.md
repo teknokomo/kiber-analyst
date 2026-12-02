@@ -324,6 +324,25 @@ LSM и systemd на конкретном сервере.
 
    Эта тестовая настройка проверяет случай разных primary GID при одном UID;
    она не входит в поставляемые units и не предназначена для целевого сервера.
+   Подготовьте полный wheelhouse на доверенной машине с доступом к package
+   index, затем перенесите его вместе с wheel исходного проекта в защищённый
+   каталог. Команда включает runtime, parser, test и build зависимости; далее
+   candidate и acceptance устанавливаются только из этого wheelhouse:
+
+   ```bash
+   mkdir -p /opt/kiber-analyst/wheelhouse
+   python3.12 -m pip wheel \
+     --wheel-dir /opt/kiber-analyst/wheelhouse \
+     '.[documents,test]' 'build>=1.2' 'setuptools>=77' wheel
+   (cd /opt/kiber-analyst/wheelhouse && sha256sum ./*.whl > SHA256SUMS && sha256sum -c SHA256SUMS)
+   ```
+
+   Проверяйте manifest/hash wheelhouse при переносе и держите его недоступным
+   для записи worker, importer и exporter. Wheelhouse является результатом
+   resolver-а конкретного запуска; для повторяемой установки архивируйте
+   wheelhouse и его `SHA256SUMS` рядом с release, сверяйте manifest перед
+   установкой и используйте сохранённый wheelhouse, не пересоздавая его молча.
+
    Разверните candidate как обычную non-editable установку в отдельном
    versioned release. `RELEASE_ROOT` должен быть реальным каноническим
    каталогом, например `/opt/kiber-analyst/releases/main-082f6adbe9422069`;
@@ -337,9 +356,11 @@ LSM и systemd на конкретном сервере.
    RELEASE_ROOT="/opt/kiber-analyst/releases/main-${TARGET_COMMIT}"
    sudo install -d -o root -g root -m 0755 "$RELEASE_ROOT"
    sudo /usr/bin/python3.12 -m venv "$RELEASE_ROOT/.venv"
+   PACKAGE_VERSION=$(python3.12 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
    cd /opt/kiber-analyst/acceptance-source
    sudo "$RELEASE_ROOT/.venv/bin/python" -m pip install \
-     --no-index --find-links /opt/kiber-analyst/wheelhouse '.[documents,test]'
+     --no-index --find-links /opt/kiber-analyst/wheelhouse \
+     "kiber-analyst[documents]==${PACKAGE_VERSION}"
    sudo chown -R root:root "$RELEASE_ROOT"
    sudo chmod -R go-w "$RELEASE_ROOT"
    test "$(readlink -f "$RELEASE_ROOT")" = "$RELEASE_ROOT"
