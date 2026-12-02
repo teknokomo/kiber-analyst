@@ -480,7 +480,20 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline and not transfer_socket.exists():
             time.sleep(0.1)
-        assert transfer_socket.exists(), "systemd transfer service did not create its socket"
+        if not transfer_socket.exists():
+            state = _run(
+                "systemctl", "show", transfer_unit, "--property=LoadState",
+                "--property=ActiveState", "--property=Result", "--property=ExecMainStatus",
+                "--no-pager",
+            )
+            journal = _run(
+                "journalctl", "--unit", transfer_unit, "--no-pager", "--lines=30",
+            )
+            raise AssertionError(
+                "systemd transfer service did not create its socket\n"
+                f"unit state: {state.stdout.strip()}\n"
+                f"service journal: {journal.stdout.strip()}"
+            )
         assert _systemd_value(transfer_unit, "ActiveState") == "active"
         transfer_runtime = transfer_socket.parent
         runtime_info = transfer_runtime.lstat()
