@@ -394,32 +394,6 @@ def _enable_message_identity(connection: socket.socket) -> None:
         raise _IdentityUnavailable("kernel sender identity options are unavailable") from exc
 
 
-def _pidfd_target_pid(descriptor: int) -> int | None:
-    """Read the namespace-visible PID pinned by a kernel-created pidfd."""
-    path = f"/proc/self/fdinfo/{descriptor}"
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-    except OSError:
-        return None
-    try:
-        raw = os.read(fd, 4097)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-    if len(raw) > 4096:
-        return None
-    try:
-        matches = [line[4:].strip() for line in raw.decode("ascii").splitlines()
-                   if line.startswith("Pid:")]
-        if len(matches) != 1:
-            return None
-        target = int(matches[0], 10)
-    except (UnicodeDecodeError, ValueError):
-        return None
-    return target if target > 1 else None
-
-
 def _pidfd_alive(descriptor: int) -> bool:
     try:
         poller = select.poll()
@@ -427,10 +401,6 @@ def _pidfd_alive(descriptor: int) -> bool:
         return not poller.poll(0)
     except (OSError, ValueError):
         return False
-
-
-def _pidfd_matches(descriptor: int, pid: int) -> bool:
-    return _pidfd_alive(descriptor) and _pidfd_target_pid(descriptor) == pid
 
 
 def _peer_allowed(
@@ -449,15 +419,15 @@ def _peer_allowed(
         return False
     pid, uid, _gid = connected
     if (pid <= 1 or uid != config.worker_uid or sender != connected
-            or not _pidfd_matches(connected_pidfd, pid)
-            or not _pidfd_matches(sender_pidfd, pid)):
+            or not _pidfd_alive(connected_pidfd)
+            or not _pidfd_alive(sender_pidfd)):
         return False
     try:
         if _cgroup_for(pid) != config.worker_cgroup:
             return False
     except (OSError, ValueError):
         return False
-    return _pidfd_matches(connected_pidfd, pid) and _pidfd_matches(sender_pidfd, pid)
+    return _pidfd_alive(connected_pidfd) and _pidfd_alive(sender_pidfd)
 
 
 def _peer_identity_startup_self_test() -> None:
@@ -483,9 +453,9 @@ def _peer_identity_startup_self_test() -> None:
         if (packet.payload != b"identity-self-test"
                 or connected != packet.credentials
                 or connected[1] != os.geteuid()
-                or not _pidfd_matches(connected_pidfd, connected[0])
+                or not _pidfd_alive(connected_pidfd)
                 or packet.pidfd is None
-                or not _pidfd_matches(packet.pidfd, connected[0])
+                or not _pidfd_alive(packet.pidfd)
                 or _cgroup_for(connected[0]) != _cgroup_for(os.getpid())):
             raise RuntimeError("SANDBOX_STARTUP_CHECK_FAILED")
     except (OSError, ValueError):

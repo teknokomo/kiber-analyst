@@ -92,7 +92,7 @@ profile kiber-analyst-document-sandbox flags=(attach_disconnected,mediate_delete
   # The service uses SO_PEERCRED plus per-message SCM_CREDENTIALS/SCM_PIDFD;
   # no ptrace permission or peer executable inspection is required.
   # The service creates one local pair for its bounded pidfd ABI startup test.
-  unix (create, accept, receive, send, getopt, setopt) type=seqpacket,
+  unix (create, accept, receive, send, getattr, getopt, setopt) type=seqpacket,
   signal (send, receive) peer=kiber-analyst-document-sandbox,
   # Permit the service manager's normal stop sequence, and no other signals
   # from unconfined processes.

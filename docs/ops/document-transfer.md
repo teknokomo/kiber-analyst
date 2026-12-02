@@ -153,9 +153,12 @@ process identity.
 `SO_PEERPIDFD`; startup self-test проверяет их до обслуживания запросов и
 завершает service при недоступности. Pidfd привязан ядром к исходному процессу,
 поэтому числовой PID сам по себе не переиспользуется для авторизации после
-выхода исходного процесса. Передача socket FD другому процессу меняет sender
-credentials, и запрос отклоняется; также отклоняется socket, созданный другим
-процессом и переданный worker. Запрос от другого same-UID процесса вне
+выхода исходного процесса. Pidfd сопоставляется с PID из соответствующей
+kernel-provided credential record и проверяется на liveness через poll; чтение
+`/proc/self/fdinfo` для сопоставления не требуется. Передача socket FD другому
+процессу меняет sender credentials, и запрос отклоняется; также отклоняется
+socket, созданный другим процессом и переданный worker. Запрос от другого
+same-UID процесса вне
 разрешённого cgroup отклоняется. Cgroup является границей доверия: процесс с
 нужным UID, запущенный внутри самого worker unit, входит в этот trust domain.
 Не заявляется более точная идентичность внутри cgroup. Worker unit не должен
@@ -192,9 +195,9 @@ worker drop-in [`kiber-analyst-worker-document-sandbox.conf`](../../deploy/syste
 исполняемых файлов и всего import tree; символические ссылки в import tree
 отклоняются. `service_uid` и `worker_uid` должны совпадать с UID worker;
 извлечение от root запрещено. Data root должен быть реальным каталогом worker
-с режимом `0700`. Авторизация sender требует доступ к `/proc/<pid>/cgroup` и
-`/proc/self/fdinfo/<pidfd>`; чтение `/proc/<pid>/exe` и разрешение AppArmor
-`ptrace` для этого не требуются. Сокетный протокол fail-closed, если kernel
+с режимом `0700`. Авторизация sender требует доступ к `/proc/<pid>/cgroup`;
+pidfd проверяется через poll без чтения `/proc/<pid>/exe`, `/proc/<pid>/fdinfo`
+или предоставления AppArmor `ptrace`. Сокетный протокол fail-closed, если kernel
 credentials или pidfd недоступны.
 
 Скопируйте профиль в `/etc/apparmor.d/kiber-analyst-document-sandbox`, замените

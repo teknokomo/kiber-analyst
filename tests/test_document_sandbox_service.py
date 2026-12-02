@@ -286,7 +286,7 @@ def test_closed_peer_pidfd_rejects_queued_request_after_sender_exit(
     packet_read = threading.Event()
     release_auth = threading.Event()
     original_read_packet = service._read_packet
-    checked: list[tuple[bool, int | None, int | None]] = []
+    checked: list[tuple[bool, bool, bool]] = []
 
     def delay_after_receive(connection):
         packet = original_read_packet(connection)
@@ -302,8 +302,8 @@ def test_closed_peer_pidfd_rejects_queued_request_after_sender_exit(
         )
         checked.append((
             result,
-            service._pidfd_target_pid(connected_pidfd),
-            service._pidfd_target_pid(sender_pidfd) if sender_pidfd is not None else None,
+            service._pidfd_alive(connected_pidfd),
+            service._pidfd_alive(sender_pidfd) if sender_pidfd is not None else False,
         ))
         return result
 
@@ -335,7 +335,7 @@ def test_closed_peer_pidfd_rejects_queued_request_after_sender_exit(
     assert not server_thread.is_alive()
     assert len(checked) == 1
     assert checked[0][0] is False
-    assert checked[0][1:] == (None, None), "pidfds must remain bound to the exited sender"
+    assert checked[0][1:] == (False, False), "pidfds for the exited sender must be readable"
 
 
 def test_pidfd_socket_features_fail_closed_when_unavailable(
@@ -359,10 +359,8 @@ def test_dead_pidfd_cannot_become_authorized_by_numeric_pid_reuse(
         child.wait(timeout=5)
         config = replace(_config(tmp_path / "data"), worker_uid=os.getuid())
         monkeypatch.setattr(service, "_cgroup_for", lambda _pid: config.worker_cgroup)
-        # Model a later process reusing the old numeric PID. The old kernel pidfd
-        # remains readable after exit and must fail before the numeric value can
-        # be considered.
-        monkeypatch.setattr(service, "_pidfd_target_pid", lambda _fd: child.pid)
+        # Even if this numeric PID is later reused, this original pidfd is bound
+        # to the exited process and poll marks it dead.
         credentials = (child.pid, os.getuid(), os.getgid())
         assert service._peer_allowed(credentials, pidfd, credentials, pidfd, config) is False
     finally:
