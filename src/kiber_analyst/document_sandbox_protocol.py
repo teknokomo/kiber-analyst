@@ -11,6 +11,7 @@ IDENTITY_CHALLENGE = b"KIBER-DOCUMENT-SANDBOX/1"
 # build, so the service verifies the architecture before using the ABI.
 SO_PASSCRED = 16
 SO_PEERCRED = 17
+SO_PEERGROUPS = 59
 SO_PASSPIDFD = 76
 SO_PEERPIDFD = 77
 SCM_CREDENTIALS = 2

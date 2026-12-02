@@ -2,7 +2,7 @@
   "version": 1,
   "service_uid": 1001,
   "worker_uid": 1001,
-  "worker_cgroup": "/system.slice/kiber-analyst-worker.service",
+  "worker_socket_gid": 1002,
   "service_cgroup": "/system.slice/kiber-analyst-document-sandbox.service",
   "worker_executable": "/usr/bin/python3.12",
   "python_executable": "/usr/bin/python3.12",

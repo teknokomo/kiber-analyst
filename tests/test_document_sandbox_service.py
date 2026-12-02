@@ -9,6 +9,7 @@ import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,7 +24,7 @@ def _config(root: Path, *, worker_executable: Path | None = None) -> service.San
         path.chmod(0o700)
     return service.SandboxConfig(
         service_uid=os.getuid(), worker_uid=os.getuid(),
-        worker_cgroup=service._cgroup_for(os.getpid()), service_cgroup="/test.service",
+        worker_socket_gid=10001, service_cgroup="/test.service",
         worker_executable=worker_executable or Path(os.readlink("/proc/self/exe")),
         python_executable=Path(sys.executable).resolve(),
         worker_script=Path(__file__).resolve(), site_dir=Path(__file__).resolve().parent,
@@ -51,6 +52,69 @@ def _send_request(
         ))
     sent = client.sendmsg([payload], ancillary)
     assert sent == len(payload)
+
+
+def test_peer_supplementary_groups_come_from_kernel_socket_metadata() -> None:
+    receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        assert set(service._peer_supplementary_groups(receiver)) == set(os.getgroups())
+    finally:
+        receiver.close()
+        sender.close()
+
+
+def test_peer_supplementary_groups_fail_closed_on_unavailable_or_truncated_metadata() -> None:
+    class FakeSocket:
+        def __init__(self, raw: bytes | None = None, error: OSError | None = None) -> None:
+            self.raw = raw
+            self.error = error
+
+        def getsockopt(self, _level: int, _option: int, _size: int) -> bytes:
+            if self.error is not None:
+                raise self.error
+            assert self.raw is not None
+            return self.raw
+
+    with pytest.raises(service._IdentityUnavailable):
+        service._peer_supplementary_groups(FakeSocket(error=OSError("unsupported")))  # type: ignore[arg-type]
+    with pytest.raises(service._IdentityUnavailable):
+        service._peer_supplementary_groups(FakeSocket(raw=b"\x01"))  # type: ignore[arg-type]
+    with pytest.raises(service._IdentityUnavailable):
+        service._peer_supplementary_groups(
+            FakeSocket(raw=b"\0" * service.MAX_PEER_GROUPS_BYTES),  # type: ignore[arg-type]
+        )
+
+
+def test_worker_socket_group_must_be_unit_scoped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        service.pwd, "getpwuid",
+        lambda _uid: SimpleNamespace(pw_name="kiber-worker", pw_gid=2000),
+    )
+    monkeypatch.setattr(service.grp, "getgrgid", lambda _gid: object())
+    monkeypatch.setattr(service.os, "getgrouplist", lambda _name, primary: [primary, 3000])
+
+    service._validate_worker_socket_group(1000, 4000)
+    with pytest.raises(service._ConfigValidationError) as exc_info:
+        service._validate_worker_socket_group(1000, 3000)
+    assert exc_info.value.diagnostic_code == "SANDBOX_CONFIG_WORKER_SOCKET_GROUP_INVALID"
+    with pytest.raises(service._ConfigValidationError) as exc_info:
+        service._validate_worker_socket_group(1000, 2000)
+    assert exc_info.value.diagnostic_code == "SANDBOX_CONFIG_WORKER_SOCKET_GROUP_INVALID"
+
+    monkeypatch.setattr(
+        service.os, "getgrouplist",
+        lambda _name, _primary: (_ for _ in ()).throw(OSError("NSS unavailable")),
+    )
+    with pytest.raises(service._ConfigValidationError) as exc_info:
+        service._validate_worker_socket_group(1000, 4000)
+    assert exc_info.value.diagnostic_code == "SANDBOX_CONFIG_WORKER_SOCKET_GROUP_INVALID"
+
+    monkeypatch.setattr(service.grp, "getgrgid", lambda _gid: (_ for _ in ()).throw(KeyError()))
+    with pytest.raises(service._ConfigValidationError) as exc_info:
+        service._validate_worker_socket_group(1000, 4000)
+    assert exc_info.value.diagnostic_code == "SANDBOX_CONFIG_WORKER_SOCKET_GROUP_INVALID"
 
 
 def test_service_accepts_fixed_read_only_fd_request_over_seqpacket(
@@ -93,6 +157,10 @@ def test_service_accepts_fixed_read_only_fd_request_over_seqpacket(
             return json.dumps({"ok": True, "report": report}).encode()
 
         monkeypatch.setattr(service, "_run_parser", parse_locally)
+        monkeypatch.setattr(
+            service, "_peer_supplementary_groups",
+            lambda _connection: (config.worker_socket_gid,),
+        )
         original_readlink = os.readlink
 
         def deny_peer_executable(path, *args, **kwargs):
@@ -126,12 +194,14 @@ def test_service_accepts_fixed_read_only_fd_request_over_seqpacket(
         os.close(source_fd)
 
 
-def test_same_uid_process_outside_worker_cgroup_is_denied(tmp_path: Path) -> None:
+def test_same_uid_process_without_worker_socket_group_is_denied(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str],
+) -> None:
     import subprocess
 
-    config = replace(
-        _config(tmp_path / "data"), worker_cgroup="/system.slice/unrelated.service",
-    )
+    existing_groups = {*os.getgroups(), os.getgid()}
+    worker_socket_gid = max(existing_groups) + 1
+    config = replace(_config(tmp_path / "data"), worker_socket_gid=worker_socket_gid)
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     path = tmp_path / "denied.sock"
     listener.bind(str(path))
@@ -159,14 +229,13 @@ def test_same_uid_process_outside_worker_cgroup_is_denied(tmp_path: Path) -> Non
     assert not thread.is_alive()
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"ok": False, "code": "SANDBOX_CALLER_DENIED"}
+    assert "SANDBOX_CALLER_DENIED_WORKER_SOCKET_GROUP_MISSING" in capfd.readouterr().err
 
 
 def test_packet_sent_before_service_identity_challenge_is_rejected(
     tmp_path: Path,
 ) -> None:
-    config = replace(
-        _config(tmp_path / "data"), worker_cgroup="/system.slice/unrelated.service",
-    )
+    config = _config(tmp_path / "data")
     server_connection, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     # Model a client that writes immediately after connect, before the activated
     # service can enable SO_PASSCRED/SO_PASSPIDFD on the accepted socket.
@@ -184,11 +253,15 @@ def test_packet_sent_before_service_identity_challenge_is_rejected(
 
 
 def test_connected_socket_passed_to_child_is_rejected_for_actual_sender(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import subprocess
 
     config = _config(tmp_path / "data")
+    monkeypatch.setattr(
+        service, "_peer_supplementary_groups",
+        lambda _connection: (config.worker_socket_gid,),
+    )
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     path = tmp_path / "passed.sock"
     listener.bind(str(path))
@@ -218,11 +291,15 @@ def test_connected_socket_passed_to_child_is_rejected_for_actual_sender(
 
 
 def test_socket_created_by_child_and_passed_to_parent_is_rejected(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import subprocess
 
     config = _config(tmp_path / "data")
+    monkeypatch.setattr(
+        service, "_peer_supplementary_groups",
+        lambda _connection: (config.worker_socket_gid,),
+    )
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     path = tmp_path / "reverse-passed.sock"
     listener.bind(str(path))
@@ -278,6 +355,10 @@ def test_closed_peer_pidfd_rejects_queued_request_after_sender_exit(
     import subprocess
 
     config = _config(tmp_path / "data")
+    monkeypatch.setattr(
+        service, "_peer_supplementary_groups",
+        lambda _connection: (config.worker_socket_gid,),
+    )
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     path = tmp_path / "exited.sock"
     listener.bind(str(path))
@@ -296,9 +377,11 @@ def test_closed_peer_pidfd_rejects_queued_request_after_sender_exit(
 
     original_peer_denial = service._peer_authorization_denial
 
-    def capture_auth_denial(connected, connected_pidfd, sender, sender_pidfd, current_config):
+    def capture_auth_denial(
+        connected, connected_pidfd, connected_groups, sender, sender_pidfd, current_config,
+    ):
         reason = original_peer_denial(
-            connected, connected_pidfd, sender, sender_pidfd, current_config,
+            connected, connected_pidfd, connected_groups, sender, sender_pidfd, current_config,
         )
         checked.append((
             reason,
@@ -358,11 +441,12 @@ def test_dead_pidfd_cannot_become_authorized_by_numeric_pid_reuse(
     try:
         child.wait(timeout=5)
         config = replace(_config(tmp_path / "data"), worker_uid=os.getuid())
-        monkeypatch.setattr(service, "_cgroup_for", lambda _pid: config.worker_cgroup)
         # Even if this numeric PID is later reused, this original pidfd is bound
         # to the exited process and poll marks it dead.
         credentials = (child.pid, os.getuid(), os.getgid())
-        assert service._peer_allowed(credentials, pidfd, credentials, pidfd, config) is False
+        assert service._peer_allowed(
+            credentials, pidfd, (config.worker_socket_gid,), credentials, pidfd, config,
+        ) is False
     finally:
         os.close(pidfd)
 
@@ -499,6 +583,10 @@ def test_socket_request_with_extra_rights_closes_every_received_fd(
         close_fds(descriptors)
 
     monkeypatch.setattr(service, "_close_fds", track_close)
+    monkeypatch.setattr(
+        service, "_peer_supplementary_groups",
+        lambda _connection: (config.worker_socket_gid,),
+    )
     one_r, one_w = os.pipe()
     two_r, two_w = os.pipe()
     thread = threading.Thread(
@@ -721,6 +809,10 @@ def test_unhashable_json_mode_returns_safe_response_and_closes_received_fd(
         close_fds(descriptors)
 
     monkeypatch.setattr(service, "_close_fds", track_close)
+    monkeypatch.setattr(
+        service, "_peer_supplementary_groups",
+        lambda _connection: (config.worker_socket_gid,),
+    )
     read_fd, write_fd = os.pipe()
     thread = threading.Thread(target=service.serve_connection, args=(server_connection, config))
     thread.start()
@@ -758,7 +850,7 @@ def test_truncated_rights_packet_closes_received_descriptors() -> None:
 
 def test_parser_command_and_environment_are_fixed() -> None:
     config = service.SandboxConfig(
-        service_uid=os.getuid(), worker_uid=os.getuid(), worker_cgroup="/worker.service",
+        service_uid=os.getuid(), worker_uid=os.getuid(), worker_socket_gid=10001,
         service_cgroup="/sandbox.service", worker_executable=Path("/usr/bin/python3.12"),
         python_executable=Path("/usr/bin/python3.12"), worker_script=Path("/fixed/worker.py"),
         site_dir=Path("/fixed/site-packages"), data_root=Path("/var/lib/kiber-analyst"),

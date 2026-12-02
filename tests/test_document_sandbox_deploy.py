@@ -43,7 +43,12 @@ def test_apparmor_exception_is_scoped_to_dedicated_service_profile() -> None:
     assert "@{KIBER_SITE}/** mr" in profile
     assert "owner /run/kiber-analyst-document-sandbox/** rwkl," in profile
     assert "ptrace (" not in profile
-    assert "/proc/[0-9]*/cgroup r," in profile
+    assert "owner /proc/[0-9]*/cgroup r," in profile
+    assert "\n  /proc/[0-9]*/cgroup r," not in profile
+    assert "/etc/passwd r," in profile
+    assert "/etc/group r," in profile
+    assert "/etc/nsswitch.conf r," in profile
+    assert "/etc/** r," not in profile
     assert "/proc/[0-9]*/exe r," not in profile
     assert "/proc/[0-9]*/stat r," not in profile
     assert "owner /proc/[0-9]*/attr/current r," in profile

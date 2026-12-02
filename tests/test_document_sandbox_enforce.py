@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import grp
 import hashlib
 import json
 import os
@@ -25,7 +26,6 @@ PROFILE = "kiber-analyst-document-sandbox"
 PROFILE_PATH = Path("/etc/apparmor.d/kiber-analyst-document-sandbox")
 CONFIG_PATH = Path("/etc/kiber-analyst/document-sandbox.json")
 APPARMOR_PROFILES = Path("/sys/kernel/security/apparmor/profiles")
-ACCEPTANCE_WORKER_CGROUP = "/system.slice/kiber-document-sandbox-acceptance-worker.service"
 ACCEPTANCE_WORKER_UNIT = "kiber-document-sandbox-acceptance-worker.service"
 
 pytestmark = pytest.mark.skipif(
@@ -136,8 +136,11 @@ def _require_disposable_enforce_host() -> dict[str, object]:
     assert config.get("python_executable") == "/usr/bin/python3.12"
     assert config.get("worker_executable") == "/usr/bin/python3.12"
     assert config.get("data_root") == "/var/lib/kiber-analyst"
-    assert config.get("worker_cgroup") == ACCEPTANCE_WORKER_CGROUP, (
-        "disposable config must target the dedicated transient acceptance worker"
+    expected_socket_gid = grp.getgrnam("kiber-document-sandbox-client").gr_gid
+    assert config.get("worker_socket_gid") == expected_socket_gid
+    worker_account = pwd.getpwuid(int(config["worker_uid"]))
+    assert expected_socket_gid not in os.getgrouplist(worker_account.pw_name, worker_account.pw_gid), (
+        "socket group must not be an NSS group of the worker account"
     )
     site_dir = Path(str(config.get("site_dir", "")))
     expected_site = Path("/opt/kiber-analyst/.venv/lib/python3.12/site-packages")
@@ -311,10 +314,16 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
             f"acceptance-client-{acceptance_id}.py"
         )
         client_script.write_text(
-            "import array, grp, json, os, socket, sys\n"
-            "source, output, digest, size = sys.argv[1:]\n"
-            "if grp.getgrnam('kiber-document-sandbox-client').gr_gid not in os.getgroups(): "
-            "raise SystemExit('supplementary group was not applied')\n"
+            "import array, json, os, socket, sys\n"
+            "source, output, digest, size, expected_gid, require_group = sys.argv[1:]\n"
+            "expected_gid = int(expected_gid)\n"
+            "has_group = expected_gid in os.getgroups()\n"
+            "if has_group != (require_group == '1'): "
+            "raise SystemExit('unexpected supplementary group state')\n"
+            "if require_group == '0':\n"
+            "  try: os.setgroups([expected_gid])\n"
+            "  except PermissionError: pass\n"
+            "  else: raise SystemExit('same-UID process added the unit group')\n"
             "request = {'mode': 'extract', 'source': source, 'format': '.txt', 'output': output, "
             "'expected_sha256': digest, 'expected_size_bytes': int(size), 'max_file_bytes': 1024}\n"
             "payload = json.dumps(request, separators=(',', ':')).encode()\n"
@@ -322,7 +331,11 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
             "client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)\n"
             "try:\n"
             "  client.settimeout(30)\n"
-            "  client.connect('/run/kiber-analyst-document-sandbox.sock')\n"
+            "  try:\n"
+            "    client.connect('/run/kiber-analyst-document-sandbox.sock')\n"
+            "  except PermissionError:\n"
+            "    print(json.dumps({'ok': False, 'code': 'SOCKET_ACCESS_DENIED'}))\n"
+            "    raise SystemExit(0)\n"
             "  challenge = client.recv(len(b'KIBER-DOCUMENT-SANDBOX/1') + 1)\n"
             "  if challenge != b'KIBER-DOCUMENT-SANDBOX/1': "
             "raise SystemExit('sandbox identity handshake failed')\n"
@@ -343,15 +356,15 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
             "systemd-run", "--quiet", "--collect", "--wait", "--pipe",
             f"--unit={outsider_unit.removesuffix('.service')}",
             f"--uid={worker_uid}", f"--gid={worker_gid}",
-            "--property=SupplementaryGroups=kiber-document-sandbox-client",
             "/usr/bin/python3.12", "-I", "-S", str(client_script),
-            str(source), str(output), source_digest, str(len(source_bytes)), timeout=45,
+            str(source), str(output), source_digest, str(len(source_bytes)),
+            str(config["worker_socket_gid"]), "0", timeout=45,
         )
         assert outsider.returncode == 0, f"same-UID outsider probe failed: {outsider.stderr}"
         assert json.loads(outsider.stdout) == {
-            "ok": False, "code": "SANDBOX_CALLER_DENIED",
+            "ok": False, "code": "SOCKET_ACCESS_DENIED",
         }
-        assert not output.exists(), "same-UID process outside the worker cgroup reached the parser"
+        assert not output.exists(), "same-UID process without the unit group reached the parser"
 
         launched = _run(
             "systemd-run", "--quiet", "--collect", "--wait", "--pipe",
@@ -359,7 +372,8 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
             f"--uid={worker_uid}", f"--gid={worker_gid}",
             "--property=SupplementaryGroups=kiber-document-sandbox-client",
             "/usr/bin/python3.12", "-I", "-S", str(client_script),
-            str(source), str(output), source_digest, str(len(source_bytes)), timeout=45,
+            str(source), str(output), source_digest, str(len(source_bytes)),
+            str(config["worker_socket_gid"]), "1", timeout=45,
         )
         assert launched.returncode == 0, f"authorized worker request failed: {launched.stderr}"
         worker_response = json.loads(launched.stdout)

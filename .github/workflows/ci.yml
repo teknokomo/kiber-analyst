@@ -183,6 +183,7 @@ jobs:
             --shell /usr/sbin/nologin kiber-worker
           worker_uid="$(id -u kiber-worker)"
           worker_gid="$(id -g kiber-worker)"
+          worker_socket_gid="$(getent group kiber-document-sandbox-client | cut -d: -f3)"
           site_dir=/opt/kiber-analyst/.venv/lib/python3.12/site-packages
           sudo install -d -o root -g root -m 0755 "$site_dir"
           sudo cp -a src/kiber_analyst "$site_dir/"
@@ -200,7 +201,7 @@ jobs:
             "version": 1,
             "service_uid": $worker_uid,
             "worker_uid": $worker_uid,
-            "worker_cgroup": "/system.slice/kiber-document-sandbox-acceptance-worker.service",
+            "worker_socket_gid": $worker_socket_gid,
             "service_cgroup": "/system.slice/kiber-analyst-document-sandbox.service",
             "worker_executable": "/usr/bin/python3.12",
             "python_executable": "/usr/bin/python3.12",
