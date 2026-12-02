@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import shlex
@@ -65,6 +66,48 @@ def test_client_sends_query_as_one_rpc_argument(monkeypatch, capsys):
     broker_client.handle(args)
     capsys.readouterr()
     assert captured['args'] == ['search', SOURCE, 'Example Station', '5']
+
+
+def test_document_upload_uses_dedicated_transfer_socket_config(monkeypatch, capsys):
+    captured = {}
+
+    def upload(**kwargs):
+        captured.update(kwargs)
+        return {"status": "ready", "upload_id": "upload-id"}
+
+    monkeypatch.setattr(
+        "kiber_analyst.document_transfer.client_upload", upload,
+    )
+    monkeypatch.setattr(
+        "kiber_analyst.document_control._load_client_socket",
+        lambda: "/run/kiber-analyst-document-transfer/document-transfer.sock",
+    )
+    monkeypatch.setattr("sys.stdin", type("Input", (), {"buffer": io.BytesIO(b"doc")})())
+    broker_client.handle([
+        "document-upload", "project-a", "document:guide", "Guide", "txt", "3",
+        hashlib.sha256(b"doc").hexdigest(),
+    ])
+    capsys.readouterr()
+    assert captured["socket_path"] == "/run/kiber-analyst-document-transfer/document-transfer.sock"
+
+
+def test_document_upload_reports_client_config_failure_without_traceback(monkeypatch, capsys):
+    monkeypatch.setattr(
+        "kiber_analyst.document_control._load_client_socket",
+        lambda: (_ for _ in ()).throw(ValueError("DOCUMENT_TRANSFER_CONFIG_INVALID")),
+    )
+    monkeypatch.setattr("sys.stdin", type("Input", (), {"buffer": io.BytesIO(b"doc")})())
+    with pytest.raises(SystemExit) as exc_info:
+        broker_client.handle([
+            "document-upload", "project-a", "document:guide", "Guide", "txt", "3",
+            hashlib.sha256(b"doc").hexdigest(),
+        ])
+    captured = capsys.readouterr()
+    assert exc_info.value.code == 1
+    assert json.loads(captured.out) == {
+        "ok": False, "error_code": "DOCUMENT_TRANSFER_CONFIG_INVALID",
+    }
+    assert "Traceback" not in captured.err
 
 
 @pytest.mark.parametrize(

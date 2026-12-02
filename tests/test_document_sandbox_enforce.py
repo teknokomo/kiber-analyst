@@ -13,12 +13,14 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 
 import pytest
 
+from kiber_analyst import broker
 from kiber_analyst.document_sandbox_protocol import IDENTITY_CHALLENGE
 
 ROOT = Path(__file__).parents[1]
@@ -252,11 +254,22 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
     socket_started = False
     acceptance_id = uuid.uuid4().hex
     data_root = Path(str(config["data_root"]))
-    source = data_root / "document-uploads" / f"enforce-{acceptance_id}.txt"
+    source: Path | None = None
+    upload_manifest: Path | None = None
     output_dir = data_root / "document-work" / f"enforce-{acceptance_id}"
     output = output_dir / "segments.jsonl"
     client_script: Path | None = None
+    transfer_config_path: Path | None = None
+    transfer_unit: str | None = None
+    broker_runtime: Path | None = None
+    broker_socket: Path | None = None
+    broker_server = None
+    broker_thread: threading.Thread | None = None
+    broker_state: Path | None = None
+    broker_ready: threading.Event | None = None
+    broker_start_errors: list[BaseException] = []
     primary_error: BaseException | None = None
+    cleanup_errors: list[str] = []
     try:
         worker_unit_state = _run(
             "systemctl", "show", "--property", "LoadState", "--value",
@@ -359,14 +372,231 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         worker_gid = pwd.getpwuid(worker_uid).pw_gid
         source_bytes = b"AppArmor enforce acceptance extraction\n"
         source_digest = hashlib.sha256(source_bytes).hexdigest()
-        source_fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
-        try:
-            written = os.write(source_fd, source_bytes)
-            assert written == len(source_bytes)
-            os.fsync(source_fd)
-        finally:
-            os.close(source_fd)
-        os.chown(source, worker_uid, worker_gid, follow_symlinks=False)
+        transfer_gid = grp.getgrnam("kiber-document-transfer-acceptance").gr_gid
+        broker_socket_gid = grp.getgrnam("kiber-broker-socket").gr_gid
+        broker_client = pwd.getpwnam("kiber-broker-client")
+        exporter = pwd.getpwnam("nobody")
+        assert transfer_gid not in os.getgrouplist(
+            pwd.getpwuid(worker_uid).pw_name, worker_gid,
+        ), "dedicated transfer GID must not be an NSS group of the worker"
+
+        protected_directories = (
+            data_root,
+            data_root / "document-uploads",
+            data_root / "document-store",
+            data_root / "document-work",
+        )
+        ownership_before = {
+            path: (path.stat().st_uid, path.stat().st_gid, stat.S_IMODE(path.stat().st_mode))
+            for path in protected_directories
+        }
+
+        broker_runtime = Path("/run") / f"kiber-document-broker-acceptance-{acceptance_id}"
+        broker_runtime.mkdir(mode=0o711)
+        broker_runtime.chmod(0o711)
+        broker_socket = broker_runtime / "broker.sock"
+        broker_server = broker._BrokerUnixStreamServer(str(broker_socket), broker.Handler)
+        broker_server.client_uids = frozenset({broker_client.pw_uid})
+        broker_server.document_transfer_uid = worker_uid
+        broker_server.document_transfer_gid = transfer_gid
+        broker_socket.chmod(0o660)
+        os.chown(broker_socket, 0, broker_socket_gid)
+        broker_socket_info = broker_socket.lstat()
+        assert (broker_socket_info.st_uid, broker_socket_info.st_gid,
+                stat.S_IMODE(broker_socket_info.st_mode)) == (0, broker_socket_gid, 0o660)
+
+        broker_state = broker_runtime / "state"
+        broker_state.mkdir(mode=0o700)
+        (broker_state / "broker").mkdir(mode=0o700)
+
+        def broker_worker_api(action: str, **_kwargs) -> dict[str, object]:
+            if action == "project-catalog":
+                return {"projects": [
+                    {"slug": "project-canary", "title": "Synthetic canary"},
+                    {"slug": "project-other", "title": "Isolated project"},
+                ]}
+            raise broker.JobsError("UNEXPECTED_ACCEPTANCE_WORKER_CALL")
+
+        broker_ready = threading.Event()
+
+        def serve_broker() -> None:
+            try:
+                broker_instance = broker.Broker(
+                    broker_state, {}, worker_api=broker_worker_api,
+                    authorized_projects={"project-canary"},
+                )
+                broker_server.broker = broker_instance
+            except BaseException as exc:  # surface setup failures in the parent test
+                broker_start_errors.append(exc)
+                broker_ready.set()
+                return
+            broker_ready.set()
+            try:
+                broker_server.serve_forever()
+            finally:
+                broker_instance.db.close()
+
+        broker_thread = threading.Thread(target=serve_broker, daemon=True)
+        broker_thread.start()
+        assert broker_ready.wait(timeout=10), "test broker did not finish startup"
+        assert not broker_start_errors, f"test broker startup failed: {broker_start_errors!r}"
+
+        transfer_runtime_name = f"kiber-document-transfer-acceptance-{acceptance_id}"
+        transfer_socket = Path("/run") / transfer_runtime_name / "document-transfer.sock"
+        transfer_config_path = Path("/run") / f"{transfer_runtime_name}.json"
+        transfer_config = {
+            "version": 1,
+            "socket_path": str(transfer_socket),
+            "data_root": str(data_root),
+            "broker_socket": str(broker_socket),
+            "allowed_uids": [exporter.pw_uid],
+            "socket_gid": exporter.pw_gid,
+            "storage_limit_bytes": 8_000_000_000,
+            "min_free_bytes": 0,
+        }
+        transfer_config_path.write_text(json.dumps(transfer_config), encoding="utf-8")
+        transfer_config_path.chmod(0o644)
+        release_root = Path(str(config["site_dir"])).parents[3]
+        transfer_executable = release_root / ".venv/bin/kiber-analyst-document-transferd"
+        transfer_python = release_root / ".venv/bin/python"
+        transfer_unit = f"kiber-document-transfer-acceptance-{acceptance_id}.service"
+        transfer_start = _run(
+            "systemd-run", "--quiet", "--collect",
+            f"--unit={transfer_unit.removesuffix('.service')}",
+            "--property=Type=exec", "--property=User=kiber-worker",
+            "--property=Group=kiber-document-transfer-acceptance",
+            "--property=SupplementaryGroups=kiber-broker-socket nogroup",
+            f"--property=RuntimeDirectory={transfer_runtime_name}",
+            "--property=RuntimeDirectoryMode=0711", "--property=NoNewPrivileges=yes",
+            "--property=PrivateTmp=yes", "--property=ProtectSystem=strict",
+            "--property=ProtectHome=yes",
+            f"--property=ReadWritePaths={data_root} /run/{transfer_runtime_name}",
+            "--property=RestrictAddressFamilies=AF_UNIX",
+            str(transfer_executable), "--config", str(transfer_config_path), timeout=30,
+        )
+        assert transfer_start.returncode == 0, (
+            f"systemd could not start the restricted transfer service: {transfer_start.stderr}"
+        )
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not transfer_socket.exists():
+            time.sleep(0.1)
+        assert transfer_socket.exists(), "systemd transfer service did not create its socket"
+        assert _systemd_value(transfer_unit, "ActiveState") == "active"
+        transfer_runtime = transfer_socket.parent
+        runtime_info = transfer_runtime.lstat()
+        assert runtime_info.st_uid == worker_uid and stat.S_IMODE(runtime_info.st_mode) == 0o711
+        transfer_socket_info = transfer_socket.lstat()
+        assert (transfer_socket_info.st_uid, transfer_socket_info.st_gid,
+                stat.S_IMODE(transfer_socket_info.st_mode)) == (
+                    worker_uid, exporter.pw_gid, 0o660,
+                )
+
+        rpc_script = (
+            "import json,socket,sys\n"
+            "client=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\n"
+            "client.connect(sys.argv[1]); client.sendall(json.dumps(json.loads(sys.argv[2])).encode()+b'\\n')\n"
+            "print(client.makefile('rb').readline().decode(),end='')\n"
+        )
+
+        def broker_rpc(name: str, user: str, group: str, command: list[str]) -> dict[str, object]:
+            result = _run(
+                "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+                f"--unit=kiber-broker-acceptance-{name}-{acceptance_id}",
+                f"--uid={user}", f"--gid={group}",
+                "--property=SupplementaryGroups=kiber-broker-socket",
+                "/usr/bin/python3.12", "-I", "-S", "-c", rpc_script,
+                str(broker_socket), json.dumps(command), timeout=30,
+            )
+            assert result.returncode == 0, f"broker RPC probe failed: {result.stderr}"
+            return json.loads(result.stdout)
+
+        assert broker_rpc(
+            "ordinary-client", broker_client.pw_name, "kiber-broker-client", ["project-list"],
+        ) == {"ok": True, "projects": [
+            {"slug": "project-canary", "title": "Synthetic canary"},
+        ]}
+        assert broker_rpc(
+            "transfer-denied", "kiber-worker", "kiber-document-transfer-acceptance",
+            ["project-list"],
+        ) == {"ok": False, "error_code": "COMMAND_NOT_ALLOWED"}
+        assert broker_rpc(
+            "same-uid-wrong-gid", "kiber-worker", "kiber-worker", ["project-list"],
+        ) == {"ok": False, "error_code": "PEER_NOT_ALLOWED"}
+
+        upload_script = (
+            "import hashlib,io,json,sys\n"
+            "from kiber_analyst.document_transfer import DocumentTransferError,client_upload\n"
+            "payload=sys.stdin.buffer.read()\n"
+            "try:\n"
+            " result=client_upload(project=sys.argv[2],source_id='document:acceptance',"
+            "title='Canary',extension='txt',size_bytes=len(payload),"
+            "sha256=hashlib.sha256(payload).hexdigest(),stream=io.BytesIO(payload),"
+            "socket_path=sys.argv[1])\n"
+            " print(json.dumps({'ok':True,**result}))\n"
+            "except DocumentTransferError as exc:\n"
+            " print(json.dumps({'ok':False,'error_code':exc.code})); sys.exit(1)\n"
+        )
+
+        def upload_as(
+            user: str, group: str, extra_groups: tuple[str, ...], project: str, suffix: str,
+        ) -> subprocess.CompletedProcess[bytes]:
+            command = [
+                "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+                f"--unit=kiber-document-upload-{suffix}-{acceptance_id}",
+                f"--uid={user}", f"--gid={group}",
+                "--property=NoNewPrivileges=yes", "--property=RestrictAddressFamilies=AF_UNIX",
+            ]
+            if extra_groups:
+                command.append(f"--property=SupplementaryGroups={' '.join(extra_groups)}")
+            command.extend([
+                str(transfer_python), "-c", upload_script, str(transfer_socket), project,
+            ])
+            return subprocess.run(
+                command,
+                input=source_bytes, check=False, capture_output=True, timeout=45,
+            )
+
+        def upload_as_exporter(project: str, suffix: str) -> subprocess.CompletedProcess[bytes]:
+            return upload_as(
+                exporter.pw_name, grp.getgrgid(exporter.pw_gid).gr_name, (), project, suffix,
+            )
+
+        uploaded = upload_as_exporter("project-canary", "allowed")
+        assert uploaded.returncode == 0, uploaded.stderr.decode("utf-8", "replace")
+        upload_result = json.loads(uploaded.stdout)
+        assert upload_result.get("ok") is True and upload_result.get("status") == "staged"
+        source = data_root / "document-uploads" / f"{upload_result['upload_id']}.txt"
+        upload_manifest = data_root / "document-uploads" / f"{upload_result['upload_id']}.json"
+        assert source.is_file() and upload_manifest.is_file()
+        source_info = source.lstat()
+        assert (stat.S_ISREG(source_info.st_mode), source_info.st_uid, source_info.st_gid,
+                source_info.st_nlink, stat.S_IMODE(source_info.st_mode)) == (
+                    True, worker_uid, transfer_gid, 1, 0o600,
+                )
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == source_digest
+        manifest = json.loads(upload_manifest.read_text(encoding="utf-8"))
+        assert manifest["project"] == "project-canary"
+        assert manifest["source_id"] == "document:acceptance"
+        assert manifest["sha256"] == source_digest
+        denied_upload = upload_as_exporter("project-other", "denied")
+        assert denied_upload.returncode == 1
+        assert json.loads(denied_upload.stdout) == {
+            "ok": False, "error_code": "PROJECT_NOT_ALLOWED",
+        }
+        denied_uid_upload = upload_as(
+            broker_client.pw_name, "kiber-broker-client", ("nogroup",),
+            "project-canary", "unauthorized-uid",
+        )
+        assert denied_uid_upload.returncode == 1
+        assert json.loads(denied_uid_upload.stdout) == {
+            "ok": False, "error_code": "DOCUMENT_UPLOAD_PEER_NOT_ALLOWED",
+        }
+        assert len(list((data_root / "document-uploads").glob("*.json"))) == 1
+        assert ownership_before == {
+            path: (path.stat().st_uid, path.stat().st_gid, stat.S_IMODE(path.stat().st_mode))
+            for path in protected_directories
+        }, "transfer setup changed a pre-existing worker directory owner or mode"
+
         output_dir.mkdir(mode=0o700)
         os.chown(output_dir, worker_uid, worker_gid, follow_symlinks=False)
 
@@ -466,9 +696,45 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
             output_dir.rmdir()
         except FileNotFoundError:
             pass
-        source.unlink(missing_ok=True)
+        if transfer_unit is not None:
+            try:
+                transfer_stop = _run("systemctl", "stop", transfer_unit, timeout=25)
+                if transfer_stop.returncode != 0:
+                    cleanup_errors.append("systemd could not stop the acceptance transfer service")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                cleanup_errors.append(f"transfer service stop failed ({type(exc).__name__})")
+        if broker_server is not None:
+            try:
+                if broker_thread is not None and broker_thread.is_alive():
+                    broker_server.shutdown()
+                broker_server.server_close()
+            except OSError as exc:
+                cleanup_errors.append(f"broker test socket cleanup failed ({type(exc).__name__})")
+        if broker_thread is not None:
+            broker_thread.join(timeout=3)
+            if broker_thread.is_alive():
+                cleanup_errors.append("broker test server remained active after shutdown")
+        if source is not None:
+            source.unlink(missing_ok=True)
+        if upload_manifest is not None:
+            upload_manifest.unlink(missing_ok=True)
+        if transfer_config_path is not None:
+            transfer_config_path.unlink(missing_ok=True)
+        if broker_socket is not None:
+            broker_socket.unlink(missing_ok=True)
+        if broker_state is not None:
+            try:
+                if broker_state.parent != broker_runtime or broker_state.is_symlink():
+                    raise OSError("test broker state path changed")
+                shutil.rmtree(broker_state)
+            except OSError as exc:
+                cleanup_errors.append(f"broker test state cleanup failed ({type(exc).__name__})")
+        if broker_runtime is not None:
+            try:
+                broker_runtime.rmdir()
+            except OSError as exc:
+                cleanup_errors.append(f"broker runtime cleanup failed ({type(exc).__name__})")
         if socket_started:
-            cleanup_errors: list[str] = []
             try:
                 socket_stop = _run("systemctl", "stop", SOCKET, timeout=25)
                 if socket_stop.returncode != 0:

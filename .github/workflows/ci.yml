@@ -150,6 +150,45 @@ jobs:
       - name: Exercise the restricted document upload with separate UIDs
         run: pytest -v tests/test_document_transfer_uid.py
 
+  document-transfer-broker-systemd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install disposable broker test dependencies
+        run: python -m pip install -e '.[test,documents]'
+      - name: Create isolated broker identities
+        run: |
+          sudo groupadd --system kiber-broker-client
+          sudo groupadd --system kiber-broker-transfer
+          sudo groupadd --system kiber-export
+          sudo useradd --system --gid kiber-broker-client --no-create-home \
+            --home-dir /nonexistent --shell /usr/sbin/nologin kiber-broker-client
+          sudo useradd --system --gid kiber-broker-client --no-create-home \
+            --home-dir /nonexistent --shell /usr/sbin/nologin kiber-broker-transfer
+      - name: Test per-message credentials and real systemd UID/GID
+        run: |
+          python_path="$(command -v python)"
+          sudo env PYTHONPATH="$GITHUB_WORKSPACE/src" \
+            KIBER_BROKER_SYSTEMD_TEST=1 \
+            KIBER_BROKER_TEST_CLIENT_USER=kiber-broker-client \
+            KIBER_BROKER_TEST_TRANSFER_USER=kiber-broker-transfer \
+            KIBER_BROKER_TEST_CLIENT_GROUP=kiber-broker-client \
+            KIBER_BROKER_TEST_TRANSFER_GROUP=kiber-broker-transfer \
+            "$python_path" -m pytest -v \
+              tests/test_broker_peer_identity.py \
+              tests/test_document_transfer_deploy.py
+          transferd_path="$(command -v kiber-analyst-document-transferd)"
+          sed "s|/opt/kiber-analyst/.venv/bin/kiber-analyst-document-transferd|$transferd_path|" \
+            deploy/systemd/kiber-analyst-document-transfer.service \
+            > "$RUNNER_TEMP/kiber-analyst-document-transfer.service"
+          systemd-analyze verify \
+            "$RUNNER_TEMP/kiber-analyst-document-transfer.service"
+
   document-sandbox-enforce:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -190,8 +229,13 @@ jobs:
           sudo groupadd --system kiber-worker
           sudo groupadd --system kiber-sandbox-service
           sudo groupadd --system kiber-document-sandbox-client
+          sudo groupadd --system kiber-document-transfer-acceptance
+          sudo groupadd --system kiber-broker-socket
+          sudo groupadd --system kiber-broker-client
           sudo useradd --system --gid kiber-worker --home-dir /nonexistent \
             --shell /usr/sbin/nologin kiber-worker
+          sudo useradd --system --gid kiber-broker-client --home-dir /nonexistent \
+            --shell /usr/sbin/nologin kiber-broker-client
           worker_uid="$(id -u kiber-worker)"
           worker_socket_gid="$(getent group kiber-document-sandbox-client | cut -d: -f3)"
           package_version="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"

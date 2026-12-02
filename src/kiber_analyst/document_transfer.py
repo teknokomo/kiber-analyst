@@ -128,6 +128,7 @@ def _upload_root(data_root: Path) -> Path:
 
 def _verify_directory_chain(
     path: Path, *, create: bool = False, final_owner: int | None = None,
+    allow_final_search: bool = False,
 ) -> None:
     """Reject symlinked or untrusted path components before using storage."""
     absolute = Path(os.path.abspath(path))
@@ -147,7 +148,9 @@ def _verify_directory_chain(
                 _fail("DOCUMENT_STORAGE_UNSAFE")
             if is_final and final_owner is not None and info.st_uid != final_owner:
                 _fail("DOCUMENT_STORAGE_UNSAFE")
-            if is_final and stat.S_IMODE(info.st_mode) & 0o077:
+            final_mode = stat.S_IMODE(info.st_mode)
+            if (is_final and final_mode & 0o077
+                    and not (allow_final_search and final_mode == 0o711)):
                 _fail("DOCUMENT_STORAGE_UNSAFE")
             if stat.S_IMODE(info.st_mode) & 0o022:
                 if not (info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)):
@@ -158,6 +161,17 @@ def _verify_directory_chain(
         raise
     except OSError:
         _fail("DOCUMENT_STORAGE_UNAVAILABLE")
+
+
+def _verify_socket_directory(path: Path) -> None:
+    """Require the service-owned, non-writable directory created by systemd."""
+    try:
+        info = path.lstat()
+    except OSError:
+        _fail("DOCUMENT_TRANSFER_SOCKET_DIRECTORY_UNSAFE")
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o711):
+        _fail("DOCUMENT_TRANSFER_SOCKET_DIRECTORY_UNSAFE")
 
 
 def _load_manifest(upload_id: str, data_root: Path) -> dict[str, Any]:
@@ -687,7 +701,8 @@ def serve(config: dict[str, Any], *, authorize=None) -> None:
             return _authorize_via_broker(config, project, source_id)
     socket_path = config["socket_path"]
     parent = Path(socket_path).parent
-    _verify_directory_chain(parent)
+    _verify_directory_chain(parent, final_owner=os.geteuid(), allow_final_search=True)
+    _verify_socket_directory(parent)
     if Path(socket_path).exists() or Path(socket_path).is_symlink():
         _fail("DOCUMENT_TRANSFER_SOCKET_EXISTS")
     _upload_root(Path(config["data_root"]))
