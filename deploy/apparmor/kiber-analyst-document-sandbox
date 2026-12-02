@@ -72,14 +72,8 @@ profile kiber-analyst-document-sandbox flags=(attach_disconnected,mediate_delete
   owner /proc/[0-9]*/uid_map rw,
   owner /proc/[0-9]*/gid_map rw,
   owner /proc/[0-9]*/setgroups w,
-  /proc/[0-9]*/attr/current r,
-  /proc/[0-9]*/stat r,
   /proc/[0-9]*/ r,
   /proc/[0-9]*/cgroup r,
-  /proc/[0-9]*/exe r,
-  # SO_PEERCRED authorization reads peer proc metadata. `read` is only the
-  # procfs read permission; no ptrace attach/trace permission is granted.
-  ptrace (read) peer=unconfined,
 
   /var/ r,
   /var/lib/ r,
@@ -92,8 +86,8 @@ profile kiber-analyst-document-sandbox flags=(attach_disconnected,mediate_delete
   owner @{KIBER_DATA}/document-work/**/ rw,
   owner @{KIBER_DATA}/document-work/** rwkl,
 
-  # The service inspects the activated listener and SO_PEERCRED, then sets a
-  # bounded socket timeout on each accepted peer.
+  # The service uses SO_PEERCRED plus per-message SCM_CREDENTIALS/SCM_PIDFD;
+  # no ptrace permission or peer executable inspection is required.
   unix (accept, receive, send, getopt, setopt) type=seqpacket,
   signal (send, receive) peer=kiber-analyst-document-sandbox,
   # Permit the service manager's normal stop sequence, and no other signals

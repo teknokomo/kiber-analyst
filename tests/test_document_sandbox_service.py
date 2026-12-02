@@ -38,6 +38,21 @@ def _request(source: Path, output: Path, digest: str, size: int) -> dict[str, ob
     }
 
 
+def _send_request(
+    client: socket.socket, payload: bytes, descriptors: list[int] | None = None,
+) -> None:
+    challenge = client.recv(len(service.IDENTITY_CHALLENGE) + 1)
+    assert challenge == service.IDENTITY_CHALLENGE
+    ancillary = []
+    if descriptors:
+        ancillary.append((
+            socket.SOL_SOCKET, socket.SCM_RIGHTS,
+            array.array("i", descriptors).tobytes(),
+        ))
+    sent = client.sendmsg([payload], ancillary)
+    assert sent == len(payload)
+
+
 def test_service_accepts_fixed_read_only_fd_request_over_seqpacket(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -78,6 +93,20 @@ def test_service_accepts_fixed_read_only_fd_request_over_seqpacket(
             return json.dumps({"ok": True, "report": report}).encode()
 
         monkeypatch.setattr(service, "_run_parser", parse_locally)
+        original_readlink = os.readlink
+
+        def deny_peer_executable(path, *args, **kwargs):
+            if str(path).startswith("/proc/") and str(path).endswith("/exe"):
+                raise PermissionError("synthetic proc executable denial")
+            return original_readlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(service.os, "readlink", deny_peer_executable)
+        monkeypatch.setattr(
+            service.os, "pidfd_open",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                AssertionError("authorization must use kernel-bound socket pidfds")
+            ),
+        )
         server_connection, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         thread = threading.Thread(
             target=service.serve_connection, args=(server_connection, config),
@@ -85,10 +114,7 @@ def test_service_accepts_fixed_read_only_fd_request_over_seqpacket(
         thread.start()
         # socketpair credentials refer to the current same-UID process, which is
         # the configured worker identity in this isolated unit test.
-        client.sendmsg(
-            [json.dumps(request, separators=(",", ":")).encode()],
-            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [source_fd]).tobytes())],
-        )
+        _send_request(client, json.dumps(request, separators=(",", ":")).encode(), [source_fd])
         response = json.loads(client.recv(64 * 1024))
         client.close()
         thread.join(timeout=5)
@@ -100,18 +126,12 @@ def test_service_accepts_fixed_read_only_fd_request_over_seqpacket(
         os.close(source_fd)
 
 
-@pytest.mark.parametrize("mismatch", ["cgroup", "executable"])
-def test_same_uid_process_outside_worker_identity_is_denied(
-    tmp_path: Path, mismatch: str,
-) -> None:
+def test_same_uid_process_outside_worker_cgroup_is_denied(tmp_path: Path) -> None:
     import subprocess
 
-    actual_executable = Path(os.readlink("/proc/self/exe"))
-    config = _config(tmp_path / "data", worker_executable=actual_executable)
-    if mismatch == "cgroup":
-        config = replace(config, worker_cgroup="/system.slice/unrelated.service")
-    else:
-        config = replace(config, worker_executable=Path("/bin/false"))
+    config = replace(
+        _config(tmp_path / "data"), worker_cgroup="/system.slice/unrelated.service",
+    )
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     path = tmp_path / "denied.sock"
     listener.bind(str(path))
@@ -125,7 +145,9 @@ def test_same_uid_process_outside_worker_identity_is_denied(
     thread.start()
     child_code = (
         "import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET); "
-        "s.connect(sys.argv[1]); s.send(b'{\\\"mode\\\":\\\"probe\\\"}'); "
+        "s.connect(sys.argv[1]); "
+        "assert s.recv(len(b'KIBER-DOCUMENT-SANDBOX/1')+1)==b'KIBER-DOCUMENT-SANDBOX/1'; "
+        "s.send(b'{\\\"mode\\\":\\\"probe\\\"}'); "
         "print(s.recv(4096).decode()); s.close()"
     )
     result = subprocess.run(
@@ -137,6 +159,333 @@ def test_same_uid_process_outside_worker_identity_is_denied(
     assert not thread.is_alive()
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {"ok": False, "code": "SANDBOX_CALLER_DENIED"}
+
+
+def test_packet_sent_before_service_identity_challenge_is_rejected(
+    tmp_path: Path,
+) -> None:
+    config = replace(
+        _config(tmp_path / "data"), worker_cgroup="/system.slice/unrelated.service",
+    )
+    server_connection, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    # Model a client that writes immediately after connect, before the activated
+    # service can enable SO_PASSCRED/SO_PASSPIDFD on the accepted socket.
+    client.send(b'{"mode":"probe"}')
+    thread = threading.Thread(
+        target=service.serve_connection, args=(server_connection, config),
+    )
+    thread.start()
+    assert client.recv(len(service.IDENTITY_CHALLENGE) + 1) == service.IDENTITY_CHALLENGE
+    response = json.loads(client.recv(1024))
+    client.close()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert response == {"ok": False, "code": "SANDBOX_CALLER_DENIED"}
+
+
+def test_connected_socket_passed_to_child_is_rejected_for_actual_sender(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    config = _config(tmp_path / "data")
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    path = tmp_path / "passed.sock"
+    listener.bind(str(path))
+    listener.listen(1)
+    listener.settimeout(5)
+    server_thread = threading.Thread(
+        target=lambda: service.serve_connection(listener.accept()[0], config),
+    )
+    server_thread.start()
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    client.connect(str(path))
+    assert client.recv(len(service.IDENTITY_CHALLENGE) + 1) == service.IDENTITY_CHALLENGE
+    child_code = (
+        "import socket,sys; s=socket.socket(fileno=int(sys.argv[1])); "
+        "s.send(b'{\\\"mode\\\":\\\"probe\\\"}'); print(s.recv(4096).decode()); s.close()"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", child_code, str(client.fileno())],
+        pass_fds=(client.fileno(),), check=False, capture_output=True, text=True, timeout=10,
+    )
+    client.close()
+    listener.close()
+    server_thread.join(timeout=5)
+    assert not server_thread.is_alive()
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == {"ok": False, "code": "SANDBOX_CALLER_DENIED"}
+
+
+def test_socket_created_by_child_and_passed_to_parent_is_rejected(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    config = _config(tmp_path / "data")
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    path = tmp_path / "reverse-passed.sock"
+    listener.bind(str(path))
+    listener.listen(1)
+    listener.settimeout(5)
+    server_thread = threading.Thread(
+        target=lambda: service.serve_connection(listener.accept()[0], config),
+    )
+    server_thread.start()
+    parent_control, child_control = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    child_code = (
+        "import array,socket,sys; control=socket.socket(fileno=int(sys.argv[1])); "
+        "client=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET); client.connect(sys.argv[2]); "
+        "assert client.recv(len(b'KIBER-DOCUMENT-SANDBOX/1')+1)==b'KIBER-DOCUMENT-SANDBOX/1'; "
+        "control.sendmsg([b'F'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,"
+        "array.array('i',[client.fileno()]).tobytes())]); "
+        "control.recv(1); client.close(); control.close()"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(child_control.fileno()), str(path)],
+        pass_fds=(child_control.fileno(),), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    child_control.close()
+    try:
+        payload, ancillary, flags, _ = parent_control.recvmsg(
+            1, socket.CMSG_SPACE(array.array("i").itemsize),
+        )
+        assert payload == b"F" and not flags
+        descriptors = array.array("i")
+        for level, kind, data in ancillary:
+            if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                usable = len(data) - len(data) % descriptors.itemsize
+                descriptors.frombytes(data[:usable])
+        assert len(descriptors) == 1
+        client = socket.socket(fileno=descriptors[0])
+        assert client.send(b'{"mode":"probe"}') == len(b'{"mode":"probe"}')
+        response = json.loads(client.recv(4096))
+        client.close()
+        assert response == {"ok": False, "code": "SANDBOX_CALLER_DENIED"}
+    finally:
+        parent_control.send(b"X")
+        parent_control.close()
+        child.wait(timeout=5)
+        listener.close()
+        server_thread.join(timeout=5)
+    assert child.returncode == 0
+    assert not server_thread.is_alive()
+
+
+def test_closed_peer_pidfd_rejects_queued_request_after_sender_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    config = _config(tmp_path / "data")
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    path = tmp_path / "exited.sock"
+    listener.bind(str(path))
+    listener.listen(1)
+    listener.settimeout(5)
+    packet_read = threading.Event()
+    release_auth = threading.Event()
+    original_read_packet = service._read_packet
+    checked: list[tuple[bool, int | None, int | None]] = []
+
+    def delay_after_receive(connection):
+        packet = original_read_packet(connection)
+        packet_read.set()
+        assert release_auth.wait(5)
+        return packet
+
+    original_peer_allowed = service._peer_allowed
+
+    def capture_auth(connected, connected_pidfd, sender, sender_pidfd, current_config):
+        result = original_peer_allowed(
+            connected, connected_pidfd, sender, sender_pidfd, current_config,
+        )
+        checked.append((
+            result,
+            service._pidfd_target_pid(connected_pidfd),
+            service._pidfd_target_pid(sender_pidfd) if sender_pidfd is not None else None,
+        ))
+        return result
+
+    monkeypatch.setattr(service, "_read_packet", delay_after_receive)
+    monkeypatch.setattr(service, "_peer_allowed", capture_auth)
+    server_thread = threading.Thread(
+        target=lambda: service.serve_connection(listener.accept()[0], config),
+    )
+    server_thread.start()
+    child_code = (
+        "import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET); "
+        "s.connect(sys.argv[1]); "
+        "assert s.recv(len(b'KIBER-DOCUMENT-SANDBOX/1')+1)==b'KIBER-DOCUMENT-SANDBOX/1'; "
+        "s.send(b'{\\\"mode\\\":\\\"probe\\\"}'); print('sent',flush=True); s.close()"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert packet_read.wait(5), "server did not receive the queued request"
+        stdout, stderr = child.communicate(timeout=5)
+        assert child.returncode == 0, stderr
+        assert stdout.strip() == "sent"
+    finally:
+        release_auth.set()
+        listener.close()
+        server_thread.join(timeout=5)
+    assert not server_thread.is_alive()
+    assert len(checked) == 1
+    assert checked[0][0] is False
+    assert checked[0][1:] == (None, None), "pidfds must remain bound to the exited sender"
+
+
+def test_pidfd_socket_features_fail_closed_when_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(service, "pidfd_socket_abi_available", lambda: False)
+    with pytest.raises(RuntimeError, match="SANDBOX_STARTUP_CHECK_FAILED"):
+        service._peer_identity_startup_self_test()
+
+
+def test_dead_pidfd_cannot_become_authorized_by_numeric_pid_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    if not hasattr(os, "pidfd_open"):
+        pytest.skip("pidfd_open is unavailable on this test kernel")
+    child = subprocess.Popen(["/bin/true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pidfd = os.pidfd_open(child.pid, 0)
+    try:
+        child.wait(timeout=5)
+        config = replace(_config(tmp_path / "data"), worker_uid=os.getuid())
+        monkeypatch.setattr(service, "_cgroup_for", lambda _pid: config.worker_cgroup)
+        # Model a later process reusing the old numeric PID. The old kernel pidfd
+        # remains readable after exit and must fail before the numeric value can
+        # be considered.
+        monkeypatch.setattr(service, "_pidfd_target_pid", lambda _fd: child.pid)
+        credentials = (child.pid, os.getuid(), os.getgid())
+        assert service._peer_allowed(credentials, pidfd, credentials, pidfd, config) is False
+    finally:
+        os.close(pidfd)
+
+
+def test_pidfd_socket_features_pass_the_startup_contract() -> None:
+    if not service.pidfd_socket_abi_available():
+        pytest.skip("host architecture has no supported Linux pidfd socket ABI")
+    service._peer_identity_startup_self_test()
+
+
+def test_identity_socket_option_failure_is_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    class UnsupportedSocket:
+        @staticmethod
+        def setsockopt(_level: int, _option: int, _value: int) -> None:
+            raise OSError("option unavailable")
+
+    monkeypatch.setattr(service, "pidfd_socket_abi_available", lambda: True)
+    with pytest.raises(service._IdentityUnavailable):
+        service._enable_message_identity(UnsupportedSocket())  # type: ignore[arg-type]
+
+
+def test_public_client_waits_for_identity_challenge_before_sending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kiber_analyst import document_sandbox as client_api
+
+    path = tmp_path / "client.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener.bind(str(path))
+    listener.listen(1)
+    observed: list[bytes] = []
+    failures: list[BaseException] = []
+
+    def run_server() -> None:
+        try:
+            connection, _ = listener.accept()
+            with connection:
+                connection.send(service.IDENTITY_CHALLENGE)
+                observed.append(connection.recv(service.MAX_REQUEST_BYTES + 1))
+                connection.send(json.dumps({"ok": True, "report": {"status": "accepted"}}).encode())
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            listener.close()
+
+    monkeypatch.setattr(client_api, "_SANDBOX_SOCKET", path)
+    monkeypatch.setattr(client_api, "_check_service_socket", lambda _path: None)
+    thread = threading.Thread(target=run_server)
+    thread.start()
+    result = client_api._call_sandbox_service({"mode": "probe"})
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert failures == []
+    assert observed == [b'{"mode":"probe"}']
+    assert result == {"status": "accepted"}
+
+
+def test_public_client_fails_closed_on_missing_identity_challenge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kiber_analyst import document_sandbox as client_api
+
+    path = tmp_path / "old.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener.bind(str(path))
+    listener.listen(1)
+    observed: list[bytes] = []
+
+    def run_server() -> None:
+        connection, _ = listener.accept()
+        with connection:
+            connection.send(b'{"ok":false,"code":"SANDBOX_UNAVAILABLE"}')
+            observed.append(connection.recv(1024))
+        listener.close()
+
+    monkeypatch.setattr(client_api, "_SANDBOX_SOCKET", path)
+    monkeypatch.setattr(client_api, "_check_service_socket", lambda _path: None)
+    thread = threading.Thread(target=run_server)
+    thread.start()
+    with pytest.raises(client_api.DocumentSandboxError) as error:
+        client_api._call_sandbox_service({"mode": "probe"})
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert error.value.code == "SANDBOX_UNAVAILABLE"
+    assert observed == [b""]
+
+
+def test_sender_cannot_spoof_another_process_with_scm_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+    import struct
+
+    config = _config(tmp_path / "data")
+    server_connection, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    parsed: list[object] = []
+    original_validate = service._validate_request
+
+    def record_validation(*args, **kwargs):
+        parsed.append(True)
+        return original_validate(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_validate_request", record_validation)
+    thread = threading.Thread(
+        target=service.serve_connection, args=(server_connection, config),
+    )
+    thread.start()
+    try:
+        assert client.recv(len(service.IDENTITY_CHALLENGE) + 1) == service.IDENTITY_CHALLENGE
+        forged = struct.pack("iII", os.getpid() + 100000, os.getuid(), os.getgid())
+        with pytest.raises(OSError) as error:
+            client.sendmsg(
+                [b'{"mode":"probe"}'],
+                [(socket.SOL_SOCKET, service.SCM_CREDENTIALS, forged)],
+            )
+        assert error.value.errno == errno.EPERM
+    finally:
+        client.close()
+        thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert parsed == []
 
 
 def test_socket_request_with_extra_rights_closes_every_received_fd(
@@ -158,10 +507,7 @@ def test_socket_request_with_extra_rights_closes_every_received_fd(
         target=service.serve_connection, args=(server_connection, config),
     )
     thread.start()
-    client.sendmsg(
-        [b'{"mode":"probe"}'],
-        [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [one_r, two_r]).tobytes())],
-    )
+    _send_request(client, b'{"mode":"probe"}', [one_r, two_r])
     response = json.loads(client.recv(1024))
     client.close()
     thread.join(timeout=5)
@@ -170,7 +516,8 @@ def test_socket_request_with_extra_rights_closes_every_received_fd(
 
     assert not thread.is_alive()
     assert response == {"ok": False, "code": "SANDBOX_REQUEST_INVALID"}
-    assert len(received) == 2
+    # Two passed descriptors plus the per-message and connect-time pidfds.
+    assert len(received) == 4
     for descriptor in received:
         with pytest.raises(OSError):
             os.fstat(descriptor)
@@ -187,6 +534,21 @@ def test_direct_service_invocation_fails_even_with_forged_activation_environment
     monkeypatch.setenv("LISTEN_FDS", "1")
 
     assert service.main() == 1
+
+
+def test_service_loads_protocol_module_under_systemd_isolated_python() -> None:
+    import subprocess
+
+    script = Path(__file__).parents[1] / "src/kiber_analyst/document_sandbox_service.py"
+    code = (
+        "import runpy,sys; ns=runpy.run_path(sys.argv[1], run_name='sandbox_service_test'); "
+        "assert ns['IDENTITY_CHALLENGE']==b'KIBER-DOCUMENT-SANDBOX/1'"
+    )
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", code, str(script)],
+        check=False, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_service_rejects_path_command_and_extra_fd_substitution(tmp_path: Path) -> None:
@@ -364,10 +726,7 @@ def test_unhashable_json_mode_returns_safe_response_and_closes_received_fd(
     read_fd, write_fd = os.pipe()
     thread = threading.Thread(target=service.serve_connection, args=(server_connection, config))
     thread.start()
-    client.sendmsg(
-        [json.dumps({"mode": mode}).encode()],
-        [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [read_fd]).tobytes())],
-    )
+    _send_request(client, json.dumps({"mode": mode}).encode(), [read_fd])
     response = json.loads(client.recv(1024))
     client.close()
     thread.join(timeout=5)
@@ -376,7 +735,8 @@ def test_unhashable_json_mode_returns_safe_response_and_closes_received_fd(
 
     assert not thread.is_alive()
     assert response == {"ok": False, "code": "SANDBOX_REQUEST_INVALID"}
-    assert len(received) == 1
+    # The passed descriptor, per-message pidfd and connect-time pidfd.
+    assert len(received) == 3
     with pytest.raises(OSError):
         os.fstat(received[0])
 
@@ -617,6 +977,7 @@ def test_main_logs_only_fixed_startup_diagnostic_codes(
     monkeypatch.setattr(service, "_read_config", lambda: object())
     monkeypatch.setattr(service, "_service_allowed", lambda _config: True)
     monkeypatch.setattr(service.socket, "socket", lambda **_kwargs: Listener())
+    monkeypatch.setattr(service, "_peer_identity_startup_self_test", lambda: None)
     monkeypatch.setattr(service, "_startup_self_test", fail_startup)
     monkeypatch.setattr(
         service.os, "environ",

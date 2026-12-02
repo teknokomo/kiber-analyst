@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from kiber_analyst.document_extract import MAX_DOCUMENT_BYTES, MAX_EXTRACTED_TEXT_BYTES
+from kiber_analyst.document_sandbox_protocol import IDENTITY_CHALLENGE, SCM_PIDFD
 
 MAX_WALL_SECONDS = 120
 MAX_RESPONSE_BYTES = 128 * 1024
@@ -272,6 +273,51 @@ def _call_sandbox_service(request: dict[str, Any], *, source_fd: int | None = No
     try:
         connection.settimeout(MAX_WALL_SECONDS + 10)
         connection.connect(str(_SANDBOX_SOCKET))
+        challenge, challenge_ancillary, challenge_flags, _address = connection.recvmsg(
+            MAX_RESPONSE_BYTES + 1,
+            socket.CMSG_SPACE(8 * array.array("i").itemsize),
+            getattr(socket, "MSG_CMSG_CLOEXEC", 0),
+        )
+        challenge_fds: list[int] = []
+        try:
+            for level, kind, data in challenge_ancillary:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    fds = array.array("i")
+                    usable = len(data) - len(data) % fds.itemsize
+                    fds.frombytes(data[:usable])
+                    challenge_fds.extend(fds)
+                    if usable != len(data):
+                        raise DocumentSandboxError(
+                            "SANDBOX_RESPONSE_INVALID", "Document sandbox response is invalid",
+                        )
+                elif level == socket.SOL_SOCKET and kind == SCM_PIDFD:
+                    fds = array.array("i")
+                    usable = len(data) - len(data) % fds.itemsize
+                    fds.frombytes(data[:usable])
+                    challenge_fds.extend(fds)
+            if challenge_flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or challenge_ancillary:
+                raise DocumentSandboxError(
+                    "SANDBOX_RESPONSE_INVALID", "Document sandbox response is invalid",
+                )
+        finally:
+            for descriptor in challenge_fds:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+        if challenge != IDENTITY_CHALLENGE:
+            try:
+                early_result = json.loads(challenge)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                early_result = None
+            if (isinstance(early_result, dict) and early_result.get("ok") is False
+                    and early_result.get("code") in _SAFE_SERVICE_CODES):
+                raise DocumentSandboxError(
+                    early_result["code"], "Document sandbox request failed",
+                )
+            raise DocumentSandboxError(
+                "SANDBOX_UNAVAILABLE", "Document sandbox identity handshake failed",
+            )
         ancillary = []
         if source_fd is not None:
             descriptors = array.array("i", [source_fd])
@@ -285,14 +331,23 @@ def _call_sandbox_service(request: dict[str, Any], *, source_fd: int | None = No
         )
         invalid_ancillary = False
         for level, kind, data in ancillary_data:
-            if level != socket.SOL_SOCKET or kind != socket.SCM_RIGHTS:
+            if level != socket.SOL_SOCKET:
                 invalid_ancillary = True
                 continue
-            fds = array.array("i")
-            usable = len(data) - len(data) % fds.itemsize
-            fds.frombytes(data[:usable])
-            received.extend(fds)
-            invalid_ancillary |= usable != len(data)
+            if kind == socket.SCM_RIGHTS:
+                fds = array.array("i")
+                usable = len(data) - len(data) % fds.itemsize
+                fds.frombytes(data[:usable])
+                received.extend(fds)
+                invalid_ancillary |= usable != len(data)
+            elif kind == SCM_PIDFD:
+                fds = array.array("i")
+                usable = len(data) - len(data) % fds.itemsize
+                fds.frombytes(data[:usable])
+                received.extend(fds)
+                invalid_ancillary |= len(fds) != 1 or usable != len(data)
+            else:
+                invalid_ancillary = True
         if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or invalid_ancillary or received:
             raise DocumentSandboxError("SANDBOX_RESPONSE_INVALID", "Document sandbox response is invalid")
         value = json.loads(payload)

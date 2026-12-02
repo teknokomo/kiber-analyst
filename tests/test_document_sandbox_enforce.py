@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from kiber_analyst.document_sandbox_protocol import IDENTITY_CHALLENGE
+
 ROOT = Path(__file__).parents[1]
 SERVICE = "kiber-analyst-document-sandbox.service"
 SOCKET = "kiber-analyst-document-sandbox.socket"
@@ -87,7 +89,18 @@ def _assert_installed_unit_matches(unit: str, repository_unit: Path) -> str:
     fragment = Path(_systemd_value(unit, "FragmentPath"))
     installed = _assert_root_owned_private_regular_file(fragment)
     assert installed == repository_unit.read_bytes(), "installed systemd unit differs from tested source"
-    assert not _systemd_value(unit, "DropInPaths"), "unit drop-ins make this acceptance test ambiguous"
+    drop_ins = _systemd_value(unit, "DropInPaths")
+    if unit == SERVICE:
+        expected = Path(
+            "/etc/systemd/system/kiber-analyst-document-sandbox.service.d/"
+            "90-test-primary-group.conf"
+        )
+        assert drop_ins == str(expected), "unexpected sandbox-service drop-in"
+        assert _assert_root_owned_private_regular_file(expected) == (
+            b"[Service]\nGroup=kiber-sandbox-service\nSupplementaryGroups=kiber-worker\n"
+        ), "acceptance must use a primary GID distinct from the worker"
+    else:
+        assert not drop_ins, "unexpected socket-unit drop-in"
     return installed.decode("utf-8")
 
 
@@ -157,6 +170,10 @@ def _require_disposable_enforce_host() -> dict[str, object]:
         expected_site / "kiber_analyst/document_extract.py",
         ROOT / "src/kiber_analyst/document_extract.py",
     )
+    _assert_code_matches(
+        expected_site / "kiber_analyst/document_sandbox_protocol.py",
+        ROOT / "src/kiber_analyst/document_sandbox_protocol.py",
+    )
 
     socket_lines = re.findall(
         r"^ListenSequentialPacket=(.+)$",
@@ -213,35 +230,43 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         assert connection is not None, "socket activation did not create the service endpoint"
 
         with connection:
-            connection.sendall(b'{"mode":"probe"}')
-            deadline = time.monotonic() + 300
-            response_bytes: bytes | None = None
-            while response_bytes is None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise AssertionError(
-                        "socket-activated service did not finish startup self-test within 300s\n"
-                        + _startup_diagnostics()
-                    )
-                connection.settimeout(min(1, remaining))
-                try:
-                    response_bytes = connection.recv(4096)
-                except TimeoutError:
-                    service_state = _run(
-                        "systemctl", "show", SERVICE,
-                        "--property=ActiveState", "--property=NRestarts", "--value",
-                    )
-                    state_lines = service_state.stdout.splitlines()
-                    if service_state.returncode != 0 or len(state_lines) != 2:
+            def receive_startup_packet(stage: str) -> bytes:
+                deadline = time.monotonic() + 300
+                packet: bytes | None = None
+                while packet is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         raise AssertionError(
-                            "could not inspect sandbox startup state\n" + _startup_diagnostics()
-                        )
-                    active_state, restart_count = state_lines
-                    if active_state in {"failed", "inactive"} or restart_count != "0":
-                        raise AssertionError(
-                            "sandbox service failed or restarted before answering the probe\n"
+                            f"socket-activated service did not finish {stage} within 300s\n"
                             + _startup_diagnostics()
                         )
+                    connection.settimeout(min(1, remaining))
+                    try:
+                        packet = connection.recv(4096)
+                    except TimeoutError:
+                        service_state = _run(
+                            "systemctl", "show", SERVICE,
+                            "--property=ActiveState", "--property=NRestarts", "--value",
+                        )
+                        state_lines = service_state.stdout.splitlines()
+                        if service_state.returncode != 0 or len(state_lines) != 2:
+                            raise AssertionError(
+                                "could not inspect sandbox startup state\n" + _startup_diagnostics()
+                            )
+                        active_state, restart_count = state_lines
+                        if active_state in {"failed", "inactive"} or restart_count != "0":
+                            raise AssertionError(
+                                "sandbox service failed or restarted before answering the probe\n"
+                                + _startup_diagnostics()
+                            )
+                return packet
+
+            challenge = receive_startup_packet("identity challenge")
+            if challenge == IDENTITY_CHALLENGE:
+                connection.sendall(b'{"mode":"probe"}')
+                response_bytes = receive_startup_packet("startup probe")
+            else:
+                response_bytes = challenge
             try:
                 response = json.loads(response_bytes)
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -260,6 +285,10 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         status = Path(f"/proc/{main_pid}/status").read_text(encoding="ascii")
         uid_line = next(line for line in status.splitlines() if line.startswith("Uid:"))
         assert int(uid_line.split()[1]) == config["service_uid"]
+        gid_line = next(line for line in status.splitlines() if line.startswith("Gid:"))
+        assert int(gid_line.split()[1]) != pwd.getpwuid(int(config["worker_uid"])).pw_gid, (
+            "acceptance service must reproduce the worker/service primary GID mismatch"
+        )
         label = Path(f"/proc/{main_pid}/attr/current").read_text(encoding="ascii").strip()
         assert label == f"{PROFILE} (enforce)"
 
@@ -294,6 +323,9 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
             "try:\n"
             "  client.settimeout(30)\n"
             "  client.connect('/run/kiber-analyst-document-sandbox.sock')\n"
+            "  challenge = client.recv(len(b'KIBER-DOCUMENT-SANDBOX/1') + 1)\n"
+            "  if challenge != b'KIBER-DOCUMENT-SANDBOX/1': "
+            "raise SystemExit('sandbox identity handshake failed')\n"
             "  sent = client.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, "
             "array.array('i', [fd]))])\n"
             "  if sent != len(payload): raise SystemExit('short request send')\n"
@@ -306,6 +338,21 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         )
         os.chown(client_script, worker_uid, worker_gid, follow_symlinks=False)
         client_script.chmod(0o500)
+        outsider_unit = f"kiber-document-sandbox-outsider-{acceptance_id}.service"
+        outsider = _run(
+            "systemd-run", "--quiet", "--collect", "--wait", "--pipe",
+            f"--unit={outsider_unit.removesuffix('.service')}",
+            f"--uid={worker_uid}", f"--gid={worker_gid}",
+            "--property=SupplementaryGroups=kiber-document-sandbox-client",
+            "/usr/bin/python3.12", "-I", "-S", str(client_script),
+            str(source), str(output), source_digest, str(len(source_bytes)), timeout=45,
+        )
+        assert outsider.returncode == 0, f"same-UID outsider probe failed: {outsider.stderr}"
+        assert json.loads(outsider.stdout) == {
+            "ok": False, "code": "SANDBOX_CALLER_DENIED",
+        }
+        assert not output.exists(), "same-UID process outside the worker cgroup reached the parser"
+
         launched = _run(
             "systemd-run", "--quiet", "--collect", "--wait", "--pipe",
             f"--unit={ACCEPTANCE_WORKER_UNIT.removesuffix('.service')}",

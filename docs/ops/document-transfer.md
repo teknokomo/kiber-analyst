@@ -134,16 +134,43 @@ Staged uploads сохраняются для идемпотентного пов
 `/usr/bin/unshare`. Worker unit получает выделенную supplementary group для
 root-owned Unix `SOCK_SEQPACKET` socket. Группу не добавляйте в `/etc/group` для
 учётной записи worker: добавьте её только в worker systemd unit. Service
-дополнительно проверяет `SO_PEERCRED`, cgroup, executable и время старта
-процесса по root-owned конфигурации. Эти признаки сужают круг допущенных
-вызывающих процессов, но не являются уникальной идентичностью процесса: другой
-процесс с тем же UID, executable и разрешённой cgroup может пройти проверку.
-Дескриптор socket также можно передать другому процессу. Эти пути отдельно не
-проверялись, и подтверждённого доступа к чужим данным не обнаружено. Граница
-доверия предполагает, что worker unit остаётся доверенным; недоверенный документ
-всё равно разбирается только внутри отдельного parser sandbox. Тесты проверяют
-отказ same-UID процесса с отличающейся cgroup либо executable и отказ прямого
-запуска service-кода с поддельным activation environment.
+проверяет kernel credentials соединения (`SO_PEERCRED`) и каждого сообщения
+(`SCM_CREDENTIALS` + `SCM_PIDFD`), а также pidfd исходного peer (`SO_PEERPIDFD`).
+Клиент ждёт фиксированный challenge после accept: сообщение, отправленное до
+включения per-message credentials, не принимается. Для допуска должны совпасть
+PID/UID/GID соединения и фактического отправителя, оба pidfd должны указывать
+на живой тот же PID, а процесс должен находиться в точном root-configured
+worker cgroup. Чтение `/proc/<pid>/exe`, start time и ptrace больше не
+используется. `worker_executable` остаётся проверкой фиксированного runtime
+пути в конфигурации, но не доказательством личности вызывающего процесса.
+
+Ядро и архитектура должны поддерживать Linux socket ABI `SO_PASSPIDFD` и
+`SO_PEERPIDFD`; startup self-test проверяет их до обслуживания запросов и
+завершает service при недоступности. Pidfd привязан ядром к исходному процессу,
+поэтому числовой PID сам по себе не переиспользуется для авторизации после
+выхода исходного процесса. Передача socket FD другому процессу меняет sender
+credentials, и запрос отклоняется; также отклоняется socket, созданный другим
+процессом и переданный worker. Запрос от другого same-UID процесса вне
+разрешённого cgroup отклоняется. Cgroup является границей доверия: процесс с
+нужным UID, запущенный внутри самого worker unit, входит в этот trust domain.
+Не заявляется более точная идентичность внутри cgroup. Worker unit не должен
+делегировать управление cgroup непривилегированным процессам. Недоверенный
+документ всё равно разбирается только внутри отдельного parser sandbox.
+
+Предыдущий отказ на целевой системе воспроизведён при неизменном
+`ptrace_scope=1`: sandbox-service с тем же UID, но другим primary GID получал
+`EACCES` на `/proc/<worker>/exe`; probe с точными UID/GID/groups worker читал этот
+путь успешно. Установленная причина этого отказа — несовпадение credentials для
+procfs, а не Yama. Числовые UID/GID не хранятся в публичной конфигурации. Новая
+авторизация не зависит от этого procfs-файла и не требует CAP_SYS_PTRACE или
+правила AppArmor `ptrace`.
+
+Регрессии проверяют отказ same-UID процесса из другого cgroup, socket FD,
+переданный от соединяющегося процесса к другому sender и в обратном направлении,
+а также завершившийся peer. Проверка исходного процесса в той же cgroup является
+положительной; целевой systemd/AppArmor acceptance проверяет same-UID outsider в
+отдельном transient unit. Это подтверждает границу cgroup, но не доказывает
+защиту от другого кода, уже исполняющегося внутри доверенного worker cgroup.
 
 Установите [`kiber-analyst-document-sandbox.socket`](../../deploy/systemd/kiber-analyst-document-sandbox.socket),
 [`kiber-analyst-document-sandbox.service`](../../deploy/systemd/kiber-analyst-document-sandbox.service),
@@ -160,7 +187,10 @@ worker drop-in [`kiber-analyst-worker-document-sandbox.conf`](../../deploy/syste
 исполняемых файлов и всего import tree; символические ссылки в import tree
 отклоняются. `service_uid` и `worker_uid` должны совпадать с UID worker;
 извлечение от root запрещено. Data root должен быть реальным каталогом worker
-с режимом `0700`.
+с режимом `0700`. Авторизация sender требует доступ к `/proc/<pid>/cgroup` и
+`/proc/self/fdinfo/<pidfd>`; чтение `/proc/<pid>/exe` и разрешение AppArmor
+`ptrace` для этого не требуются. Сокетный протокол fail-closed, если kernel
+credentials или pidfd недоступны.
 
 Скопируйте профиль в `/etc/apparmor.d/kiber-analyst-document-sandbox`, замените
 только нейтральные install/data paths и загрузите его штатным AppArmor
@@ -260,14 +290,22 @@ LSM и systemd на конкретном сервере.
    каталоге. Root-запрос должен получить `SANDBOX_CALLER_DENIED`. После этого
    тест запускает краткоживущий transient systemd worker под `worker_uid`, с
    `SupplementaryGroups=kiber-document-sandbox-client` и заданным cgroup;
-   worker проверяет, что дополнительная группа действительно применена, и
-   передаёт тестовый файл через `SCM_RIGHTS`. Проверяются полный ответ,
+   worker проверяет, что дополнительная группа действительно применена,
+   сначала получает identity challenge, затем передаёт тестовый файл через
+   `SCM_RIGHTS`. Отдельный transient unit с тем же UID/GID и socket group
+   должен получить `SANDBOX_CALLER_DENIED`, поскольку его cgroup отличается.
+   Проверяются полный ответ,
    текст, размер, SHA-256 и атрибуты опубликованного артефакта. Таким образом,
    тест покрывает socket activation → startup self-test → извлечение → hard-link
-   публикацию → авторизованный worker request. Он останавливает только
+   публикацию → авторизованный worker request. Unit-тесты также проверяют
+   передачу/inheritance socket FD и отказ после выхода исходного процесса.
+   Disposable CI дополнительно задаёт sandbox-service другой primary GID при
+   сохранении того же UID, чтобы проверить исправление исходного procfs отказа;
+   эта тестовая drop-in не входит в install units.
+   Он останавливает только
    запущенные им transient/sandbox units и проверяет завершение sandbox PID.
-   Профиль разрешает только чтение proc identity metadata для проверки peer
-   (`ptrace (read)`); это не разрешает `ptrace attach` или `trace`. Сигналы
+   Профиль разрешает чтение необходимого `/proc/<pid>/cgroup`; он не разрешает
+   peer executable inspection или ptrace. Сигналы
    SIGTERM/SIGKILL/SIGCONT принимаются от systemd для штатной остановки;
    остальные сигналы от unconfined peer не разрешены. Тест удаляет собственные
    синтетические файлы; загруженный профиль остаётся в disposable VM до её
