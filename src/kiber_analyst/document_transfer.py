@@ -128,6 +128,7 @@ def _upload_root(data_root: Path) -> Path:
 
 def _verify_directory_chain(
     path: Path, *, create: bool = False, final_owner: int | None = None,
+    allow_final_search: bool = False,
 ) -> None:
     """Reject symlinked or untrusted path components before using storage."""
     absolute = Path(os.path.abspath(path))
@@ -147,12 +148,45 @@ def _verify_directory_chain(
                 _fail("DOCUMENT_STORAGE_UNSAFE")
             if is_final and final_owner is not None and info.st_uid != final_owner:
                 _fail("DOCUMENT_STORAGE_UNSAFE")
-            if is_final and stat.S_IMODE(info.st_mode) & 0o077:
+            final_mode = stat.S_IMODE(info.st_mode)
+            if (is_final and final_mode & 0o077
+                    and not (allow_final_search and final_mode == 0o711)):
                 _fail("DOCUMENT_STORAGE_UNSAFE")
             if stat.S_IMODE(info.st_mode) & 0o022:
                 if not (info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX)):
                     _fail("DOCUMENT_STORAGE_UNSAFE")
             if not is_final and info.st_uid not in {0, os.geteuid()}:
+                _fail("DOCUMENT_STORAGE_UNSAFE")
+    except DocumentTransferError:
+        raise
+    except OSError:
+        _fail("DOCUMENT_STORAGE_UNAVAILABLE")
+
+
+def _verify_socket_directory(path: Path) -> None:
+    """Require the service-owned, non-writable directory created by systemd."""
+    try:
+        info = path.lstat()
+    except OSError:
+        _fail("DOCUMENT_TRANSFER_SOCKET_DIRECTORY_UNSAFE")
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o711):
+        _fail("DOCUMENT_TRANSFER_SOCKET_DIRECTORY_UNSAFE")
+
+
+def _verify_config_directory(path: Path) -> None:
+    """Require a root-owned config directory readable only by the service GID."""
+    absolute = Path(os.path.abspath(path))
+    current = Path("/")
+    try:
+        for index, component in enumerate(absolute.parts[1:], start=1):
+            current /= component
+            info = current.lstat()
+            is_final = index == len(absolute.parts) - 1
+            mode = stat.S_IMODE(info.st_mode)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or mode & 0o022:
+                _fail("DOCUMENT_STORAGE_UNSAFE")
+            if is_final and (info.st_gid != os.getegid() or mode != 0o750):
                 _fail("DOCUMENT_STORAGE_UNSAFE")
     except DocumentTransferError:
         raise
@@ -603,11 +637,15 @@ def _find_reusable(config: dict[str, Any], header: dict[str, Any]) -> str | None
 def load_config(path: str) -> dict[str, Any]:
     candidate = Path(path)
     try:
-        _verify_directory_chain(candidate.parent, final_owner=None)
+        if not candidate.is_absolute():
+            _fail("DOCUMENT_TRANSFER_CONFIG_INVALID")
+        _verify_config_directory(candidate.parent)
         info = candidate.lstat()
-        if (not candidate.is_absolute() or not stat.S_ISREG(info.st_mode)
+        if (not stat.S_ISREG(info.st_mode)
                 or info.st_uid != 0 or info.st_nlink != 1
-                or stat.S_IMODE(info.st_mode) & 0o022 or info.st_size > 32 * 1024):
+                or info.st_gid != os.getegid()
+                or stat.S_IMODE(info.st_mode) not in {0o440, 0o640}
+                or info.st_size > 32 * 1024):
             _fail("DOCUMENT_TRANSFER_CONFIG_INVALID")
         fd = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
@@ -617,7 +655,8 @@ def load_config(path: str) -> dict[str, Any]:
                     != (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns,
                         opened.st_ctime_ns, opened.st_nlink)
                     or not stat.S_ISREG(opened.st_mode) or opened.st_uid != 0
-                    or stat.S_IMODE(opened.st_mode) & 0o022):
+                    or opened.st_gid != os.getegid()
+                    or stat.S_IMODE(opened.st_mode) not in {0o440, 0o640}):
                 _fail("DOCUMENT_TRANSFER_CONFIG_INVALID")
             raw = _read_fd_bounded(fd, 32 * 1024)
         finally:
@@ -687,7 +726,8 @@ def serve(config: dict[str, Any], *, authorize=None) -> None:
             return _authorize_via_broker(config, project, source_id)
     socket_path = config["socket_path"]
     parent = Path(socket_path).parent
-    _verify_directory_chain(parent)
+    _verify_directory_chain(parent, final_owner=os.geteuid(), allow_final_search=True)
+    _verify_socket_directory(parent)
     if Path(socket_path).exists() or Path(socket_path).is_symlink():
         _fail("DOCUMENT_TRANSFER_SOCKET_EXISTS")
     _upload_root(Path(config["data_root"]))

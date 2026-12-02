@@ -1,4 +1,4 @@
 {
   "version": 1,
-  "socket_path": "/run/kiber-analyst/document-transfer.sock"
+  "socket_path": "/run/kiber-analyst-document-transfer/document-transfer.sock"
 }

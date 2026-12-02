@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "socket_path": "/run/kiber-analyst/document-transfer.sock",
+  "socket_path": "/run/kiber-analyst-document-transfer/document-transfer.sock",
   "data_root": "/var/lib/kiber-analyst",
   "broker_socket": "/run/kiber-analyst/broker.sock",
   "allowed_uids": [10002],

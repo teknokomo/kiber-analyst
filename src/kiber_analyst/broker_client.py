@@ -69,6 +69,7 @@ def handle(args):
         import re
         import sys
 
+        from kiber_analyst.document_control import _load_client_socket
         from kiber_analyst.document_transfer import (
             MAX_DOCUMENT_BYTES,
             DocumentTransferError,
@@ -86,11 +87,18 @@ def handle(args):
             result = client_upload(
                 project=args[1], source_id=args[2], title=args[3], extension=args[4],
                 size_bytes=int(args[5]), sha256=args[6], stream=sys.stdin.buffer,
+                socket_path=_load_client_socket(),
             )
             print(json.dumps({"ok": True, **result}))
             return
         except DocumentTransferError as exc:
             print(json.dumps({"ok": False, "error_code": exc.code}))
+            raise SystemExit(1) from None
+        except ValueError as exc:
+            code = str(exc)
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,79}", code):
+                code = "DOCUMENT_TRANSFER_CONFIG_INVALID"
+            print(json.dumps({"ok": False, "error_code": code}))
             raise SystemExit(1) from None
 
     try:

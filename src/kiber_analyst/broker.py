@@ -1,11 +1,14 @@
 """Restricted Unix RPC gateway for allowlisted source-ingestion jobs."""
+import array
 import contextlib
 import datetime
 import fcntl
+import grp
 import hashlib
 import io
 import json
 import os
+import pwd
 import re
 import shutil
 import socket
@@ -130,6 +133,187 @@ DOCUMENT_IMPORT_PUBLIC_CODES = {
 
 class Refused(Exception):
     pass
+
+
+_UCRED = struct.Struct('@iII')
+_MAX_BROKER_REQUEST_BYTES = 1024
+_MAX_SCM_RIGHTS = 253
+_ANCILLARY_BYTES = (
+    socket.CMSG_SPACE(_UCRED.size)
+    + socket.CMSG_SPACE(_MAX_SCM_RIGHTS * array.array('i').itemsize)
+)
+_UINT32_MAX = (1 << 32) - 1
+
+
+def _parse_linux_id(value, *, name):
+    if isinstance(value, bool):
+        raise JobsError(f'{name} is invalid')
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise JobsError(f'{name} is invalid') from None
+    if parsed <= 0 or parsed > _UINT32_MAX or str(parsed) != str(value):
+        raise JobsError(f'{name} is invalid')
+    return parsed
+
+
+def _broker_client_uids(primary_value, additional_value, *, default_uid):
+    """Return the exact UIDs whose processes receive ordinary broker access."""
+    primary = _parse_linux_id(
+        default_uid if primary_value is None else primary_value,
+        name='Broker client peer UID',
+    )
+    result = [primary]
+    if additional_value:
+        if not isinstance(additional_value, str):
+            raise JobsError('Additional broker client UIDs are invalid')
+        for value in additional_value.split(','):
+            if not value or value.strip() != value:
+                raise JobsError('Additional broker client UIDs are invalid')
+            result.append(_parse_linux_id(value, name='Broker client peer UID'))
+    if len(result) != len(set(result)):
+        raise JobsError('Broker client peer UIDs contain duplicates')
+    return frozenset(result)
+
+
+def _transfer_peer_identity(uid_value, gid_value, *, client_uids):
+    """Validate the broker's optional transfer peer identity.
+
+    A distinct transfer UID remains the default. Existing installations may
+    share a worker-owned data root with the transfer service; in that case a
+    dedicated primary GID configured for that service distinguishes its
+    restricted RPC role. The transfer UID must remain outside the ordinary
+    client allowlist. A GID is a kernel credential, not cryptographic proof of
+    a particular systemd unit.
+    """
+    if uid_value is None:
+        if gid_value is not None:
+            raise JobsError('Document transfer GID requires a UID')
+        return None, None
+    transfer_uid = _parse_linux_id(uid_value, name='Document transfer peer UID')
+    if transfer_uid in client_uids:
+        raise JobsError('Document transfer UID must be separate from broker client UIDs')
+    if gid_value is None:
+        return transfer_uid, None
+    transfer_gid = _parse_linux_id(gid_value, name='Document transfer peer GID')
+    try:
+        grp.getgrgid(transfer_gid)
+        account = pwd.getpwuid(transfer_uid)
+        account_groups = set(os.getgrouplist(account.pw_name, account.pw_gid))
+    except (KeyError, OSError):
+        raise JobsError('Document transfer peer identity is unavailable in NSS') from None
+    if transfer_gid in account_groups:
+        raise JobsError('Document transfer GID must not be an account group')
+    return transfer_uid, transfer_gid
+
+
+def _broker_peer_role(uid, gid, *, client_uids, transfer_uid, transfer_gid):
+    """Classify the process that sent this request, not the connect-time peer."""
+    if (transfer_uid is not None and uid == transfer_uid
+            and (transfer_gid is None or gid == transfer_gid)):
+        return 'document-transfer'
+    if uid in client_uids:
+        return 'client'
+    raise Refused('PEER_NOT_ALLOWED')
+
+
+def _validate_peer_command(owner, command, endpoint='combined'):
+    if owner == 'document-transfer' and command != 'document-upload-authorize':
+        raise Refused('COMMAND_NOT_ALLOWED')
+    if command == 'document-upload-authorize' and owner != 'document-transfer':
+        raise Refused('COMMAND_NOT_ALLOWED')
+    if endpoint == 'client' and owner != 'client':
+        raise Refused('TRANSFER_ENDPOINT_REQUIRED')
+    if endpoint == 'document-transfer' and owner != 'document-transfer':
+        raise Refused('PEER_NOT_ALLOWED')
+
+
+def _receive_broker_request(sock):
+    """Read one bounded line and the kernel credentials of its sender.
+
+    SO_PEERCRED is fixed at connect time and is unsafe after SCM_RIGHTS socket
+    handoff. SO_PASSCRED binds authorization to the process sending each byte.
+    Any received descriptors are closed and rejected.
+    """
+    if not all(hasattr(socket, name) for name in ('SO_PASSCRED', 'SCM_CREDENTIALS')):
+        raise Refused('PEER_CREDENTIALS_UNAVAILABLE')
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    except OSError:
+        raise Refused('PEER_CREDENTIALS_UNAVAILABLE') from None
+
+    message_flags = getattr(socket, 'MSG_CMSG_CLOEXEC', 0)
+    if not message_flags:
+        raise Refused('PEER_CREDENTIALS_UNAVAILABLE')
+    payload = bytearray()
+    identity = None
+    while len(payload) <= _MAX_BROKER_REQUEST_BYTES:
+        try:
+            chunk, ancillary, flags, _address = sock.recvmsg(
+                _MAX_BROKER_REQUEST_BYTES + 1 - len(payload),
+                _ANCILLARY_BYTES,
+                message_flags,
+            )
+        except OSError:
+            raise Refused('PEER_CREDENTIALS_UNAVAILABLE') from None
+
+        credentials = []
+        received_fds = []
+        ancillary_invalid = bool(flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC))
+        try:
+            for level, kind, data in ancillary:
+                if level != socket.SOL_SOCKET:
+                    ancillary_invalid = True
+                elif kind == socket.SCM_CREDENTIALS:
+                    if len(data) != _UCRED.size:
+                        ancillary_invalid = True
+                    else:
+                        credentials.append(_UCRED.unpack(data))
+                elif kind == socket.SCM_RIGHTS:
+                    fds = array.array('i')
+                    usable = len(data) - (len(data) % fds.itemsize)
+                    if usable:
+                        fds.frombytes(data[:usable])
+                        received_fds.extend(fds)
+                    ancillary_invalid = True
+                else:
+                    ancillary_invalid = True
+        finally:
+            for received_fd in received_fds:
+                with contextlib.suppress(OSError):
+                    os.close(received_fd)
+
+        if ancillary_invalid:
+            raise Refused('INVALID_REQUEST')
+        if not credentials or any(value != credentials[0] for value in credentials[1:]):
+            raise Refused('PEER_CREDENTIALS_UNAVAILABLE')
+        current = credentials[0]
+        if current[0] <= 0:
+            raise Refused('PEER_CREDENTIALS_UNAVAILABLE')
+        if identity is None:
+            identity = current
+        elif identity != current:
+            raise Refused('INVALID_REQUEST')
+        if not chunk:
+            raise Refused('INVALID_REQUEST')
+        payload.extend(chunk)
+        if len(payload) > _MAX_BROKER_REQUEST_BYTES:
+            raise Refused('INVALID_REQUEST')
+        newline = payload.find(b'\n')
+        if newline >= 0:
+            if newline != len(payload) - 1:
+                raise Refused('INVALID_REQUEST')
+            return bytes(payload), identity
+    raise Refused('INVALID_REQUEST')
+
+
+class _BrokerUnixStreamServer(socketserver.UnixStreamServer):
+    def server_bind(self):
+        if (not hasattr(socket, 'SO_PASSCRED') or not hasattr(socket, 'SCM_CREDENTIALS')
+                or not getattr(socket, 'MSG_CMSG_CLOEXEC', 0)):
+            raise JobsError('Kernel per-message credentials are unavailable')
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        super().server_bind()
 
 
 def _validated_asr_plan(plan, source_id, input_fingerprint):
@@ -4470,25 +4654,22 @@ class Handler(socketserver.StreamRequestHandler):
         command, args = '', []
         audit_seq = None
         try:
-            _pid, uid, _gid = struct.unpack('3i', self.request.getsockopt(
-                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
-            transfer_peer = getattr(self.server, 'document_transfer_uid', None)
-            if uid == transfer_peer:
-                audit_owner = 'document-transfer'
-            elif uid != self.server.uid:
-                raise Refused('PEER_NOT_ALLOWED')
+            line, credentials = _receive_broker_request(self.request)
+            _pid, uid, gid = credentials
+            audit_owner = _broker_peer_role(
+                uid, gid,
+                client_uids=self.server.client_uids,
+                transfer_uid=getattr(self.server, 'document_transfer_uid', None),
+                transfer_gid=getattr(self.server, 'document_transfer_gid', None),
+            )
             allowed_peer = True
-            line = self.rfile.readline(1025)
-            if len(line) > 1024 or not line.endswith(b'\n'):
-                raise Refused('INVALID_REQUEST')
-            tokens = json.loads(line)
+            tokens = json.loads(line.decode('utf-8'))
             if not isinstance(tokens, list) or not 1 <= len(tokens) <= 5 or not all(
                 isinstance(v, str) and len(v) <= 180 for v in tokens
             ):
                 raise Refused('INVALID_REQUEST')
             command, *args = tokens
-            if audit_owner == 'document-transfer' and command != 'document-upload-authorize':
-                raise Refused('COMMAND_NOT_ALLOWED')
+            _validate_peer_command(audit_owner, command)
             try:
                 audit_seq = self.server.broker.audit_start(audit_owner, command)
             except sqlite3.Error:
@@ -4516,6 +4697,21 @@ def main():
     os.umask(0o077)
     with (ROOT / 'broker' / 'broker.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if (not hasattr(socket, 'SO_PASSCRED') or not hasattr(socket, 'SCM_CREDENTIALS')
+                or not getattr(socket, 'MSG_CMSG_CLOEXEC', 0)):
+            raise JobsError('Kernel per-message credentials are unavailable')
+        client_uids = _broker_client_uids(
+            os.environ.get('KIBER_ANALYST_BROKER_PEER_UID'),
+            os.environ.get('KIBER_ANALYST_BROKER_CLIENT_UIDS'),
+            default_uid=os.getuid(),
+        )
+        transfer_uid, transfer_gid = _transfer_peer_identity(
+            os.environ.get('KIBER_ANALYST_DOCUMENT_TRANSFER_UID'),
+            os.environ.get('KIBER_ANALYST_DOCUMENT_TRANSFER_GID'),
+            client_uids=client_uids,
+        )
+        project_policy = read_project_access_policy(PROJECT_ACCESS)
+        broker = Broker(ROOT, registry(CONFIG), project_policy=project_policy)
         staging = ROOT / 'imports' / '.broker'
         for candidate in staging.iterdir():
             if candidate.name.startswith('.stage-'):
@@ -4523,22 +4719,11 @@ def main():
                 shutil.rmtree(candidate)
         SOCKET.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         SOCKET.unlink(missing_ok=True)
-        with socketserver.UnixStreamServer(str(SOCKET), Handler) as server:
-            server.uid = int(os.environ.get("KIBER_ANALYST_BROKER_PEER_UID", str(os.getuid())))
-            transfer_uid = os.environ.get("KIBER_ANALYST_DOCUMENT_TRANSFER_UID")
-            if transfer_uid is None:
-                server.document_transfer_uid = None
-            else:
-                try:
-                    server.document_transfer_uid = int(transfer_uid)
-                except ValueError:
-                    raise JobsError('Document transfer peer UID is invalid') from None
-                if server.document_transfer_uid <= 0 or server.document_transfer_uid == server.uid:
-                    raise JobsError('Document transfer peer UID is invalid')
-            project_policy = read_project_access_policy(PROJECT_ACCESS)
-            server.broker = Broker(
-                ROOT, registry(CONFIG), project_policy=project_policy,
-            )
+        with _BrokerUnixStreamServer(str(SOCKET), Handler) as server:
+            server.client_uids = client_uids
+            server.document_transfer_uid = transfer_uid
+            server.document_transfer_gid = transfer_gid
+            server.broker = broker
             SOCKET.chmod(0o660)
             server.serve_forever()
 

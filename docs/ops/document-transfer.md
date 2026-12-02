@@ -8,6 +8,29 @@ manifest и файл. Worker повторно проверяет manifest и ф�
 project; такой же source ID или те же байты в другом project не объединяют
 идентичность и права.
 
+Broker проверяет Linux `SCM_CREDENTIALS`, полученные с каждым фрагментом
+запроса через `SO_PASSCRED`; connect-time `SO_PEERCRED` не используется для
+выбора полномочий. Передача уже подключённого сокета не переносит роль его
+первого владельца: обработчик сверяет credentials фактического отправителя,
+требует неизменность PID/UID/GID на протяжении ограниченного запроса и
+отвергает переданные файловые дескрипторы. PID разбирается как знаковый
+`pid_t`, UID и GID — как 32-битные беззнаковые значения.
+
+UID и GID являются credentials процесса, но сами по себе не доказывают
+принадлежность к конкретному systemd unit. Каждый обычный broker UID получает
+весь обычный ограниченный набор broker-команд; считайте доверенным каждый
+процесс под этим UID. Unix-socket group даёт право подключиться к сокету,
+но broker отдельно проверяет UID каждого отправленного сообщения. Добавление
+UID в `KIBER_ANALYST_BROKER_PEER_UID` или `KIBER_ANALYST_BROKER_CLIENT_UIDS`
+даёт обычный RPC-доступ всем процессам этого UID, а не только одному unit.
+Transfer identity получает только
+`document-upload-authorize`. В shared-UID режиме выделенная primary group,
+которую не назначают worker account или другим сервисам, снижает риск
+ошибочной классификации, но не создаёт отдельную файловую идентичность.
+Ограничьте unit до штатного executable и не запускайте под этим UID shell,
+произвольные helper или недоверенный код. Root и процессы, способные менять
+credentials, остаются доверенными.
+
 ## Установка
 
 Установите продукт с extra для форматов, которые нужны оператору:
@@ -23,19 +46,129 @@ kiber-analyst --help
 
 Передайте сервису root-owned конфигурацию, основанную на
 [`document-transfer-service.example.json`](../../config/document-transfer-service.example.json),
-владельца `root`, режим `0640` или строже. Используйте отдельные UID для
-exporter и importer. В `allowed_uids` укажите только UID exporter, а
-`socket_gid` — выделенную группу, участником которой является exporter.
-Transfer service работает от непривилегированного importer UID, который
-владеет `data_root` и может обратиться к broker socket. `data_root` должен
-совпадать с worker data root, иметь режим `0700` и находиться на том же
-хранилище, где worker будет читать staged bytes.
+по пути `/etc/kiber-analyst/document-transfer/config.json`. Создайте для неё
+отдельный root-owned каталог режима `0750`; его группа должна совпадать с
+primary GID transfer-службы. Сам файл должен принадлежать `root` и этой же
+группе, иметь режим `0640` или `0440`, без ссылок и дополнительных hard links.
+Например, для штатных `User=kiber-importer` и `Group=kiber-importer` каталог
+можно подготовить как `root:kiber-importer 0750`, а файл — как
+`root:kiber-importer 0640`. В режиме worker-owned data root используйте
+выделенную transfer-группу вместо `kiber-importer`. Все родительские
+каталоги должны быть настоящими root-owned каталогами без права записи для
+группы или остальных пользователей. Сервис при запуске проверяет эти условия
+и отказывает при несовпадении GID или режима; он не исправляет права сам.
+
+Используйте отдельные UID для exporter и importer. В `allowed_uids` укажите
+только UID exporter, а `socket_gid` — выделенную группу, участником которой
+является exporter.
+Transfer service работает от непривилегированной учётной записи владельца
+хранилища и может обратиться к broker socket. При текущем контракте приватного
+data root (`0700`, владелец — эффективный UID transfer process) этот UID должен
+совпадать с UID worker, который будет читать staged bytes. Для существующего
+worker-owned root используйте worker UID и выделенный primary GID transfer
+unit, как описано ниже. Отдельный importer UID требует отдельной проверенной
+модели владения файлами; не меняйте ради него владельцев существующих данных.
+
+Сокет находится в отдельном systemd `RuntimeDirectory`:
+`/run/kiber-analyst-document-transfer`, владелец — transfer UID, режим `0711`.
+Каталог не даёт посторонним создавать или удалять файлы; сам сокет имеет режим
+`0660` и GID из `socket_gid`, поэтому подключиться могут только service owner
+и exporter group. Transfer service также входит в группу, которой принадлежит
+broker socket; `kiber-broker-client` в unit — нейтральный пример, замените его
+фактической группой сокета. Эта группа даёт право Unix-подключения, а broker
+отдельно проверяет credentials и разрешённый RPC. Unit больше не объявляет
+`RuntimeDirectory=kiber-analyst` или
+`StateDirectory=kiber-analyst`: запуск и остановка transfer service не меняют
+владельца или режим существующих worker-каталогов. Отдельный runtime-каталог
+может удаляться systemd после остановки сервиса.
+
+Существующая установка может уже использовать приватный data root,
+владельцем которого является worker. Не меняйте владельца или режим этой
+директории ради нового transfer UID: проверки upload, quota и worker
+намеренно требуют, чтобы файлы принадлежали effective UID процесса. В этом
+случае transfer service может использовать worker UID с выделенным primary
+GID, назначенным только root-owned systemd unit. Exporter всё равно должен
+работать под отдельным UID. Создайте GID как системную группу, но не
+добавляйте её в NSS-группы worker account. Укажите этот GID в `Group=` только
+transfer unit; не назначайте его worker как primary или supplementary group.
+Transfer UID обязан быть отдельным от всех обычных broker client UID; broker
+отказывается запускаться при их пересечении, даже если задан GID. Поэтому
+обычные процессы с тем же UID, но другой GID, не получают client-доступ.
+Broker распознаёт запрос по точной паре per-message
+`(SCM_CREDENTIALS UID, SCM_CREDENTIALS GID)`, а не по credentials процесса,
+который ранее подключил переданный сокет. Transfer peer получает только
+`document-upload-authorize`. Broker завершается безопасным отказом,
+если для общего UID не задан выделенный GID или если эта группа уже входит
+в NSS-набор worker account.
+
+Этот режим сохраняет отдельные exporter и importer identities, но не
+создаёт файловую границу между importer и другими процессами с worker UID.
+Оставьте в transfer unit `ProtectHome=true` и `ProtectSystem=strict`, добавьте
+системные `InaccessiblePaths=` для provider environment и других credentials
+и оставьте только штатный executable. Не запускайте под этим UID shell,
+произвольный helper или недоверенный код. Используйте отдельный importer UID,
+когда контракт владения data root можно выполнить без изменения существующих
+данных.
+
+Обычные broker UID задаются переменными
+`KIBER_ANALYST_BROKER_PEER_UID` и `KIBER_ANALYST_BROKER_CLIENT_UIDS` (список
+дополнительных UID через запятую). Первая сохраняет прежний контракт и по
+умолчанию равна UID broker. Каждый UID из этих значений получает обычный
+broker-доступ; не добавляйте туда UID только ради transfer-сервиса. Нейтральный
+пример есть в [`broker-service.example.conf`](../../config/broker-service.example.conf).
+Если broker process и transfer service используют один UID, укажите
+`KIBER_ANALYST_BROKER_PEER_UID` как UID действительного обычного клиента или
+разведите service accounts. Оставлять default, совпадающий с transfer UID,
+broker откажется: transfer identity не может одновременно иметь обычные права.
 
 Для transfer service задайте broker service переменную
 `KIBER_ANALYST_DOCUMENT_TRANSFER_UID` равной UID transfer service. Broker
-разрешает этому UID ровно один RPC: `document-upload-authorize`; он сверяет
-текущий project grant и существование проекта. Другие broker operations,
-worker socket, очередь, SQL и секреты этому UID не открываются.
+разрешает этому peer ровно один RPC: `document-upload-authorize`; он сверяет
+текущий project grant и существование проекта. Для предпочтительной схемы с
+отдельным UID GID не задавайте. Для совместимости с существующим worker-owned
+data root дополнительно задайте `KIBER_ANALYST_DOCUMENT_TRANSFER_GID` —
+выделенный primary GID transfer unit. Даже в этом режиме transfer UID должен
+оставаться вне `KIBER_ANALYST_BROKER_PEER_UID` и
+`KIBER_ANALYST_BROKER_CLIENT_UIDS`: пересечение всегда приводит к безопасному
+отказу запуска. GID должен существовать в NSS и отсутствовать среди primary и
+supplementary групп worker account; не назначайте его обычным пользователям
+или другим сервисам. При отдельном transfer UID worker socket, очередь, SQL и
+секреты этому UID не открываются. Совместимый shared-UID режим имеет файловое
+ограничение, описанное выше, и требует systemd confinement.
+
+Для shared-root режима подготовьте локальные, не отслеживаемые Git drop-ins.
+В transfer unit замените placeholders на worker account, выделенную группу,
+группу exporter и канонический data root; отдельный `Group=` применяется
+только к transfer service:
+
+```ini
+[Service]
+User=<worker-account>
+Group=<dedicated-transfer-group>
+SupplementaryGroups=<exporter-socket-group> <broker-socket-group>
+StateDirectory=
+ReadWritePaths=
+ReadWritePaths=/run/kiber-analyst-document-transfer <canonical-worker-data-root>
+InaccessiblePaths=<provider-environment-path> <database-credential-path> <project-policy-path>
+```
+
+В broker unit задайте UID transfer service и, только для shared-root режима,
+его выделенную primary GID:
+
+```ini
+[Service]
+Environment=KIBER_ANALYST_DOCUMENT_TRANSFER_UID=<worker-uid>
+Environment=KIBER_ANALYST_DOCUMENT_TRANSFER_GID=<dedicated-transfer-gid>
+```
+
+Перед запуском проверьте `id -G <worker-account>`: выделенного GID в этом
+списке быть не должно. Проверьте итоговые unit через
+`systemd-analyze verify`; для обычной установки с отдельным importer UID
+используйте поставляемые units без этого override.
+
+После старта проверьте owner/mode `/run/kiber-analyst-document-transfer` и
+режим/GID socket-файла. Не меняйте права или владельцев существующего
+`/run/kiber-analyst`.
 
 Установите
 [`kiber-analyst-document-transfer.service`](../../deploy/systemd/kiber-analyst-document-transfer.service)
