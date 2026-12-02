@@ -229,7 +229,7 @@ jobs:
           sudo groupadd --system kiber-worker
           sudo groupadd --system kiber-sandbox-service
           sudo groupadd --system kiber-document-sandbox-client
-          sudo groupadd --system kiber-document-transfer-acceptance
+          sudo groupadd --system kiber-doc-xfer
           sudo groupadd --system kiber-broker-socket
           sudo groupadd --system kiber-broker-client
           sudo useradd --system --gid kiber-worker --home-dir /nonexistent \

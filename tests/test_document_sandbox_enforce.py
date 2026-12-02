@@ -372,7 +372,7 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         worker_gid = pwd.getpwuid(worker_uid).pw_gid
         source_bytes = b"AppArmor enforce acceptance extraction\n"
         source_digest = hashlib.sha256(source_bytes).hexdigest()
-        transfer_gid = grp.getgrnam("kiber-document-transfer-acceptance").gr_gid
+        transfer_gid = grp.getgrnam("kiber-doc-xfer").gr_gid
         broker_socket_gid = grp.getgrnam("kiber-broker-socket").gr_gid
         broker_client = pwd.getpwnam("kiber-broker-client")
         exporter = pwd.getpwnam("nobody")
@@ -464,7 +464,7 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
             "systemd-run", "--quiet", "--collect",
             f"--unit={transfer_unit.removesuffix('.service')}",
             "--property=Type=exec", "--property=User=kiber-worker",
-            "--property=Group=kiber-document-transfer-acceptance",
+            "--property=Group=kiber-doc-xfer",
             "--property=SupplementaryGroups=kiber-broker-socket nogroup",
             f"--property=RuntimeDirectory={transfer_runtime_name}",
             "--property=RuntimeDirectoryMode=0711", "--property=NoNewPrivileges=yes",
@@ -516,7 +516,7 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
             {"slug": "project-canary", "title": "Synthetic canary"},
         ]}
         assert broker_rpc(
-            "transfer-denied", "kiber-worker", "kiber-document-transfer-acceptance",
+            "transfer-denied", "kiber-worker", "kiber-doc-xfer",
             ["project-list"],
         ) == {"ok": False, "error_code": "COMMAND_NOT_ALLOWED"}
         assert broker_rpc(
