@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import grp
 import hashlib
 import json
 import os
@@ -16,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from kiber_analyst.document_sandbox_protocol import IDENTITY_CHALLENGE
+
 ROOT = Path(__file__).parents[1]
 SERVICE = "kiber-analyst-document-sandbox.service"
 SOCKET = "kiber-analyst-document-sandbox.socket"
@@ -23,7 +26,6 @@ PROFILE = "kiber-analyst-document-sandbox"
 PROFILE_PATH = Path("/etc/apparmor.d/kiber-analyst-document-sandbox")
 CONFIG_PATH = Path("/etc/kiber-analyst/document-sandbox.json")
 APPARMOR_PROFILES = Path("/sys/kernel/security/apparmor/profiles")
-ACCEPTANCE_WORKER_CGROUP = "/system.slice/kiber-document-sandbox-acceptance-worker.service"
 ACCEPTANCE_WORKER_UNIT = "kiber-document-sandbox-acceptance-worker.service"
 
 pytestmark = pytest.mark.skipif(
@@ -87,7 +89,18 @@ def _assert_installed_unit_matches(unit: str, repository_unit: Path) -> str:
     fragment = Path(_systemd_value(unit, "FragmentPath"))
     installed = _assert_root_owned_private_regular_file(fragment)
     assert installed == repository_unit.read_bytes(), "installed systemd unit differs from tested source"
-    assert not _systemd_value(unit, "DropInPaths"), "unit drop-ins make this acceptance test ambiguous"
+    drop_ins = _systemd_value(unit, "DropInPaths")
+    if unit == SERVICE:
+        expected = Path(
+            "/etc/systemd/system/kiber-analyst-document-sandbox.service.d/"
+            "90-test-primary-group.conf"
+        )
+        assert drop_ins == str(expected), "unexpected sandbox-service drop-in"
+        assert _assert_root_owned_private_regular_file(expected) == (
+            b"[Service]\nGroup=kiber-sandbox-service\nSupplementaryGroups=kiber-worker\n"
+        ), "acceptance must use a primary GID distinct from the worker"
+    else:
+        assert not drop_ins, "unexpected socket-unit drop-in"
     return installed.decode("utf-8")
 
 
@@ -123,8 +136,11 @@ def _require_disposable_enforce_host() -> dict[str, object]:
     assert config.get("python_executable") == "/usr/bin/python3.12"
     assert config.get("worker_executable") == "/usr/bin/python3.12"
     assert config.get("data_root") == "/var/lib/kiber-analyst"
-    assert config.get("worker_cgroup") == ACCEPTANCE_WORKER_CGROUP, (
-        "disposable config must target the dedicated transient acceptance worker"
+    expected_socket_gid = grp.getgrnam("kiber-document-sandbox-client").gr_gid
+    assert config.get("worker_socket_gid") == expected_socket_gid
+    worker_account = pwd.getpwuid(int(config["worker_uid"]))
+    assert expected_socket_gid not in os.getgrouplist(worker_account.pw_name, worker_account.pw_gid), (
+        "socket group must not be an NSS group of the worker account"
     )
     site_dir = Path(str(config.get("site_dir", "")))
     expected_site = Path("/opt/kiber-analyst/.venv/lib/python3.12/site-packages")
@@ -156,6 +172,10 @@ def _require_disposable_enforce_host() -> dict[str, object]:
     _assert_code_matches(
         expected_site / "kiber_analyst/document_extract.py",
         ROOT / "src/kiber_analyst/document_extract.py",
+    )
+    _assert_code_matches(
+        expected_site / "kiber_analyst/document_sandbox_protocol.py",
+        ROOT / "src/kiber_analyst/document_sandbox_protocol.py",
     )
 
     socket_lines = re.findall(
@@ -213,35 +233,43 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         assert connection is not None, "socket activation did not create the service endpoint"
 
         with connection:
-            connection.sendall(b'{"mode":"probe"}')
-            deadline = time.monotonic() + 300
-            response_bytes: bytes | None = None
-            while response_bytes is None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise AssertionError(
-                        "socket-activated service did not finish startup self-test within 300s\n"
-                        + _startup_diagnostics()
-                    )
-                connection.settimeout(min(1, remaining))
-                try:
-                    response_bytes = connection.recv(4096)
-                except TimeoutError:
-                    service_state = _run(
-                        "systemctl", "show", SERVICE,
-                        "--property=ActiveState", "--property=NRestarts", "--value",
-                    )
-                    state_lines = service_state.stdout.splitlines()
-                    if service_state.returncode != 0 or len(state_lines) != 2:
+            def receive_startup_packet(stage: str) -> bytes:
+                deadline = time.monotonic() + 300
+                packet: bytes | None = None
+                while packet is None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         raise AssertionError(
-                            "could not inspect sandbox startup state\n" + _startup_diagnostics()
-                        )
-                    active_state, restart_count = state_lines
-                    if active_state in {"failed", "inactive"} or restart_count != "0":
-                        raise AssertionError(
-                            "sandbox service failed or restarted before answering the probe\n"
+                            f"socket-activated service did not finish {stage} within 300s\n"
                             + _startup_diagnostics()
                         )
+                    connection.settimeout(min(1, remaining))
+                    try:
+                        packet = connection.recv(4096)
+                    except TimeoutError:
+                        service_state = _run(
+                            "systemctl", "show", SERVICE,
+                            "--property=ActiveState", "--property=NRestarts", "--value",
+                        )
+                        state_lines = service_state.stdout.splitlines()
+                        if service_state.returncode != 0 or len(state_lines) != 2:
+                            raise AssertionError(
+                                "could not inspect sandbox startup state\n" + _startup_diagnostics()
+                            )
+                        active_state, restart_count = state_lines
+                        if active_state in {"failed", "inactive"} or restart_count != "0":
+                            raise AssertionError(
+                                "sandbox service failed or restarted before answering the probe\n"
+                                + _startup_diagnostics()
+                            )
+                return packet
+
+            challenge = receive_startup_packet("identity challenge")
+            if challenge == IDENTITY_CHALLENGE:
+                connection.sendall(b'{"mode":"probe"}')
+                response_bytes = receive_startup_packet("startup probe")
+            else:
+                response_bytes = challenge
             try:
                 response = json.loads(response_bytes)
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -260,6 +288,10 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         status = Path(f"/proc/{main_pid}/status").read_text(encoding="ascii")
         uid_line = next(line for line in status.splitlines() if line.startswith("Uid:"))
         assert int(uid_line.split()[1]) == config["service_uid"]
+        gid_line = next(line for line in status.splitlines() if line.startswith("Gid:"))
+        assert int(gid_line.split()[1]) != pwd.getpwuid(int(config["worker_uid"])).pw_gid, (
+            "acceptance service must reproduce the worker/service primary GID mismatch"
+        )
         label = Path(f"/proc/{main_pid}/attr/current").read_text(encoding="ascii").strip()
         assert label == f"{PROFILE} (enforce)"
 
@@ -282,10 +314,16 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
             f"acceptance-client-{acceptance_id}.py"
         )
         client_script.write_text(
-            "import array, grp, json, os, socket, sys\n"
-            "source, output, digest, size = sys.argv[1:]\n"
-            "if grp.getgrnam('kiber-document-sandbox-client').gr_gid not in os.getgroups(): "
-            "raise SystemExit('supplementary group was not applied')\n"
+            "import array, json, os, socket, sys\n"
+            "source, output, digest, size, expected_gid, require_group = sys.argv[1:]\n"
+            "expected_gid = int(expected_gid)\n"
+            "has_group = expected_gid in os.getgroups()\n"
+            "if has_group != (require_group == '1'): "
+            "raise SystemExit('unexpected supplementary group state')\n"
+            "if require_group == '0':\n"
+            "  try: os.setgroups([expected_gid])\n"
+            "  except PermissionError: pass\n"
+            "  else: raise SystemExit('same-UID process added the unit group')\n"
             "request = {'mode': 'extract', 'source': source, 'format': '.txt', 'output': output, "
             "'expected_sha256': digest, 'expected_size_bytes': int(size), 'max_file_bytes': 1024}\n"
             "payload = json.dumps(request, separators=(',', ':')).encode()\n"
@@ -293,7 +331,14 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
             "client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)\n"
             "try:\n"
             "  client.settimeout(30)\n"
-            "  client.connect('/run/kiber-analyst-document-sandbox.sock')\n"
+            "  try:\n"
+            "    client.connect('/run/kiber-analyst-document-sandbox.sock')\n"
+            "  except PermissionError:\n"
+            "    print(json.dumps({'ok': False, 'code': 'SOCKET_ACCESS_DENIED'}))\n"
+            "    raise SystemExit(0)\n"
+            "  challenge = client.recv(len(b'KIBER-DOCUMENT-SANDBOX/1') + 1)\n"
+            "  if challenge != b'KIBER-DOCUMENT-SANDBOX/1': "
+            "raise SystemExit('sandbox identity handshake failed')\n"
             "  sent = client.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, "
             "array.array('i', [fd]))])\n"
             "  if sent != len(payload): raise SystemExit('short request send')\n"
@@ -306,17 +351,35 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         )
         os.chown(client_script, worker_uid, worker_gid, follow_symlinks=False)
         client_script.chmod(0o500)
+        outsider_unit = f"kiber-document-sandbox-outsider-{acceptance_id}.service"
+        outsider = _run(
+            "systemd-run", "--quiet", "--collect", "--wait", "--pipe",
+            f"--unit={outsider_unit.removesuffix('.service')}",
+            f"--uid={worker_uid}", f"--gid={worker_gid}",
+            "/usr/bin/python3.12", "-I", "-S", str(client_script),
+            str(source), str(output), source_digest, str(len(source_bytes)),
+            str(config["worker_socket_gid"]), "0", timeout=45,
+        )
+        assert outsider.returncode == 0, f"same-UID outsider probe failed: {outsider.stderr}"
+        assert json.loads(outsider.stdout) == {
+            "ok": False, "code": "SOCKET_ACCESS_DENIED",
+        }
+        assert not output.exists(), "same-UID process without the unit group reached the parser"
+
         launched = _run(
             "systemd-run", "--quiet", "--collect", "--wait", "--pipe",
             f"--unit={ACCEPTANCE_WORKER_UNIT.removesuffix('.service')}",
             f"--uid={worker_uid}", f"--gid={worker_gid}",
             "--property=SupplementaryGroups=kiber-document-sandbox-client",
             "/usr/bin/python3.12", "-I", "-S", str(client_script),
-            str(source), str(output), source_digest, str(len(source_bytes)), timeout=45,
+            str(source), str(output), source_digest, str(len(source_bytes)),
+            str(config["worker_socket_gid"]), "1", timeout=45,
         )
         assert launched.returncode == 0, f"authorized worker request failed: {launched.stderr}"
         worker_response = json.loads(launched.stdout)
-        assert worker_response.get("ok") is True
+        assert worker_response.get("ok") is True, (
+            f"authorized worker request failed: {worker_response}\n{_startup_diagnostics()}"
+        )
         report = worker_response.get("report")
         assert isinstance(report, dict)
         artifact = output.read_bytes()

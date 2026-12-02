@@ -177,11 +177,13 @@ jobs:
           sudo chmod go-w /opt
           sudo /usr/bin/python3.12 -c 'import os, stat; info = os.lstat("/opt"); assert stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not stat.S_IMODE(info.st_mode) & 0o022'
           sudo groupadd --system kiber-worker
+          sudo groupadd --system kiber-sandbox-service
           sudo groupadd --system kiber-document-sandbox-client
           sudo useradd --system --gid kiber-worker --home-dir /nonexistent \
             --shell /usr/sbin/nologin kiber-worker
           worker_uid="$(id -u kiber-worker)"
           worker_gid="$(id -g kiber-worker)"
+          worker_socket_gid="$(getent group kiber-document-sandbox-client | cut -d: -f3)"
           site_dir=/opt/kiber-analyst/.venv/lib/python3.12/site-packages
           sudo install -d -o root -g root -m 0755 "$site_dir"
           sudo cp -a src/kiber_analyst "$site_dir/"
@@ -199,7 +201,7 @@ jobs:
             "version": 1,
             "service_uid": $worker_uid,
             "worker_uid": $worker_uid,
-            "worker_cgroup": "/system.slice/kiber-document-sandbox-acceptance-worker.service",
+            "worker_socket_gid": $worker_socket_gid,
             "service_cgroup": "/system.slice/kiber-analyst-document-sandbox.service",
             "worker_executable": "/usr/bin/python3.12",
             "python_executable": "/usr/bin/python3.12",
@@ -221,6 +223,15 @@ jobs:
           sudo install -o root -g root -m 0644 \
             deploy/systemd/kiber-analyst-document-sandbox.socket \
             /etc/systemd/system/kiber-analyst-document-sandbox.socket
+          sudo install -d -o root -g root -m 0755 \
+            /etc/systemd/system/kiber-analyst-document-sandbox.service.d
+          sudo tee \
+            /etc/systemd/system/kiber-analyst-document-sandbox.service.d/90-test-primary-group.conf \
+            >/dev/null <<'EOF'
+          [Service]
+          Group=kiber-sandbox-service
+          SupplementaryGroups=kiber-worker
+          EOF
           sudo systemctl daemon-reload
           sudo systemd-analyze verify \
             /etc/systemd/system/kiber-analyst-document-sandbox.service \

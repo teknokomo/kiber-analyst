@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import array
 import fcntl
+import grp
 import hashlib
 import json
 import os
+import pwd
+import select
 import selectors
 import signal
 import socket
@@ -21,6 +24,41 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .document_sandbox_protocol import (
+        IDENTITY_CHALLENGE,
+        SCM_CREDENTIALS,
+        SCM_PIDFD,
+        SO_PASSCRED,
+        SO_PASSPIDFD,
+        SO_PEERCRED,
+        SO_PEERGROUPS,
+        SO_PEERPIDFD,
+        pidfd_socket_abi_available,
+    )
+else:  # The systemd unit executes this fixed file with -I -S.
+    import importlib.util
+
+    _protocol_path = Path(__file__).with_name("document_sandbox_protocol.py")
+    _protocol_spec = importlib.util.spec_from_file_location(
+        "_kiber_document_sandbox_protocol", _protocol_path,
+    )
+    if _protocol_spec is None or _protocol_spec.loader is None:
+        raise ImportError("fixed sandbox protocol module is unavailable")
+    _protocol_module = importlib.util.module_from_spec(_protocol_spec)
+    sys.modules[_protocol_spec.name] = _protocol_module
+    sys.dont_write_bytecode = True
+    _protocol_spec.loader.exec_module(_protocol_module)
+    IDENTITY_CHALLENGE = _protocol_module.IDENTITY_CHALLENGE
+    SCM_CREDENTIALS = _protocol_module.SCM_CREDENTIALS
+    SCM_PIDFD = _protocol_module.SCM_PIDFD
+    SO_PASSCRED = _protocol_module.SO_PASSCRED
+    SO_PASSPIDFD = _protocol_module.SO_PASSPIDFD
+    SO_PEERCRED = _protocol_module.SO_PEERCRED
+    SO_PEERGROUPS = _protocol_module.SO_PEERGROUPS
+    SO_PEERPIDFD = _protocol_module.SO_PEERPIDFD
+    pidfd_socket_abi_available = _protocol_module.pidfd_socket_abi_available
+
 CONFIG_PATH = Path("/etc/kiber-analyst/document-sandbox.json")
 SOCKET_PATH = Path("/run/kiber-analyst-document-sandbox.sock")
 UNSHARE_PATH = Path("/usr/bin/unshare")
@@ -31,6 +69,8 @@ MAX_RESPONSE_BYTES = 128 * 1024
 MAX_DOCUMENT_BYTES = 4_000_000_000
 MAX_WALL_SECONDS = 120
 MAX_ACTIVE_PARSERS = 2
+MAX_PEER_GROUPS_BYTES = 1024
+_KERNEL_CREDENTIALS = struct.Struct("iII")
 _SAFE_CODES = {
     "SANDBOX_UNAVAILABLE", "SANDBOX_REQUEST_INVALID", "SANDBOX_CALLER_DENIED",
     "SANDBOX_RESPONSE_INVALID", "SANDBOX_BUSY", "SANDBOX_CONFIG_INVALID",
@@ -47,7 +87,8 @@ _CONFIG_DIAGNOSTIC_CODES = {
     "SANDBOX_CONFIG_INVALID", "SANDBOX_CONFIG_FILE_UNAVAILABLE",
     "SANDBOX_CONFIG_FILE_UNSAFE", "SANDBOX_CONFIG_FILE_CHANGED",
     "SANDBOX_CONFIG_JSON_INVALID", "SANDBOX_CONFIG_SCHEMA_INVALID",
-    "SANDBOX_CONFIG_UID_INVALID", "SANDBOX_CONFIG_FIELD_INVALID",
+    "SANDBOX_CONFIG_UID_INVALID", "SANDBOX_CONFIG_GID_INVALID",
+    "SANDBOX_CONFIG_WORKER_SOCKET_GROUP_INVALID", "SANDBOX_CONFIG_FIELD_INVALID",
     "SANDBOX_CONFIG_PROFILE_INVALID", "SANDBOX_CONFIG_PATH_INVALID",
     "SANDBOX_CONFIG_PATH_UNAVAILABLE", "SANDBOX_CONFIG_EXECUTABLE_UNAVAILABLE",
     "SANDBOX_CONFIG_EXECUTABLE_UNSAFE", "SANDBOX_CONFIG_EXECUTABLE_NOT_EXECUTABLE",
@@ -79,7 +120,7 @@ _FORMATS = {".txt", ".md", ".markdown", ".pdf", ".docx"}
 class SandboxConfig:
     service_uid: int
     worker_uid: int
-    worker_cgroup: str
+    worker_socket_gid: int
     service_cgroup: str
     worker_executable: Path
     python_executable: Path
@@ -94,6 +135,19 @@ class _ConfigValidationError(ValueError):
         super().__init__("SANDBOX_CONFIG_INVALID")
         self.diagnostic_code = diagnostic_code
         self.diagnostic_index = diagnostic_index
+
+
+@dataclass(frozen=True)
+class _ReceivedPacket:
+    payload: bytes
+    descriptors: list[int]
+    credentials: tuple[int, int, int] | None
+    pidfd: int | None
+    owned_descriptors: list[int]
+
+
+class _IdentityUnavailable(OSError):
+    """Raised when the kernel cannot provide per-connection sender identity."""
 
 
 def _safe_response(code: str) -> bytes:
@@ -150,7 +204,7 @@ def _read_config(path: Path = CONFIG_PATH) -> SandboxConfig:
     except (json.JSONDecodeError, UnicodeDecodeError):
         raise _ConfigValidationError("SANDBOX_CONFIG_JSON_INVALID") from None
     keys = {
-        "version", "service_uid", "worker_uid", "worker_cgroup", "service_cgroup",
+        "version", "service_uid", "worker_uid", "worker_socket_gid", "service_cgroup",
         "worker_executable", "python_executable", "worker_script", "site_dir",
         "data_root", "apparmor_profile",
     }
@@ -159,7 +213,10 @@ def _read_config(path: Path = CONFIG_PATH) -> SandboxConfig:
     for key in ("service_uid", "worker_uid"):
         if type(value[key]) is not int or value[key] <= 0:
             raise _ConfigValidationError("SANDBOX_CONFIG_UID_INVALID")
-    for key in ("worker_cgroup", "service_cgroup", "apparmor_profile"):
+    if type(value["worker_socket_gid"]) is not int or value["worker_socket_gid"] <= 0:
+        raise _ConfigValidationError("SANDBOX_CONFIG_GID_INVALID")
+    _validate_worker_socket_group(value["worker_uid"], value["worker_socket_gid"])
+    for key in ("service_cgroup", "apparmor_profile"):
         if (not isinstance(value[key], str) or not value[key]
                 or any(char in value[key] for char in "\x00\r\n")):
             raise _ConfigValidationError("SANDBOX_CONFIG_FIELD_INVALID")
@@ -215,12 +272,26 @@ def _read_config(path: Path = CONFIG_PATH) -> SandboxConfig:
         raise _ConfigValidationError("SANDBOX_CONFIG_UID_MISMATCH")
     return SandboxConfig(
         service_uid=value["service_uid"], worker_uid=value["worker_uid"],
-        worker_cgroup=value["worker_cgroup"], service_cgroup=value["service_cgroup"],
+        worker_socket_gid=value["worker_socket_gid"], service_cgroup=value["service_cgroup"],
         worker_executable=paths["worker_executable"],
         python_executable=paths["python_executable"], worker_script=paths["worker_script"],
         site_dir=paths["site_dir"], data_root=paths["data_root"],
         apparmor_profile=value["apparmor_profile"],
     )
+
+
+def _validate_worker_socket_group(worker_uid: int, worker_socket_gid: int) -> None:
+    """Require the socket group to be unit-assigned, not an account group."""
+    try:
+        account = pwd.getpwuid(worker_uid)
+        grp.getgrgid(worker_socket_gid)
+        account_groups = os.getgrouplist(account.pw_name, account.pw_gid)
+    except (KeyError, OSError, OverflowError):
+        raise _ConfigValidationError(
+            "SANDBOX_CONFIG_WORKER_SOCKET_GROUP_INVALID",
+        ) from None
+    if worker_socket_gid == account.pw_gid or worker_socket_gid in account_groups:
+        raise _ConfigValidationError("SANDBOX_CONFIG_WORKER_SOCKET_GROUP_INVALID")
 
 
 def _root_owned_immutable_path(path: Path, *, owner_uid: int = 0) -> bool:
@@ -306,40 +377,150 @@ def _cgroup_for(pid: int) -> str:
     return unified[0]
 
 
-def _process_executable(pid: int) -> Path:
-    raw = os.readlink(f"/proc/{pid}/exe")
-    if raw.endswith(" (deleted)"):
-        raise ValueError("SANDBOX_CALLER_DENIED")
-    return Path(raw)
+def _kernel_credentials(connection: socket.socket) -> tuple[int, int, int]:
+    raw = connection.getsockopt(
+        socket.SOL_SOCKET, SO_PEERCRED, _KERNEL_CREDENTIALS.size,
+    )
+    if len(raw) != _KERNEL_CREDENTIALS.size:
+        raise _IdentityUnavailable("SO_PEERCRED is unavailable")
+    pid, uid, gid = _KERNEL_CREDENTIALS.unpack(raw)
+    if pid <= 1:
+        raise _IdentityUnavailable("invalid peer credentials")
+    return pid, uid, gid
 
 
-def _process_start_time(pid: int) -> str:
-    raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
-    # comm is parenthesized and may contain spaces or parentheses.
-    fields = raw[raw.rfind(")") + 2:].split()
-    if len(fields) <= 19:
-        raise ValueError("SANDBOX_CALLER_DENIED")
-    return fields[19]
-
-
-def _peer_allowed(pid: int, uid: int, config: SandboxConfig) -> bool:
-    if uid != config.worker_uid or pid <= 1 or not hasattr(os, "pidfd_open"):
-        return False
+def _peer_supplementary_groups(connection: socket.socket) -> tuple[int, ...]:
+    """Read the kernel-snapshotted supplementary groups of the connector."""
     try:
-        pidfd = os.pidfd_open(pid, 0)
-    except OSError:
-        return False
-    try:
-        before = _process_start_time(pid)
-        allowed = (
-            _cgroup_for(pid) == config.worker_cgroup
-            and _process_executable(pid) == config.worker_executable
+        raw = connection.getsockopt(
+            socket.SOL_SOCKET, SO_PEERGROUPS, MAX_PEER_GROUPS_BYTES,
         )
-        return allowed and _process_start_time(pid) == before
+    except OSError as exc:
+        raise _IdentityUnavailable("SO_PEERGROUPS is unavailable") from exc
+    # CPython's getsockopt buffer is capped at 1024 bytes. An exactly full
+    # result may be truncated, so reject it rather than authorize from a prefix.
+    if (len(raw) >= MAX_PEER_GROUPS_BYTES
+            or len(raw) % struct.calcsize("I")):
+        raise _IdentityUnavailable("invalid peer group metadata")
+    return tuple(value[0] for value in struct.iter_unpack("I", raw))
+
+
+def _peer_pidfd(connection: socket.socket) -> int:
+    """Get a pidfd bound by the kernel to the process that connected."""
+    raw = connection.getsockopt(
+        socket.SOL_SOCKET, SO_PEERPIDFD, struct.calcsize("i"),
+    )
+    if len(raw) != struct.calcsize("i"):
+        raise _IdentityUnavailable("SO_PEERPIDFD is unavailable")
+    descriptor = struct.unpack("i", raw)[0]
+    if descriptor < 0:
+        raise _IdentityUnavailable("invalid peer pidfd")
+    try:
+        os.set_inheritable(descriptor, False)
+    except OSError:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _enable_message_identity(connection: socket.socket) -> None:
+    """Require kernel credentials and a pidfd for each subsequent packet."""
+    if not pidfd_socket_abi_available():
+        raise _IdentityUnavailable("pidfd socket ABI is unavailable")
+    try:
+        connection.setsockopt(socket.SOL_SOCKET, SO_PASSCRED, 1)
+        connection.setsockopt(socket.SOL_SOCKET, SO_PASSPIDFD, 1)
+    except OSError as exc:
+        raise _IdentityUnavailable("kernel sender identity options are unavailable") from exc
+
+
+def _pidfd_alive(descriptor: int) -> bool:
+    try:
+        poller = select.poll()
+        poller.register(descriptor, select.POLLIN | select.POLLHUP | select.POLLERR)
+        return not poller.poll(0)
     except (OSError, ValueError):
         return False
+
+
+def _peer_authorization_denial(
+    connected: tuple[int, int, int], connected_pidfd: int,
+    connected_groups: tuple[int, ...] | None,
+    sender: tuple[int, int, int] | None, sender_pidfd: int | None,
+    config: SandboxConfig,
+) -> str | None:
+    """Return a fixed, non-sensitive reason when a sender fails authorization.
+
+    SO_PEERCRED binds credentials to connect time. SCM_CREDENTIALS and
+    SCM_PIDFD bind the sender of this individual SOCK_SEQPACKET record. The
+    pidfds prevent a dead process's numeric PID from being reused to satisfy
+    the comparison. A dedicated systemd-only supplementary GID grants socket
+    access to the worker unit without inspecting peer procfs credentials.
+    """
+    if connected_groups is None or sender is None or sender_pidfd is None:
+        return "IDENTITY_METADATA_MISSING"
+    pid, uid, _gid = connected
+    if pid <= 1 or uid != config.worker_uid:
+        return "CONNECTED_PEER_INVALID"
+    if config.worker_socket_gid not in connected_groups:
+        return "WORKER_SOCKET_GROUP_MISSING"
+    if sender != connected:
+        return "MESSAGE_SENDER_MISMATCH"
+    if not _pidfd_alive(connected_pidfd) or not _pidfd_alive(sender_pidfd):
+        return "CALLER_EXITED"
+    return None
+
+
+def _peer_allowed(
+    connected: tuple[int, int, int], connected_pidfd: int,
+    connected_groups: tuple[int, ...] | None,
+    sender: tuple[int, int, int] | None, sender_pidfd: int | None,
+    config: SandboxConfig,
+) -> bool:
+    """Authorize the live process that both connected and sent this packet."""
+    return _peer_authorization_denial(
+        connected, connected_pidfd, connected_groups, sender, sender_pidfd, config,
+    ) is None
+
+
+def _peer_identity_startup_self_test() -> None:
+    """Fail startup unless the kernel supplies connect and per-message pidfds."""
+    if not pidfd_socket_abi_available():
+        raise RuntimeError("SANDBOX_STARTUP_CHECK_FAILED")
+    receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    connected_pidfd: int | None = None
+    packet: _ReceivedPacket | None = None
+    try:
+        receiver.settimeout(2)
+        sender.settimeout(2)
+        _enable_message_identity(receiver)
+        connected = _kernel_credentials(receiver)
+        connected_groups = _peer_supplementary_groups(receiver)
+        connected_pidfd = _peer_pidfd(receiver)
+        if receiver.send(IDENTITY_CHALLENGE) != len(IDENTITY_CHALLENGE):
+            raise RuntimeError("SANDBOX_STARTUP_CHECK_FAILED")
+        if sender.recv(len(IDENTITY_CHALLENGE) + 1) != IDENTITY_CHALLENGE:
+            raise RuntimeError("SANDBOX_STARTUP_CHECK_FAILED")
+        if sender.send(b"identity-self-test") != len(b"identity-self-test"):
+            raise RuntimeError("SANDBOX_STARTUP_CHECK_FAILED")
+        packet = _read_packet(receiver)
+        if (packet.payload != b"identity-self-test"
+                or connected != packet.credentials
+                or connected[1] != os.geteuid()
+                or set(connected_groups) != set(os.getgroups())
+                or not _pidfd_alive(connected_pidfd)
+                or packet.pidfd is None
+                or not _pidfd_alive(packet.pidfd)):
+            raise RuntimeError("SANDBOX_STARTUP_CHECK_FAILED")
+    except (OSError, ValueError):
+        raise RuntimeError("SANDBOX_STARTUP_CHECK_FAILED") from None
     finally:
-        os.close(pidfd)
+        if packet is not None:
+            _close_fds(packet.owned_descriptors)
+        if connected_pidfd is not None:
+            _close_fds([connected_pidfd])
+        receiver.close()
+        sender.close()
 
 
 def _service_allowed(config: SandboxConfig) -> bool:
@@ -483,28 +664,63 @@ def _validate_request(
     return request, descriptor
 
 
-def _read_packet(connection: socket.socket) -> tuple[bytes, list[int]]:
-    ancillary_size = socket.CMSG_SPACE(8 * array.array("i").itemsize)
+def _read_packet(connection: socket.socket) -> _ReceivedPacket:
+    int_size = array.array("i").itemsize
+    ancillary_size = (
+        socket.CMSG_SPACE(8 * int_size)
+        + socket.CMSG_SPACE(struct.calcsize("iII"))
+        + socket.CMSG_SPACE(int_size)
+    )
     flags_arg = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
     payload, ancillary, flags, _address = connection.recvmsg(
         MAX_REQUEST_BYTES + 1, ancillary_size, flags_arg,
     )
     received: list[int] = []
+    rights: list[int] = []
     invalid_control = False
+    credentials: tuple[int, int, int] | None = None
+    pidfd: int | None = None
+    credentials_seen = False
     for level, kind, data in ancillary:
-        if level != socket.SOL_SOCKET or kind != socket.SCM_RIGHTS:
+        if level != socket.SOL_SOCKET:
             invalid_control = True
             continue
-        descriptors = array.array("i")
-        usable = len(data) - (len(data) % descriptors.itemsize)
-        descriptors.frombytes(data[:usable])
-        received.extend(descriptors)
-        if usable != len(data):
+        if kind == socket.SCM_RIGHTS:
+            descriptors = array.array("i")
+            usable = len(data) - (len(data) % descriptors.itemsize)
+            descriptors.frombytes(data[:usable])
+            rights.extend(descriptors)
+            received.extend(descriptors)
+            if usable != len(data):
+                invalid_control = True
+        elif kind == SCM_CREDENTIALS:
+            if credentials_seen or len(data) != _KERNEL_CREDENTIALS.size:
+                invalid_control = True
+            else:
+                credentials_seen = True
+                values = _KERNEL_CREDENTIALS.unpack(data)
+                if values[0] <= 1:
+                    # A packet queued before SO_PASSCRED was enabled can carry
+                    # the kernel's placeholder credentials. Treat it as an
+                    # unauthenticated sender rather than malformed protocol.
+                    credentials = None
+                else:
+                    credentials = values
+        elif kind == SCM_PIDFD:
+            descriptors = array.array("i")
+            usable = len(data) - (len(data) % descriptors.itemsize)
+            descriptors.frombytes(data[:usable])
+            received.extend(descriptors)
+            if pidfd is not None or len(descriptors) != 1 or usable != len(data):
+                invalid_control = True
+            elif descriptors:
+                pidfd = descriptors[0]
+        else:
             invalid_control = True
     if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or invalid_control:
         _close_fds(received)
         raise ValueError("SANDBOX_REQUEST_INVALID")
-    return payload, received
+    return _ReceivedPacket(payload, rights, credentials, pidfd, received)
 
 
 def _run_parser(request: dict[str, Any], source_fd: int | None, config: SandboxConfig) -> bytes:
@@ -748,17 +964,27 @@ def _startup_self_test(config: SandboxConfig) -> None:
 
 def serve_connection(connection: socket.socket, config: SandboxConfig) -> None:
     descriptors: list[int] = []
+    connected_pidfd: int | None = None
     try:
         connection.settimeout(5)
-        credentials = connection.getsockopt(
-            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"),
+        _enable_message_identity(connection)
+        connected = _kernel_credentials(connection)
+        connected_groups = _peer_supplementary_groups(connection)
+        connected_pidfd = _peer_pidfd(connection)
+        if connection.send(IDENTITY_CHALLENGE) != len(IDENTITY_CHALLENGE):
+            raise _IdentityUnavailable("could not send identity challenge")
+        packet = _read_packet(connection)
+        descriptors = packet.owned_descriptors
+        denial = _peer_authorization_denial(
+            connected, connected_pidfd, connected_groups, packet.credentials,
+            packet.pidfd, config,
         )
-        pid, uid, _gid = struct.unpack("3i", credentials)
-        raw, descriptors = _read_packet(connection)
-        if not _peer_allowed(pid, uid, config):
+        if denial is not None:
+            sys.stderr.write(f"SANDBOX_CALLER_DENIED_{denial}\n")
+            sys.stderr.flush()
             connection.send(_safe_response("SANDBOX_CALLER_DENIED"))
             return
-        request, source_fd = _validate_request(raw, descriptors, config)
+        request, source_fd = _validate_request(packet.payload, packet.descriptors, config)
         if request["mode"] == "probe":
             namespace_ids = {
                 name: os.readlink(f"/proc/self/ns/{name}") for name in ("user", "pid", "net")
@@ -769,6 +995,11 @@ def serve_connection(connection: socket.socket, config: SandboxConfig) -> None:
         else:
             response = _run_parser(request, source_fd, config)
         connection.send(response)
+    except _IdentityUnavailable:
+        try:
+            connection.send(_safe_response("SANDBOX_UNAVAILABLE"))
+        except OSError:
+            pass
     except (TypeError, ValueError) as exc:
         code = str(exc)
         if code not in _SAFE_CODES:
@@ -784,11 +1015,13 @@ def serve_connection(connection: socket.socket, config: SandboxConfig) -> None:
             pass
     except OSError:
         try:
-            connection.send(_safe_response("SANDBOX_REQUEST_INVALID"))
+            connection.send(_safe_response("SANDBOX_UNAVAILABLE"))
         except OSError:
             pass
     finally:
         _close_fds(descriptors)
+        if connected_pidfd is not None:
+            _close_fds([connected_pidfd])
         connection.close()
 
 
@@ -832,6 +1065,7 @@ def main() -> int:
     os.environ.update({"HOME": "/nonexistent", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
                        "PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"})
     try:
+        _peer_identity_startup_self_test()
         _startup_self_test(config)
     except Exception as exc:
         code = str(exc)
