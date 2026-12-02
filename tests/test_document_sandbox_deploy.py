@@ -46,14 +46,13 @@ def test_apparmor_exception_is_scoped_to_dedicated_service_profile() -> None:
     assert "/proc/[0-9]*/cgroup r," in profile
     assert "/proc/[0-9]*/exe r," not in profile
     assert "/proc/[0-9]*/stat r," not in profile
-    assert "/proc/self/attr/current r," in profile
-    assert "/proc/[0-9]*/attr/current r," not in profile
+    assert "owner /proc/[0-9]*/attr/current r," in profile
+    assert "\n  /proc/[0-9]*/attr/current r," not in profile
     assert "signal (receive) set=(term, kill, cont) peer=unconfined," in profile
     assert "/usr/lib/python3.12/lib-dynload/** mr," in profile
     assert "owner /proc/[0-9]*/uid_map rw," in profile
     assert "owner /proc/[0-9]*/gid_map rw," in profile
     assert "owner /proc/[0-9]*/setgroups w," in profile
-    assert "/proc/[0-9]*/attr/current r," not in profile
     assert "owner @{KIBER_DATA}/document-work/** rwkl," in profile
     assert "unix (accept, receive, send, getopt, setopt) type=seqpacket," in profile
     assert "/bin/sh" not in profile and "/bin/bash" not in profile

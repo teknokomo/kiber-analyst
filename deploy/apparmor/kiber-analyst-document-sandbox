@@ -66,7 +66,9 @@ profile kiber-analyst-document-sandbox flags=(attach_disconnected,mediate_delete
   /proc/ r,
   /proc/self/** r,
   /proc/thread-self/ r,
-  /proc/self/attr/current r,
+  # AppArmor resolves /proc/self before mediating the process attribute path.
+  # This owner-qualified rule is only for the service's own startup profile check.
+  owner /proc/[0-9]*/attr/current r,
   /proc/self/uid_map rw,
   /proc/self/gid_map rw,
   /proc/self/setgroups w,

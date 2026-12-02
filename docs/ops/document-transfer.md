@@ -143,6 +143,11 @@ PID/UID/GID соединения и фактического отправите�
 worker cgroup. Чтение `/proc/<pid>/exe`, start time и ptrace больше не
 используется. `worker_executable` остаётся проверкой фиксированного runtime
 пути в конфигурации, но не доказательством личности вызывающего процесса.
+AppArmor resolves `/proc/self/attr/current` to a numeric PID path before
+mediation, so the dedicated profile permits an owner-qualified read of this
+service UID's AppArmor label metadata. The service uses it only to verify its
+own profile at startup; it does not authorize worker requests or establish
+process identity.
 
 Ядро и архитектура должны поддерживать Linux socket ABI `SO_PASSPIDFD` и
 `SO_PEERPIDFD`; startup self-test проверяет их до обслуживания запросов и
