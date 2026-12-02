@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import grp
 import hashlib
+import importlib.util
 import json
 import os
 import pwd
@@ -11,6 +12,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -20,6 +22,14 @@ import pytest
 from kiber_analyst.document_sandbox_protocol import IDENTITY_CHALLENGE
 
 ROOT = Path(__file__).parents[1]
+RENDERER_PATH = ROOT / "scripts/render_document_sandbox_release.py"
+RENDERER_SPEC = importlib.util.spec_from_file_location("kiber_sandbox_renderer", RENDERER_PATH)
+assert RENDERER_SPEC is not None and RENDERER_SPEC.loader is not None
+RENDERER = importlib.util.module_from_spec(RENDERER_SPEC)
+sys.modules[RENDERER_SPEC.name] = RENDERER
+RENDERER_SPEC.loader.exec_module(RENDERER)
+render_artifacts = RENDERER.render_artifacts
+verify_release_tree = RENDERER.verify_release_tree
 SERVICE = "kiber-analyst-document-sandbox.service"
 SOCKET = "kiber-analyst-document-sandbox.socket"
 PROFILE = "kiber-analyst-document-sandbox"
@@ -27,12 +37,6 @@ PROFILE_PATH = Path("/etc/apparmor.d/kiber-analyst-document-sandbox")
 CONFIG_PATH = Path("/etc/kiber-analyst/document-sandbox.json")
 APPARMOR_PROFILES = Path("/sys/kernel/security/apparmor/profiles")
 ACCEPTANCE_WORKER_UNIT = "kiber-document-sandbox-acceptance-worker.service"
-
-pytestmark = pytest.mark.skipif(
-    os.environ.get("KIBER_DOCUMENT_SANDBOX_DISPOSABLE") != "1",
-    reason="requires explicit opt-in on a disposable Ubuntu systemd/AppArmor host",
-)
-
 
 def _run(*args: str, timeout: int = 15) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -85,10 +89,13 @@ def _assert_root_owned_private_regular_file(path: Path) -> bytes:
     return path.read_bytes()
 
 
-def _assert_installed_unit_matches(unit: str, repository_unit: Path) -> str:
+def _assert_installed_unit_matches(
+    unit: str, repository_unit: Path, expected: bytes | None = None,
+) -> str:
     fragment = Path(_systemd_value(unit, "FragmentPath"))
     installed = _assert_root_owned_private_regular_file(fragment)
-    assert installed == repository_unit.read_bytes(), "installed systemd unit differs from tested source"
+    expected_bytes = expected if expected is not None else repository_unit.read_bytes()
+    assert installed == expected_bytes, "installed systemd unit differs from rendered tested source"
     drop_ins = _systemd_value(unit, "DropInPaths")
     if unit == SERVICE:
         expected = Path(
@@ -116,16 +123,38 @@ def _assert_code_matches(installed: Path, source: Path) -> None:
     )
 
 
+def _assert_canonical_root_owned_tree(path: Path) -> None:
+    assert path.is_absolute() and path.resolve(strict=True) == path, (
+        "release paths must use their canonical non-symlink spelling"
+    )
+    current = path
+    while True:
+        info = current.lstat()
+        assert stat.S_ISDIR(info.st_mode) and info.st_uid == 0, (
+            "release directories must be real root-owned directories"
+        )
+        assert stat.S_IMODE(info.st_mode) & 0o022 == 0, (
+            "release directories must not be writable by group or others"
+        )
+        if current == Path("/"):
+            break
+        current = current.parent
+
+
+def _assert_root_owned_executable(path: Path) -> None:
+    info = path.stat()
+    assert path.resolve(strict=True) == path
+    assert stat.S_ISREG(info.st_mode) and info.st_uid == 0
+    assert stat.S_IMODE(info.st_mode) & 0o022 == 0
+    assert info.st_mode & 0o111
+
+
 def _require_disposable_enforce_host() -> dict[str, object]:
     assert os.geteuid() == 0, "enforce acceptance must run as root on the disposable host"
     assert Path("/proc/1/comm").read_text(encoding="ascii").strip() == "systemd", (
         "enforce acceptance requires systemd as PID 1"
     )
     assert APPARMOR_PROFILES.is_file(), "AppArmor securityfs profiles interface is unavailable"
-
-    installed_profile = _assert_root_owned_private_regular_file(PROFILE_PATH)
-    source_profile = (ROOT / "deploy/apparmor/kiber-analyst-document-sandbox").read_bytes()
-    assert installed_profile == source_profile, "installed AppArmor profile differs from tested source"
 
     config_bytes = _assert_root_owned_private_regular_file(CONFIG_PATH)
     config = json.loads(config_bytes)
@@ -143,14 +172,37 @@ def _require_disposable_enforce_host() -> dict[str, object]:
         "socket group must not be an NSS group of the worker account"
     )
     site_dir = Path(str(config.get("site_dir", "")))
-    expected_site = Path("/opt/kiber-analyst/.venv/lib/python3.12/site-packages")
-    assert site_dir == expected_site, "installed paths do not match the shipped systemd/AppArmor policy"
+    assert len(site_dir.parents) > 3, "site_dir does not identify a versioned release"
+    release_root = site_dir.parents[3]
+    expected_site = release_root / ".venv/lib/python3.12/site-packages"
+    assert site_dir == expected_site and release_root.parent.name == "releases", (
+        "sandbox site_dir must be the canonical site-packages path inside one versioned release"
+    )
+    _assert_canonical_root_owned_tree(release_root)
+    _assert_canonical_root_owned_tree(site_dir)
+    verify_release_tree(release_root, site_dir)
+    _assert_root_owned_executable(Path(str(config["python_executable"])))
+    _assert_root_owned_executable(Path(str(config["worker_executable"])))
+
+    rendered = render_artifacts(
+        release_root, Path(str(config.get("data_root", ""))),
+        int(config["worker_uid"]), expected_socket_gid, template_root=ROOT,
+    )
+    installed_profile = _assert_root_owned_private_regular_file(PROFILE_PATH)
+    assert installed_profile == rendered["apparmor"], (
+        "installed AppArmor profile differs from the rendered canonical release template"
+    )
+    assert config_bytes == rendered["config"], (
+        "installed sandbox config differs from the rendered canonical release template"
+    )
 
     service_text = _assert_installed_unit_matches(
         SERVICE, ROOT / "deploy/systemd/kiber-analyst-document-sandbox.service",
+        expected=rendered["service"],
     )
     _assert_installed_unit_matches(
         SOCKET, ROOT / "deploy/systemd/kiber-analyst-document-sandbox.socket",
+        expected=rendered["socket"],
     )
     _assert_inactive(SERVICE)
     _assert_inactive(SOCKET)
@@ -187,6 +239,10 @@ def _require_disposable_enforce_host() -> dict[str, object]:
     return config
 
 
+@pytest.mark.skipif(
+    os.environ.get("KIBER_DOCUMENT_SANDBOX_DISPOSABLE") != "1",
+    reason="requires explicit opt-in on a disposable Ubuntu systemd/AppArmor host",
+)
 def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
     config = _require_disposable_enforce_host()
     socket_started = False

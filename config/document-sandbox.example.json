@@ -6,8 +6,8 @@
   "service_cgroup": "/system.slice/kiber-analyst-document-sandbox.service",
   "worker_executable": "/usr/bin/python3.12",
   "python_executable": "/usr/bin/python3.12",
-  "worker_script": "/opt/kiber-analyst/.venv/lib/python3.12/site-packages/kiber_analyst/document_extract_worker.py",
-  "site_dir": "/opt/kiber-analyst/.venv/lib/python3.12/site-packages",
+  "worker_script": "/opt/kiber-analyst/releases/REPLACE_WITH_COMMIT/.venv/lib/python3.12/site-packages/kiber_analyst/document_extract_worker.py",
+  "site_dir": "/opt/kiber-analyst/releases/REPLACE_WITH_COMMIT/.venv/lib/python3.12/site-packages",
   "data_root": "/var/lib/kiber-analyst",
   "apparmor_profile": "kiber-analyst-document-sandbox"
 }

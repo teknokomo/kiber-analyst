@@ -322,27 +322,61 @@ LSM и systemd на конкретном сервере.
 
    Эта тестовая настройка проверяет случай разных primary GID при одном UID;
    она не входит в поставляемые units и не предназначена для целевого сервера.
-   Только в этой disposable VM установите test extra отдельно от установки
-   runtime на целевом сервере:
+   Разверните candidate как обычную non-editable установку в отдельном
+   versioned release. `RELEASE_ROOT` должен быть реальным каноническим
+   каталогом, например `/opt/kiber-analyst/releases/main-082f6adbe9422069`;
+   не используйте `current` или другую symlink в конфигурации, unit или
+   AppArmor policy. Исходный checkout и release должны быть root-owned и не
+   writable для group/other. Установка из checkout через обычный `pip install`
+   создаёт wheel и не является editable-установкой:
 
    ```bash
-   cd /opt/kiber-analyst/checkout
-   /usr/bin/python3.12 -m venv /opt/kiber-analyst/.venv
-   /opt/kiber-analyst/.venv/bin/python -m pip install -e '.[test]'
+   TARGET_COMMIT=$(git -C /opt/kiber-analyst/acceptance-source rev-parse HEAD)
+   RELEASE_ROOT="/opt/kiber-analyst/releases/main-${TARGET_COMMIT}"
+   sudo install -d -o root -g root -m 0755 "$RELEASE_ROOT"
+   sudo /usr/bin/python3.12 -m venv "$RELEASE_ROOT/.venv"
+   cd /opt/kiber-analyst/acceptance-source
+   sudo "$RELEASE_ROOT/.venv/bin/python" -m pip install \
+     --no-index --find-links /opt/kiber-analyst/wheelhouse '.[documents,test]'
+   test "$(readlink -f "$RELEASE_ROOT")" = "$RELEASE_ROOT"
    ```
 
-   Затем из корня checkout выполните:
+   Сгенерируйте согласованные config, service unit и AppArmor profile из
+   поставляемых шаблонов. Renderer проверяет канонические пути и неизменяемое
+   дерево release; он не выдаёт разрешение на все release-каталоги:
+
+   ```bash
+   sudo /usr/bin/python3.12 \
+     /opt/kiber-analyst/acceptance-source/scripts/render_document_sandbox_release.py \
+     --release-root "$RELEASE_ROOT" \
+     --data-root /var/lib/kiber-analyst \
+     --worker-uid "$(id -u kiber-worker)" \
+     --worker-socket-gid "$(getent group kiber-document-sandbox-client | cut -d: -f3)" \
+     --template-root /opt/kiber-analyst/acceptance-source \
+     --output-dir /run/kiber-sandbox-rendered-candidate
+   ```
+
+   Установите созданные файлы только внутри disposable VM: service и socket в
+   `/etc/systemd/system/`, профиль в
+   `/etc/apparmor.d/kiber-analyst-document-sandbox`, config в
+   `/etc/kiber-analyst/document-sandbox.json` с владельцем `root:kiber-worker`
+   и режимом `0640`. В production сначала пройдите отдельный pre-upgrade
+   backup и проверку отката. Затем из корня acceptance checkout выполните:
 
    ```bash
    sudo env KIBER_DOCUMENT_SANDBOX_DISPOSABLE=1 \
-     /opt/kiber-analyst/.venv/bin/python -m pytest -q \
-     /opt/kiber-analyst/checkout/tests/test_document_sandbox_enforce.py
+     "$RELEASE_ROOT/.venv/bin/python" -m pytest -q \
+     /opt/kiber-analyst/acceptance-source/tests/test_document_sandbox_enforce.py
    ```
 
    Тест требует явного маркера, root, systemd PID 1 и остановленные units. Он
-   сверяет установленные units, профиль и файлы кода с checkout, загружает
-   поставляемый профиль через `apparmor_parser --replace` и проверяет режим
-   `enforce`. Затем socket activation запускает service и его startup
+   проверяет, что `site_dir` находится в одном каноническом versioned release,
+   путь не проходит через symlink, каталоги и импортируемые файлы принадлежат
+   root и не writable для group/other. Затем он сравнивает установленный
+   профиль и unit с поставляемыми шаблонами, отрендеренными ровно для этого
+   release и `data_root`, и сверяет config с тем же путём. Он загружает
+   профиль через `apparmor_parser --replace` и проверяет режим `enforce`.
+   Затем socket activation запускает service и его startup
    self-test: тот проверяет ограничения namespace/seccomp/Landlock, выполняет
    синтетическое извлечение и публикует JSONL через hard link в runtime
    каталоге. Root-запрос должен получить `SANDBOX_CALLER_DENIED`. После этого

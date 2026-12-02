@@ -168,12 +168,15 @@ jobs:
           test -x /usr/bin/unshare
           sudo test -r /sys/kernel/security/apparmor/profiles
       - name: Install acceptance test dependencies
-        run: python -m pip install -e '.[test]'
-      - name: Install disposable fixed-path runtime and units
+        run: python -m pip install '.[test]'
+      - name: Build a non-editable candidate release wheelhouse
         run: |
-          # The product rejects writable code-path parents. Keep the fixed
-          # /opt install root root-owned and non-writable in this disposable
-          # runner without changing any nested runner tool directories.
+          mkdir -p "$RUNNER_TEMP/kiber-wheelhouse"
+          python -m pip wheel --wheel-dir "$RUNNER_TEMP/kiber-wheelhouse" '.[documents]'
+      - name: Install disposable versioned release and rendered units
+        run: |
+          # The product rejects writable code-path parents. Keep the versioned
+          # install root root-owned and non-writable in this disposable runner.
           sudo chmod go-w /opt
           sudo /usr/bin/python3.12 -c 'import os, stat; info = os.lstat("/opt"); assert stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not stat.S_IMODE(info.st_mode) & 0o022'
           sudo groupadd --system kiber-worker
@@ -182,46 +185,45 @@ jobs:
           sudo useradd --system --gid kiber-worker --home-dir /nonexistent \
             --shell /usr/sbin/nologin kiber-worker
           worker_uid="$(id -u kiber-worker)"
-          worker_gid="$(id -g kiber-worker)"
           worker_socket_gid="$(getent group kiber-document-sandbox-client | cut -d: -f3)"
-          site_dir=/opt/kiber-analyst/.venv/lib/python3.12/site-packages
-          sudo install -d -o root -g root -m 0755 "$site_dir"
-          sudo cp -a src/kiber_analyst "$site_dir/"
-          sudo chown -R root:root "$site_dir/kiber_analyst"
-          sudo find "$site_dir/kiber_analyst" -type d -exec chmod 0755 {} +
-          sudo find "$site_dir/kiber_analyst" -type f -exec chmod 0644 {} +
+          package_version="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          release_root="/opt/kiber-analyst/releases/main-${GITHUB_SHA}"
+          sudo install -d -o root -g root -m 0755 /opt/kiber-analyst/releases "$release_root"
+          sudo /usr/bin/python3.12 -m venv "$release_root/.venv"
+          sudo "$release_root/.venv/bin/python" -m pip install --no-index \
+            --find-links "$RUNNER_TEMP/kiber-wheelhouse" \
+            "kiber-analyst[documents]==${package_version}"
           sudo install -d -o root -g root -m 0755 /etc/kiber-analyst
+          acceptance_source=/opt/kiber-analyst/acceptance-source
+          sudo install -d -o root -g root -m 0755 "$acceptance_source"
+          sudo cp -a "$GITHUB_WORKSPACE/." "$acceptance_source/"
+          sudo chown -R root:root "$acceptance_source"
+          sudo chmod -R go-w "$acceptance_source"
           sudo install -d -o kiber-worker -g kiber-worker -m 0700 \
             /var/lib/kiber-analyst \
             /var/lib/kiber-analyst/document-uploads \
             /var/lib/kiber-analyst/document-store \
             /var/lib/kiber-analyst/document-work
-          cat > "$RUNNER_TEMP/document-sandbox.json" <<EOF
-          {
-            "version": 1,
-            "service_uid": $worker_uid,
-            "worker_uid": $worker_uid,
-            "worker_socket_gid": $worker_socket_gid,
-            "service_cgroup": "/system.slice/kiber-analyst-document-sandbox.service",
-            "worker_executable": "/usr/bin/python3.12",
-            "python_executable": "/usr/bin/python3.12",
-            "worker_script": "$site_dir/kiber_analyst/document_extract_worker.py",
-            "site_dir": "$site_dir",
-            "data_root": "/var/lib/kiber-analyst",
-            "apparmor_profile": "kiber-analyst-document-sandbox"
-          }
-          EOF
+          render_dir="/run/kiber-sandbox-render-${GITHUB_RUN_ID}"
+          sudo /usr/bin/python3.12 \
+            "$acceptance_source/scripts/render_document_sandbox_release.py" \
+            --release-root "$release_root" \
+            --data-root /var/lib/kiber-analyst \
+            --worker-uid "$worker_uid" \
+            --worker-socket-gid "$worker_socket_gid" \
+            --template-root "$acceptance_source" \
+            --output-dir "$render_dir"
           sudo install -o root -g kiber-worker -m 0640 \
-            "$RUNNER_TEMP/document-sandbox.json" \
+            "$render_dir/document-sandbox.json" \
             /etc/kiber-analyst/document-sandbox.json
           sudo install -o root -g root -m 0644 \
-            deploy/apparmor/kiber-analyst-document-sandbox \
+            "$render_dir/kiber-analyst-document-sandbox" \
             /etc/apparmor.d/kiber-analyst-document-sandbox
           sudo install -o root -g root -m 0644 \
-            deploy/systemd/kiber-analyst-document-sandbox.service \
+            "$render_dir/kiber-analyst-document-sandbox.service" \
             /etc/systemd/system/kiber-analyst-document-sandbox.service
           sudo install -o root -g root -m 0644 \
-            deploy/systemd/kiber-analyst-document-sandbox.socket \
+            "$render_dir/kiber-analyst-document-sandbox.socket" \
             /etc/systemd/system/kiber-analyst-document-sandbox.socket
           sudo install -d -o root -g root -m 0755 \
             /etc/systemd/system/kiber-analyst-document-sandbox.service.d
@@ -242,7 +244,8 @@ jobs:
         run: |
           pytest_python="$(python -c 'import sys; print(sys.executable)')"
           sudo env KIBER_DOCUMENT_SANDBOX_DISPOSABLE=1 \
-            "$pytest_python" -m pytest -q tests/test_document_sandbox_enforce.py
+            "$pytest_python" -m pytest -q \
+            /opt/kiber-analyst/acceptance-source/tests/test_document_sandbox_enforce.py
 
   test:
     runs-on: ubuntu-latest
