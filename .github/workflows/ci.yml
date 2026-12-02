@@ -193,6 +193,8 @@ jobs:
           sudo "$release_root/.venv/bin/python" -m pip install --no-index \
             --find-links "$RUNNER_TEMP/kiber-wheelhouse" \
             "kiber-analyst[documents]==${package_version}"
+          sudo chown -R root:root "$release_root"
+          sudo chmod -R go-w "$release_root"
           sudo install -d -o root -g root -m 0755 /etc/kiber-analyst
           acceptance_source=/opt/kiber-analyst/acceptance-source
           sudo install -d -o root -g root -m 0755 "$acceptance_source"

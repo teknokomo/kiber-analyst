@@ -338,6 +338,8 @@ LSM и systemd на конкретном сервере.
    cd /opt/kiber-analyst/acceptance-source
    sudo "$RELEASE_ROOT/.venv/bin/python" -m pip install \
      --no-index --find-links /opt/kiber-analyst/wheelhouse '.[documents,test]'
+   sudo chown -R root:root "$RELEASE_ROOT"
+   sudo chmod -R go-w "$RELEASE_ROOT"
    test "$(readlink -f "$RELEASE_ROOT")" = "$RELEASE_ROOT"
    ```
 
