@@ -66,6 +66,7 @@ profile kiber-analyst-document-sandbox flags=(attach_disconnected,mediate_delete
   /proc/ r,
   /proc/self/** r,
   /proc/thread-self/ r,
+  /proc/self/attr/current r,
   /proc/self/uid_map rw,
   /proc/self/gid_map rw,
   /proc/self/setgroups w,
