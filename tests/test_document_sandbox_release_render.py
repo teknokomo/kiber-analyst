@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import grp
 import importlib.util
 import json
+import os
+import pwd
 import shutil
 import sys
 from pathlib import Path
@@ -31,8 +34,11 @@ def _installation(tmp_path: Path) -> tuple[Path, Path]:
 
 def test_renderer_binds_every_artifact_to_one_canonical_release(tmp_path: Path) -> None:
     release_root, data_root = _installation(tmp_path)
+    worker_uid = os.getuid()
+    worker = pwd.getpwuid(worker_uid)
+    primary_group = grp.getgrgid(worker.pw_gid)
 
-    artifacts = render_artifacts(release_root, data_root, 1101, 1102)
+    artifacts = render_artifacts(release_root, data_root, worker_uid, 1102)
 
     profile = artifacts["apparmor"].decode()
     service = artifacts["service"].decode()
@@ -46,13 +52,16 @@ def test_renderer_binds_every_artifact_to_one_canonical_release(tmp_path: Path) 
     assert "/opt/kiber-analyst/.venv/" not in profile
     assert "releases/**" not in profile
     assert f"ExecStart=/usr/bin/python3.12 -I -S {service_script}" in service
+    assert f"User={worker.pw_name}" in service
+    assert f"Group={primary_group.gr_name}" in service
+    assert "User=kiber-worker" not in service
     assert f"RequiresMountsFor={data_root}" in service
     assert f"ReadOnlyPaths={data_root}/document-uploads {data_root}/document-store" in service
     assert f"ReadWritePaths={data_root}/document-work" in service
     assert config["site_dir"] == str(site_dir)
     assert config["worker_script"] == str(worker_script)
     assert config["data_root"] == str(data_root)
-    assert config["service_uid"] == config["worker_uid"] == 1101
+    assert config["service_uid"] == config["worker_uid"] == worker_uid
     assert config["worker_socket_gid"] == 1102
 
 
@@ -91,6 +100,13 @@ def test_renderer_requires_a_named_release_directory(tmp_path: Path) -> None:
 
     with pytest.raises(RenderError, match="versioned releases"):
         render_artifacts(release_root, data_root, 1101, 1102)
+
+
+def test_renderer_refuses_a_worker_uid_missing_from_nss(tmp_path: Path) -> None:
+    release_root, data_root = _installation(tmp_path)
+
+    with pytest.raises(RenderError, match="not present in NSS"):
+        render_artifacts(release_root, data_root, 2**31 - 1, 1102)
 
 
 def _copy_templates(template_root: Path) -> None:

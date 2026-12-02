@@ -155,6 +155,26 @@ def _replace_path(template: str, old: str, new: str, *, required: bool = True) -
     return template.replace(old, new)
 
 
+def _worker_account(worker_uid: int) -> tuple[pwd.struct_passwd, grp.struct_group]:
+    """Resolve the service identity from the validated worker UID."""
+    try:
+        account = pwd.getpwuid(worker_uid)
+        primary_group = grp.getgrgid(account.pw_gid)
+    except KeyError:
+        raise RenderError("worker UID or its primary group is not present in NSS") from None
+    if (not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", account.pw_name)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", primary_group.gr_name)):
+        raise RenderError("worker account names use an unsupported systemd-safe format")
+    return account, primary_group
+
+
+def _replace_unit_identity(service: str, key: str, value: str) -> str:
+    default = f"{key}=kiber-worker"
+    if service.count(default) != 1:
+        raise RenderError("a shipped sandbox unit no longer contains its expected identity")
+    return service.replace(default, f"{key}={value}", 1)
+
+
 def render_artifacts(
     release_root: Path,
     data_root: Path,
@@ -178,6 +198,7 @@ def render_artifacts(
         raise RenderError("the configured site directory must be canonical, not a symlink")
     if data_root.resolve(strict=True) != data_root:
         raise RenderError("the configured data directory must be canonical, not a symlink")
+    worker, primary_group = _worker_account(worker_uid)
 
     profile = (template_root / PROFILE_SOURCE).read_text(encoding="utf-8")
     profile = _replace_path(profile, DEFAULT_RELEASE_ROOT, str(release_root))
@@ -186,6 +207,8 @@ def render_artifacts(
     service = (template_root / SERVICE_SOURCE).read_text(encoding="utf-8")
     service = _replace_path(service, DEFAULT_RELEASE_ROOT, str(release_root))
     service = _replace_path(service, DEFAULT_DATA_ROOT, str(data_root))
+    service = _replace_unit_identity(service, "User", worker.pw_name)
+    service = _replace_unit_identity(service, "Group", primary_group.gr_name)
 
     config = json.loads((template_root / CONFIG_SOURCE).read_text(encoding="utf-8"))
     config["service_uid"] = worker_uid
@@ -230,8 +253,11 @@ def _verify_cli_inputs(
     data_info = data_root.lstat()
     if data_info.st_uid != worker_uid or stat.S_IMODE(data_info.st_mode) != 0o700:
         raise RenderError("data root must be mode 0700 and owned by the worker UID")
-    worker = pwd.getpwuid(worker_uid)
-    group = grp.getgrgid(socket_gid)
+    worker, _primary_group = _worker_account(worker_uid)
+    try:
+        group = grp.getgrgid(socket_gid)
+    except KeyError:
+        raise RenderError("worker socket group is not present in NSS") from None
     if socket_gid in os.getgrouplist(worker.pw_name, worker.pw_gid):
         raise RenderError("socket GID must not be an NSS group of the worker account")
     if output_dir.exists() or output_dir.is_symlink():

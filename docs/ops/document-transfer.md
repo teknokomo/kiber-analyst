@@ -211,7 +211,9 @@ sandbox service. `worker_executable` и
 извлечение от root запрещено. Data root должен быть реальным каталогом worker
 с режимом `0700`. `worker_socket_gid` должен быть GID группы
 `kiber-document-sandbox-client`; группа не должна входить в NSS-группы аккаунта
-worker. `service_cgroup` используется только для проверки собственной
+worker. Renderer разрешает UID через NSS и записывает имя этой учётной записи
+в `User=` sandbox unit, а её primary group — в `Group=`; unit не привязан к
+имени `kiber-worker`. `service_cgroup` используется только для проверки собственной
 принадлежности sandbox service. Worker peer авторизуется по kernel socket
 credentials, `SO_PEERGROUPS` и живым pidfd без чтения `/proc/<peer>`. Протокол
 fail-closed, если group metadata, kernel credentials или pidfd недоступны либо
@@ -348,11 +350,13 @@ LSM и systemd на конкретном сервере.
    дерево release; он не выдаёт разрешение на все release-каталоги:
 
    ```bash
+   worker_user="$(systemctl show --property=User --value kiber-analyst-worker.service)"
+   test -n "$worker_user"
    sudo /usr/bin/python3.12 \
      /opt/kiber-analyst/acceptance-source/scripts/render_document_sandbox_release.py \
      --release-root "$RELEASE_ROOT" \
      --data-root /var/lib/kiber-analyst \
-     --worker-uid "$(id -u kiber-worker)" \
+     --worker-uid "$(id -u "$worker_user")" \
      --worker-socket-gid "$(getent group kiber-document-sandbox-client | cut -d: -f3)" \
      --template-root /opt/kiber-analyst/acceptance-source \
      --output-dir /run/kiber-sandbox-rendered-candidate
