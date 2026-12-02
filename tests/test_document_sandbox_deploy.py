@@ -54,7 +54,7 @@ def test_apparmor_exception_is_scoped_to_dedicated_service_profile() -> None:
     assert "owner /proc/[0-9]*/gid_map rw," in profile
     assert "owner /proc/[0-9]*/setgroups w," in profile
     assert "owner @{KIBER_DATA}/document-work/** rwkl," in profile
-    assert "unix (accept, receive, send, getopt, setopt) type=seqpacket," in profile
+    assert "unix (create, accept, receive, send, getopt, setopt) type=seqpacket," in profile
     assert "/bin/sh" not in profile and "/bin/bash" not in profile
 
     parser = shutil.which("apparmor_parser")
