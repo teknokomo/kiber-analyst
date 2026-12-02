@@ -211,7 +211,9 @@ sandbox service. `worker_executable` и
 извлечение от root запрещено. Data root должен быть реальным каталогом worker
 с режимом `0700`. `worker_socket_gid` должен быть GID группы
 `kiber-document-sandbox-client`; группа не должна входить в NSS-группы аккаунта
-worker. `service_cgroup` используется только для проверки собственной
+worker. Renderer разрешает UID через NSS и записывает имя этой учётной записи
+в `User=` sandbox unit, а её primary group — в `Group=`; unit не привязан к
+имени `kiber-worker`. `service_cgroup` используется только для проверки собственной
 принадлежности sandbox service. Worker peer авторизуется по kernel socket
 credentials, `SO_PEERGROUPS` и живым pidfd без чтения `/proc/<peer>`. Протокол
 fail-closed, если group metadata, kernel credentials или pidfd недоступны либо
@@ -322,27 +324,101 @@ LSM и systemd на конкретном сервере.
 
    Эта тестовая настройка проверяет случай разных primary GID при одном UID;
    она не входит в поставляемые units и не предназначена для целевого сервера.
-   Только в этой disposable VM установите test extra отдельно от установки
-   runtime на целевом сервере:
+   Подготовьте полный wheelhouse на доверенной машине с доступом к package
+   index, затем перенесите его вместе с wheel исходного проекта в защищённый
+   каталог. Команда включает runtime, parser, test и build зависимости; далее
+   candidate и acceptance устанавливаются только из этого wheelhouse:
 
    ```bash
-   cd /opt/kiber-analyst/checkout
-   /usr/bin/python3.12 -m venv /opt/kiber-analyst/.venv
-   /opt/kiber-analyst/.venv/bin/python -m pip install -e '.[test]'
+   mkdir -p /opt/kiber-analyst/wheelhouse
+   python3.12 -m pip wheel \
+     --wheel-dir /opt/kiber-analyst/wheelhouse \
+     '.[documents,test]' 'build>=1.2' 'setuptools>=77' wheel
+   (cd /opt/kiber-analyst/wheelhouse && sha256sum ./*.whl > SHA256SUMS && sha256sum -c SHA256SUMS)
    ```
 
-   Затем из корня checkout выполните:
+   Проверяйте manifest/hash wheelhouse при переносе и держите его недоступным
+   для записи worker, importer и exporter. Wheelhouse является результатом
+   resolver-а конкретного запуска; для повторяемой установки архивируйте
+   wheelhouse и его `SHA256SUMS` рядом с release, сверяйте manifest перед
+   установкой и используйте сохранённый wheelhouse, не пересоздавая его молча.
+
+   Разверните candidate как обычную non-editable установку в отдельном
+   versioned release. `RELEASE_ROOT` должен быть реальным каноническим
+   каталогом, например `/opt/kiber-analyst/releases/main-082f6adbe9422069`;
+   не используйте `current` или другую symlink в конфигурации, unit или
+   AppArmor policy. Исходный checkout и release должны быть root-owned и не
+   writable для group/other. Установка из checkout через обычный `pip install`
+   создаёт wheel и не является editable-установкой:
+
+   ```bash
+   TARGET_COMMIT=$(git -C /opt/kiber-analyst/acceptance-source rev-parse HEAD)
+   RELEASE_ROOT="/opt/kiber-analyst/releases/main-${TARGET_COMMIT}"
+   sudo install -d -o root -g root -m 0755 "$RELEASE_ROOT"
+   sudo /usr/bin/python3.12 -m venv "$RELEASE_ROOT/.venv"
+   PACKAGE_VERSION=$(python3.12 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+   cd /opt/kiber-analyst/acceptance-source
+   sudo "$RELEASE_ROOT/.venv/bin/python" -m pip install \
+     --no-index --find-links /opt/kiber-analyst/wheelhouse \
+     "kiber-analyst[documents]==${PACKAGE_VERSION}"
+   sudo chown -R root:root "$RELEASE_ROOT"
+   sudo chmod -R go-w "$RELEASE_ROOT"
+   test "$(readlink -f "$RELEASE_ROOT")" = "$RELEASE_ROOT"
+   ```
+
+   Не добавляйте pytest и прочие тестовые инструменты в runtime release. Для
+   acceptance используйте отдельное root-owned окружение из того же полного
+   wheelhouse; так тестовая зависимость не попадёт в рабочий runtime:
+
+   ```bash
+   ACCEPTANCE_ROOT="/opt/kiber-analyst/acceptance-envs/main-${TARGET_COMMIT}"
+   sudo install -d -o root -g root -m 0755 "$ACCEPTANCE_ROOT"
+   sudo /usr/bin/python3.12 -m venv "$ACCEPTANCE_ROOT/.venv"
+   sudo "$ACCEPTANCE_ROOT/.venv/bin/python" -m pip install \
+     --no-index --find-links /opt/kiber-analyst/wheelhouse \
+     "kiber-analyst[documents,test]==${PACKAGE_VERSION}"
+   sudo chown -R root:root "$ACCEPTANCE_ROOT"
+   sudo chmod -R go-w "$ACCEPTANCE_ROOT"
+   ```
+
+   Сгенерируйте согласованные config, service unit и AppArmor profile из
+   поставляемых шаблонов. Renderer проверяет канонические пути и неизменяемое
+   дерево release; он не выдаёт разрешение на все release-каталоги:
+
+   ```bash
+   worker_user="$(systemctl show --property=User --value kiber-analyst-worker.service)"
+   test -n "$worker_user"
+   sudo /usr/bin/python3.12 \
+     /opt/kiber-analyst/acceptance-source/scripts/render_document_sandbox_release.py \
+     --release-root "$RELEASE_ROOT" \
+     --data-root /var/lib/kiber-analyst \
+     --worker-uid "$(id -u "$worker_user")" \
+     --worker-socket-gid "$(getent group kiber-document-sandbox-client | cut -d: -f3)" \
+     --template-root /opt/kiber-analyst/acceptance-source \
+     --output-dir /run/kiber-sandbox-rendered-candidate
+   ```
+
+   Установите созданные файлы только внутри disposable VM: service и socket в
+   `/etc/systemd/system/`, профиль в
+   `/etc/apparmor.d/kiber-analyst-document-sandbox`, config в
+   `/etc/kiber-analyst/document-sandbox.json` с владельцем `root:kiber-worker`
+   и режимом `0640`. В production сначала пройдите отдельный pre-upgrade
+   backup и проверку отката. Затем из корня acceptance checkout выполните:
 
    ```bash
    sudo env KIBER_DOCUMENT_SANDBOX_DISPOSABLE=1 \
-     /opt/kiber-analyst/.venv/bin/python -m pytest -q \
-     /opt/kiber-analyst/checkout/tests/test_document_sandbox_enforce.py
+     "$ACCEPTANCE_ROOT/.venv/bin/python" -m pytest -q \
+     /opt/kiber-analyst/acceptance-source/tests/test_document_sandbox_enforce.py
    ```
 
    Тест требует явного маркера, root, systemd PID 1 и остановленные units. Он
-   сверяет установленные units, профиль и файлы кода с checkout, загружает
-   поставляемый профиль через `apparmor_parser --replace` и проверяет режим
-   `enforce`. Затем socket activation запускает service и его startup
+   проверяет, что `site_dir` находится в одном каноническом versioned release,
+   путь не проходит через symlink, каталоги и импортируемые файлы принадлежат
+   root и не writable для group/other. Затем он сравнивает установленный
+   профиль и unit с поставляемыми шаблонами, отрендеренными ровно для этого
+   release и `data_root`, и сверяет config с тем же путём. Он загружает
+   профиль через `apparmor_parser --replace` и проверяет режим `enforce`.
+   Затем socket activation запускает service и его startup
    self-test: тот проверяет ограничения namespace/seccomp/Landlock, выполняет
    синтетическое извлечение и публикует JSONL через hard link в runtime
    каталоге. Root-запрос должен получить `SANDBOX_CALLER_DENIED`. После этого
