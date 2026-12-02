@@ -46,9 +46,21 @@ kiber-analyst --help
 
 Передайте сервису root-owned конфигурацию, основанную на
 [`document-transfer-service.example.json`](../../config/document-transfer-service.example.json),
-владельца `root`, режим `0640` или строже. Используйте отдельные UID для
-exporter и importer. В `allowed_uids` укажите только UID exporter, а
-`socket_gid` — выделенную группу, участником которой является exporter.
+по пути `/etc/kiber-analyst/document-transfer/config.json`. Создайте для неё
+отдельный root-owned каталог режима `0750`; его группа должна совпадать с
+primary GID transfer-службы. Сам файл должен принадлежать `root` и этой же
+группе, иметь режим `0640` или `0440`, без ссылок и дополнительных hard links.
+Например, для штатных `User=kiber-importer` и `Group=kiber-importer` каталог
+можно подготовить как `root:kiber-importer 0750`, а файл — как
+`root:kiber-importer 0640`. В режиме worker-owned data root используйте
+выделенную transfer-группу вместо `kiber-importer`. Все родительские
+каталоги должны быть настоящими root-owned каталогами без права записи для
+группы или остальных пользователей. Сервис при запуске проверяет эти условия
+и отказывает при несовпадении GID или режима; он не исправляет права сам.
+
+Используйте отдельные UID для exporter и importer. В `allowed_uids` укажите
+только UID exporter, а `socket_gid` — выделенную группу, участником которой
+является exporter.
 Transfer service работает от непривилегированной учётной записи владельца
 хранилища и может обратиться к broker socket. При текущем контракте приватного
 data root (`0700`, владелец — эффективный UID transfer process) этот UID должен

@@ -260,6 +260,7 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
     output = output_dir / "segments.jsonl"
     client_script: Path | None = None
     transfer_config_path: Path | None = None
+    transfer_config_dir: Path | None = None
     transfer_unit: str | None = None
     broker_runtime: Path | None = None
     broker_socket: Path | None = None
@@ -443,7 +444,11 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
 
         transfer_runtime_name = f"kiber-document-transfer-acceptance-{acceptance_id}"
         transfer_socket = Path("/run") / transfer_runtime_name / "document-transfer.sock"
-        transfer_config_path = Path("/run") / f"{transfer_runtime_name}.json"
+        transfer_config_dir = Path("/etc/kiber-analyst") / transfer_runtime_name
+        transfer_config_dir.mkdir(mode=0o750)
+        os.chown(transfer_config_dir, 0, transfer_gid)
+        os.chmod(transfer_config_dir, 0o750)
+        transfer_config_path = transfer_config_dir / "config.json"
         transfer_config = {
             "version": 1,
             "socket_path": str(transfer_socket),
@@ -455,7 +460,8 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
             "min_free_bytes": 0,
         }
         transfer_config_path.write_text(json.dumps(transfer_config), encoding="utf-8")
-        transfer_config_path.chmod(0o644)
+        os.chown(transfer_config_path, 0, transfer_gid)
+        transfer_config_path.chmod(0o640)
         release_root = Path(str(config["site_dir"])).parents[3]
         transfer_executable = release_root / ".venv/bin/kiber-analyst-document-transferd"
         transfer_python = release_root / ".venv/bin/python"
@@ -733,6 +739,13 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
             upload_manifest.unlink(missing_ok=True)
         if transfer_config_path is not None:
             transfer_config_path.unlink(missing_ok=True)
+        if transfer_config_dir is not None:
+            try:
+                transfer_config_dir.rmdir()
+            except OSError as exc:
+                cleanup_errors.append(
+                    f"transfer config directory cleanup failed ({type(exc).__name__})"
+                )
         if broker_socket is not None:
             broker_socket.unlink(missing_ok=True)
         if broker_state is not None:

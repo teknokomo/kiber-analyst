@@ -174,6 +174,26 @@ def _verify_socket_directory(path: Path) -> None:
         _fail("DOCUMENT_TRANSFER_SOCKET_DIRECTORY_UNSAFE")
 
 
+def _verify_config_directory(path: Path) -> None:
+    """Require a root-owned config directory readable only by the service GID."""
+    absolute = Path(os.path.abspath(path))
+    current = Path("/")
+    try:
+        for index, component in enumerate(absolute.parts[1:], start=1):
+            current /= component
+            info = current.lstat()
+            is_final = index == len(absolute.parts) - 1
+            mode = stat.S_IMODE(info.st_mode)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or mode & 0o022:
+                _fail("DOCUMENT_STORAGE_UNSAFE")
+            if is_final and (info.st_gid != os.getegid() or mode != 0o750):
+                _fail("DOCUMENT_STORAGE_UNSAFE")
+    except DocumentTransferError:
+        raise
+    except OSError:
+        _fail("DOCUMENT_STORAGE_UNAVAILABLE")
+
+
 def _load_manifest(upload_id: str, data_root: Path) -> dict[str, Any]:
     try:
         canonical = str(uuid.UUID(upload_id))
@@ -617,11 +637,15 @@ def _find_reusable(config: dict[str, Any], header: dict[str, Any]) -> str | None
 def load_config(path: str) -> dict[str, Any]:
     candidate = Path(path)
     try:
-        _verify_directory_chain(candidate.parent, final_owner=None)
+        if not candidate.is_absolute():
+            _fail("DOCUMENT_TRANSFER_CONFIG_INVALID")
+        _verify_config_directory(candidate.parent)
         info = candidate.lstat()
-        if (not candidate.is_absolute() or not stat.S_ISREG(info.st_mode)
+        if (not stat.S_ISREG(info.st_mode)
                 or info.st_uid != 0 or info.st_nlink != 1
-                or stat.S_IMODE(info.st_mode) & 0o022 or info.st_size > 32 * 1024):
+                or info.st_gid != os.getegid()
+                or stat.S_IMODE(info.st_mode) not in {0o440, 0o640}
+                or info.st_size > 32 * 1024):
             _fail("DOCUMENT_TRANSFER_CONFIG_INVALID")
         fd = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
@@ -631,7 +655,8 @@ def load_config(path: str) -> dict[str, Any]:
                     != (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns,
                         opened.st_ctime_ns, opened.st_nlink)
                     or not stat.S_ISREG(opened.st_mode) or opened.st_uid != 0
-                    or stat.S_IMODE(opened.st_mode) & 0o022):
+                    or opened.st_gid != os.getegid()
+                    or stat.S_IMODE(opened.st_mode) not in {0o440, 0o640}):
                 _fail("DOCUMENT_TRANSFER_CONFIG_INVALID")
             raw = _read_fd_bounded(fd, 32 * 1024)
         finally:
