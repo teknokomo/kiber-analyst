@@ -134,6 +134,7 @@ supplementary групп worker account; не назначайте его обы
 User=<worker-account>
 Group=<dedicated-transfer-group>
 SupplementaryGroups=<exporter-socket-group> <broker-socket-group>
+StateDirectory=
 ReadWritePaths=
 ReadWritePaths=/run/kiber-analyst-document-transfer <canonical-worker-data-root>
 InaccessiblePaths=<provider-environment-path> <database-credential-path> <project-policy-path>
