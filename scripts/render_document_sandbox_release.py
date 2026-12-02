@@ -70,8 +70,12 @@ def _require_real_directory(path: Path) -> None:
 
 def _require_root_owned_immutable(path: Path) -> None:
     info = path.lstat()
-    if stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) & 0o022:
-        raise RenderError("release files and directories must be root-owned and immutable")
+    if stat.S_ISLNK(info.st_mode):
+        raise RenderError(f"release or template component must not be a symlink: {path}")
+    if info.st_uid != 0:
+        raise RenderError(f"release or template component must be root-owned: {path}")
+    if stat.S_IMODE(info.st_mode) & 0o022:
+        raise RenderError(f"release or template component is group/world-writable: {path}")
 
 
 def verify_release_tree(release_root: Path, site_dir: Path) -> None:
