@@ -298,8 +298,32 @@ LSM и systemd на конкретном сервере.
    config с GID выделенной группы `kiber-document-sandbox-client`, отдельными
    UID `kiber-worker`, группами `kiber-worker` и
    `kiber-document-sandbox-client`, остановленными sandbox units и пустыми
-   тестовыми каталогами. Только в этой disposable VM установите test extra
-   отдельно от установки runtime на целевом сервере:
+   тестовыми каталогами. Чтобы воспроизвести disposable acceptance из CI,
+   задайте службе отдельную primary group и сохраните worker group как
+   supplementary. Создайте группу и drop-in только внутри этой тестовой VM:
+
+   ```bash
+   sudo groupadd --system kiber-sandbox-service
+   sudo install -d -o root -g root -m 0755 \
+     /etc/systemd/system/kiber-analyst-document-sandbox.service.d
+   sudo tee \
+     /etc/systemd/system/kiber-analyst-document-sandbox.service.d/90-test-primary-group.conf \
+     >/dev/null <<'EOF'
+   [Service]
+   Group=kiber-sandbox-service
+   SupplementaryGroups=kiber-worker
+   EOF
+   sudo chown root:root \
+     /etc/systemd/system/kiber-analyst-document-sandbox.service.d/90-test-primary-group.conf
+   sudo chmod 0644 \
+     /etc/systemd/system/kiber-analyst-document-sandbox.service.d/90-test-primary-group.conf
+   sudo systemctl daemon-reload
+   ```
+
+   Эта тестовая настройка проверяет случай разных primary GID при одном UID;
+   она не входит в поставляемые units и не предназначена для целевого сервера.
+   Только в этой disposable VM установите test extra отдельно от установки
+   runtime на целевом сервере:
 
    ```bash
    cd /opt/kiber-analyst/checkout

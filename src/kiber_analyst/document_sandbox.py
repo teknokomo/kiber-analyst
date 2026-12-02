@@ -308,12 +308,13 @@ def _call_sandbox_service(request: dict[str, Any], *, source_fd: int | None = No
         if challenge != IDENTITY_CHALLENGE:
             try:
                 early_result = json.loads(challenge)
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
                 early_result = None
+            early_code = early_result.get("code") if isinstance(early_result, dict) else None
             if (isinstance(early_result, dict) and early_result.get("ok") is False
-                    and early_result.get("code") in _SAFE_SERVICE_CODES):
+                    and isinstance(early_code, str) and early_code in _SAFE_SERVICE_CODES):
                 raise DocumentSandboxError(
-                    early_result["code"], "Document sandbox request failed",
+                    early_code, "Document sandbox request failed",
                 )
             raise DocumentSandboxError(
                 "SANDBOX_UNAVAILABLE", "Document sandbox identity handshake failed",

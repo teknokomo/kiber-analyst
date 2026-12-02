@@ -70,6 +70,7 @@ MAX_DOCUMENT_BYTES = 4_000_000_000
 MAX_WALL_SECONDS = 120
 MAX_ACTIVE_PARSERS = 2
 MAX_PEER_GROUPS_BYTES = 1024
+_KERNEL_CREDENTIALS = struct.Struct("iII")
 _SAFE_CODES = {
     "SANDBOX_UNAVAILABLE", "SANDBOX_REQUEST_INVALID", "SANDBOX_CALLER_DENIED",
     "SANDBOX_RESPONSE_INVALID", "SANDBOX_BUSY", "SANDBOX_CONFIG_INVALID",
@@ -378,12 +379,12 @@ def _cgroup_for(pid: int) -> str:
 
 def _kernel_credentials(connection: socket.socket) -> tuple[int, int, int]:
     raw = connection.getsockopt(
-        socket.SOL_SOCKET, SO_PEERCRED, struct.calcsize("3i"),
+        socket.SOL_SOCKET, SO_PEERCRED, _KERNEL_CREDENTIALS.size,
     )
-    if len(raw) != struct.calcsize("3i"):
+    if len(raw) != _KERNEL_CREDENTIALS.size:
         raise _IdentityUnavailable("SO_PEERCRED is unavailable")
-    pid, uid, gid = struct.unpack("3i", raw)
-    if pid <= 1 or uid < 0 or gid < 0:
+    pid, uid, gid = _KERNEL_CREDENTIALS.unpack(raw)
+    if pid <= 1:
         raise _IdentityUnavailable("invalid peer credentials")
     return pid, uid, gid
 
@@ -399,12 +400,9 @@ def _peer_supplementary_groups(connection: socket.socket) -> tuple[int, ...]:
     # CPython's getsockopt buffer is capped at 1024 bytes. An exactly full
     # result may be truncated, so reject it rather than authorize from a prefix.
     if (len(raw) >= MAX_PEER_GROUPS_BYTES
-            or len(raw) % struct.calcsize("i")):
+            or len(raw) % struct.calcsize("I")):
         raise _IdentityUnavailable("invalid peer group metadata")
-    groups = tuple(value[0] for value in struct.iter_unpack("i", raw))
-    if any(gid < 0 for gid in groups):
-        raise _IdentityUnavailable("invalid peer group metadata")
-    return groups
+    return tuple(value[0] for value in struct.iter_unpack("I", raw))
 
 
 def _peer_pidfd(connection: socket.socket) -> int:
@@ -696,11 +694,11 @@ def _read_packet(connection: socket.socket) -> _ReceivedPacket:
             if usable != len(data):
                 invalid_control = True
         elif kind == SCM_CREDENTIALS:
-            if credentials_seen or len(data) != struct.calcsize("iII"):
+            if credentials_seen or len(data) != _KERNEL_CREDENTIALS.size:
                 invalid_control = True
             else:
                 credentials_seen = True
-                values = struct.unpack("iII", data)
+                values = _KERNEL_CREDENTIALS.unpack(data)
                 if values[0] <= 1:
                     # A packet queued before SO_PASSCRED was enabled can carry
                     # the kernel's placeholder credentials. Treat it as an

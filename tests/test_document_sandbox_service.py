@@ -85,6 +85,43 @@ def test_peer_supplementary_groups_fail_closed_on_unavailable_or_truncated_metad
         )
 
 
+def test_peer_supplementary_groups_decode_unsigned_gid_values() -> None:
+    import struct
+
+    class FakeSocket:
+        def getsockopt(self, _level: int, _option: int, _size: int) -> bytes:
+            return struct.pack("I", 0xFFFFFFFF)
+
+    assert service._peer_supplementary_groups(FakeSocket()) == (0xFFFFFFFF,)  # type: ignore[arg-type]
+
+
+def test_kernel_credentials_decode_unsigned_uid_and_gid() -> None:
+    import struct
+
+    class FakeSocket:
+        def getsockopt(self, _level: int, _option: int, _size: int) -> bytes:
+            return struct.pack("iII", 123, 0x80000000, 0xFFFFFFFF)
+
+    assert service._kernel_credentials(FakeSocket()) == (123, 0x80000000, 0xFFFFFFFF)  # type: ignore[arg-type]
+
+
+def test_message_credentials_decode_unsigned_uid_and_gid() -> None:
+    import struct
+
+    class FakeSocket:
+        def recvmsg(self, _size: int, _ancillary_size: int, _flags: int):
+            credentials = struct.pack("iII", 123, 0x80000000, 0xFFFFFFFF)
+            return (
+                b'{"mode":"probe"}',
+                [(socket.SOL_SOCKET, service.SCM_CREDENTIALS, credentials)],
+                0,
+                None,
+            )
+
+    packet = service._read_packet(FakeSocket())  # type: ignore[arg-type]
+    assert packet.credentials == (123, 0x80000000, 0xFFFFFFFF)
+
+
 def test_worker_socket_group_must_be_unit_scoped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -372,7 +409,9 @@ def test_closed_peer_pidfd_rejects_queued_request_after_sender_exit(
     def delay_after_receive(connection):
         packet = original_read_packet(connection)
         packet_read.set()
-        assert release_auth.wait(5)
+        if not release_auth.wait(5):
+            service._close_fds(packet.owned_descriptors)
+            raise AssertionError("authorization wait expired")
         return packet
 
     original_peer_denial = service._peer_authorization_denial
@@ -478,13 +517,25 @@ def test_public_client_waits_for_identity_challenge_before_sending(
     listener.bind(str(path))
     listener.listen(1)
     observed: list[bytes] = []
+    early_requests: list[bytes] = []
     failures: list[BaseException] = []
 
     def run_server() -> None:
         try:
             connection, _ = listener.accept()
             with connection:
+                connection.settimeout(0.5)
+                try:
+                    early_request = connection.recv(service.MAX_REQUEST_BYTES + 1)
+                except TimeoutError:
+                    early_request = b""
+                if early_request:
+                    early_requests.append(early_request)
                 connection.send(service.IDENTITY_CHALLENGE)
+                if early_request:
+                    connection.send(json.dumps({"ok": True, "report": {"status": "accepted"}}).encode())
+                    return
+                connection.settimeout(5)
                 observed.append(connection.recv(service.MAX_REQUEST_BYTES + 1))
                 connection.send(json.dumps({"ok": True, "report": {"status": "accepted"}}).encode())
         except BaseException as exc:
@@ -500,8 +551,65 @@ def test_public_client_waits_for_identity_challenge_before_sending(
     thread.join(timeout=5)
     assert not thread.is_alive()
     assert failures == []
+    assert early_requests == []
     assert observed == [b'{"mode":"probe"}']
     assert result == {"status": "accepted"}
+
+
+@pytest.mark.parametrize("code", [[], {}])
+def test_public_client_rejects_non_string_early_error_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: object,
+) -> None:
+    from kiber_analyst import document_sandbox as client_api
+
+    path = tmp_path / "bad-early-code.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener.bind(str(path))
+    listener.listen(1)
+
+    def run_server() -> None:
+        connection, _ = listener.accept()
+        with connection:
+            connection.send(json.dumps({"ok": False, "code": code}).encode())
+        listener.close()
+
+    monkeypatch.setattr(client_api, "_SANDBOX_SOCKET", path)
+    monkeypatch.setattr(client_api, "_check_service_socket", lambda _path: None)
+    thread = threading.Thread(target=run_server)
+    thread.start()
+    with pytest.raises(client_api.DocumentSandboxError) as error:
+        client_api._call_sandbox_service({"mode": "probe"})
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert error.value.code == "SANDBOX_UNAVAILABLE"
+
+
+def test_public_client_safely_rejects_recursive_early_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kiber_analyst import document_sandbox as client_api
+
+    path = tmp_path / "recursive-early-json.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener.bind(str(path))
+    listener.listen(1)
+    malformed = b"[" * 1500 + b"0" + b"]" * 1500
+
+    def run_server() -> None:
+        connection, _ = listener.accept()
+        with connection:
+            connection.send(malformed)
+        listener.close()
+
+    monkeypatch.setattr(client_api, "_SANDBOX_SOCKET", path)
+    monkeypatch.setattr(client_api, "_check_service_socket", lambda _path: None)
+    thread = threading.Thread(target=run_server)
+    thread.start()
+    with pytest.raises(client_api.DocumentSandboxError) as error:
+        client_api._call_sandbox_service({"mode": "probe"})
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert error.value.code == "SANDBOX_UNAVAILABLE"
 
 
 def test_public_client_fails_closed_on_missing_identity_challenge(
