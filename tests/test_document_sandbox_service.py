@@ -286,7 +286,7 @@ def test_closed_peer_pidfd_rejects_queued_request_after_sender_exit(
     packet_read = threading.Event()
     release_auth = threading.Event()
     original_read_packet = service._read_packet
-    checked: list[tuple[bool, bool, bool]] = []
+    checked: list[tuple[str | None, bool, bool]] = []
 
     def delay_after_receive(connection):
         packet = original_read_packet(connection)
@@ -294,21 +294,21 @@ def test_closed_peer_pidfd_rejects_queued_request_after_sender_exit(
         assert release_auth.wait(5)
         return packet
 
-    original_peer_allowed = service._peer_allowed
+    original_peer_denial = service._peer_authorization_denial
 
-    def capture_auth(connected, connected_pidfd, sender, sender_pidfd, current_config):
-        result = original_peer_allowed(
+    def capture_auth_denial(connected, connected_pidfd, sender, sender_pidfd, current_config):
+        reason = original_peer_denial(
             connected, connected_pidfd, sender, sender_pidfd, current_config,
         )
         checked.append((
-            result,
+            reason,
             service._pidfd_alive(connected_pidfd),
             service._pidfd_alive(sender_pidfd) if sender_pidfd is not None else False,
         ))
-        return result
+        return reason
 
     monkeypatch.setattr(service, "_read_packet", delay_after_receive)
-    monkeypatch.setattr(service, "_peer_allowed", capture_auth)
+    monkeypatch.setattr(service, "_peer_authorization_denial", capture_auth_denial)
     server_thread = threading.Thread(
         target=lambda: service.serve_connection(listener.accept()[0], config),
     )
@@ -334,7 +334,7 @@ def test_closed_peer_pidfd_rejects_queued_request_after_sender_exit(
         server_thread.join(timeout=5)
     assert not server_thread.is_alive()
     assert len(checked) == 1
-    assert checked[0][0] is False
+    assert checked[0][0] == "CALLER_EXITED"
     assert checked[0][1:] == (False, False), "pidfds for the exited sender must be readable"
 
 

@@ -403,12 +403,12 @@ def _pidfd_alive(descriptor: int) -> bool:
         return False
 
 
-def _peer_allowed(
+def _peer_authorization_denial(
     connected: tuple[int, int, int], connected_pidfd: int,
     sender: tuple[int, int, int] | None, sender_pidfd: int | None,
     config: SandboxConfig,
-) -> bool:
-    """Authorize the live process that both connected and sent this packet.
+) -> str | None:
+    """Return a fixed, non-sensitive reason when a sender fails authorization.
 
     SO_PEERCRED binds credentials to connect time. SCM_CREDENTIALS and
     SCM_PIDFD bind the sender of this individual SOCK_SEQPACKET record. The
@@ -416,18 +416,33 @@ def _peer_allowed(
     the comparison. The configured systemd cgroup is the worker trust domain.
     """
     if sender is None or sender_pidfd is None:
-        return False
+        return "IDENTITY_METADATA_MISSING"
     pid, uid, _gid = connected
-    if (pid <= 1 or uid != config.worker_uid or sender != connected
-            or not _pidfd_alive(connected_pidfd)
-            or not _pidfd_alive(sender_pidfd)):
-        return False
+    if pid <= 1 or uid != config.worker_uid:
+        return "CONNECTED_PEER_INVALID"
+    if sender != connected:
+        return "MESSAGE_SENDER_MISMATCH"
+    if not _pidfd_alive(connected_pidfd) or not _pidfd_alive(sender_pidfd):
+        return "CALLER_EXITED"
     try:
         if _cgroup_for(pid) != config.worker_cgroup:
-            return False
+            return "WORKER_CGROUP_MISMATCH"
     except (OSError, ValueError):
-        return False
-    return _pidfd_alive(connected_pidfd) and _pidfd_alive(sender_pidfd)
+        return "CALLER_CGROUP_UNAVAILABLE"
+    if not _pidfd_alive(connected_pidfd) or not _pidfd_alive(sender_pidfd):
+        return "CALLER_EXITED"
+    return None
+
+
+def _peer_allowed(
+    connected: tuple[int, int, int], connected_pidfd: int,
+    sender: tuple[int, int, int] | None, sender_pidfd: int | None,
+    config: SandboxConfig,
+) -> bool:
+    """Authorize the live process that both connected and sent this packet."""
+    return _peer_authorization_denial(
+        connected, connected_pidfd, sender, sender_pidfd, config,
+    ) is None
 
 
 def _peer_identity_startup_self_test() -> None:
@@ -920,9 +935,12 @@ def serve_connection(connection: socket.socket, config: SandboxConfig) -> None:
             raise _IdentityUnavailable("could not send identity challenge")
         packet = _read_packet(connection)
         descriptors = packet.owned_descriptors
-        if not _peer_allowed(
+        denial = _peer_authorization_denial(
             connected, connected_pidfd, packet.credentials, packet.pidfd, config,
-        ):
+        )
+        if denial is not None:
+            sys.stderr.write(f"SANDBOX_CALLER_DENIED_{denial}\n")
+            sys.stderr.flush()
             connection.send(_safe_response("SANDBOX_CALLER_DENIED"))
             return
         request, source_fd = _validate_request(packet.payload, packet.descriptors, config)

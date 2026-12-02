@@ -363,7 +363,9 @@ def test_installed_enforce_socket_activation_and_startup_self_test() -> None:
         )
         assert launched.returncode == 0, f"authorized worker request failed: {launched.stderr}"
         worker_response = json.loads(launched.stdout)
-        assert worker_response.get("ok") is True
+        assert worker_response.get("ok") is True, (
+            f"authorized worker request failed: {worker_response}\n{_startup_diagnostics()}"
+        )
         report = worker_response.get("report")
         assert isinstance(report, dict)
         artifact = output.read_bytes()
