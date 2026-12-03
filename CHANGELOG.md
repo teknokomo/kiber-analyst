@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0 — 2026-12-03
+
+- Project-scoped managed access, including grants and source visibility, and project-scoped ASR and Telegram controls.
+- Versioned TXT, Markdown, PDF and DOCX document intake, original-byte preservation, extraction revisions, human status events, document embeddings, and status-aware search with historical citations and Markdown locators. OCR is not supported.
+- Restricted document transfer and isolated parser service, with quota controls and sandbox authorization hardening.
+- Restricted Telegram control and transfer services; queue snapshots can include broker state.
+- Document import fingerprint alignment and migration checksums for project access, document revisions and Markdown extraction.
+
+### Русский
+
+- Управляемый доступ с разграничением по проектам, включая разрешения и видимость источников, а также управление ASR и Telegram в рамках проекта.
+- Версионированная загрузка документов TXT, Markdown, PDF и DOCX, сохранение исходных файлов и версий извлечения, назначение статуса человеком, эмбеддинги документов и поиск с учётом статуса, историческими цитатами и указателями Markdown. OCR не поддерживается.
+- Ограниченный сервис передачи документов и изолированный сервис разбора с контролем квот и усиленной проверкой доступа к песочнице.
+- Ограниченные сервисы управления и передачи Telegram; снимки очереди могут включать состояние брокера.
+- Согласование отпечатков заданий импорта документов и контрольные суммы миграций для доступа к проектам, версий документов и извлечения Markdown.
+
 ## 0.3.0 — 2026-11-27
 
 Project-scoped source control and the Telegram export pipeline as product

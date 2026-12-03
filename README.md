@@ -2,7 +2,7 @@
 
 Kiber-analyst is a Python toolkit for importing structured source archives into a PostgreSQL knowledge base. It normalizes discussions and messages, tracks provenance, creates embeddings, and supports hybrid full-text/vector search. A read-only MCP server, durable job worker, and restricted broker are included for controlled integrations.
 
-## Version 0.3.0 scope
+## Version 0.4.0 scope
 
 This release covers:
 
@@ -14,7 +14,7 @@ This release covers:
 - A configurable Telegram topic exporter and atomic publisher, including resumable media up to 4,000,000,000 bytes per file; Telegram CLI installation/session setup remains operator-managed.
 - Project-scoped managed source control through the restricted broker: project and source discovery, project creation, source registration, dry-run, ingest, embeddings, status, retry, cancel and search.
 
-Everything stays **read-only** against the providers: Kiber-analyst never creates, updates or deletes issues, comments, reviews, labels, or merges. Diff analysis, standalone document parsing (TXT, Markdown, PDF, DOCX, OCR), speech transcription of large media, webhooks, cross-provider deduplication, and UI are out of scope for 0.3.0.
+Discussion connectors stay **read-only** against their providers: Kiber-analyst does not create, update or delete issues, comments, reviews, labels, or merges. Document intake supports TXT, Markdown, PDF and DOCX; OCR, diff analysis, webhooks, cross-provider deduplication, and UI remain out of scope.
 
 ## Requirements
 
@@ -48,7 +48,7 @@ pip install -e '.[documents]'   # TXT, Markdown, PDF and DOCX extraction
 
 ## Version 0.4.0 document workflow
 
-The 0.4.0 development branch adds versioned document intake through a
+Version 0.4.0 includes versioned document intake through a
 restricted streaming transfer service. It keeps one logical document per
 source and project, preserves original bytes and extraction revisions, and
 supports status-aware search, historical citations and separate document
@@ -63,8 +63,8 @@ the safe examples in `config/document-transfer-*.example.json`; the complete
 two-account setup and exact upload/import/search commands are in
 [`docs/ops/document-transfer.md`](docs/ops/document-transfer.md). Supported
 formats are TXT, Markdown, PDF and DOCX. OCR and other formats are not
-implemented. The Python package version remains unchanged until a release is
-prepared.
+implemented. Apply the other applicable checksummed migrations, including
+`0009_project_access.sql` and `0011_markdown_extractions.sql`.
 
 ## Parse a synthetic export
 
