@@ -21,6 +21,10 @@ MAX_DOCUMENT_BYTES = 4_000_000_000
 MAX_SEGMENT_CHARS = 4_000
 MAX_READ_BYTES = 64 * 1024
 MAX_SETEXT_LOOKAHEAD_BYTES = 1024 * 1024
+MAX_MARKDOWN_LANGUAGE_CHARS = 64
+MAX_MARKDOWN_SECTION_DEPTH = 6
+# A Setext title starts with one bounded read line followed by bounded lookahead.
+MAX_MARKDOWN_SECTION_TITLE_CHARS = MAX_READ_BYTES + MAX_SETEXT_LOOKAHEAD_BYTES
 MAX_DOCX_ENTRIES = 10_000
 MAX_DOCX_EXPANDED_BYTES = 512 * 1024 * 1024
 MAX_DOCX_MEMBER_BYTES = 256 * 1024 * 1024
@@ -28,6 +32,11 @@ MAX_DOCX_COMPRESSION_RATIO = 200
 MAX_EXTRACTED_TEXT_BYTES = 512 * 1024 * 1024
 MAX_INCOMPLETE_SAMPLES = 100
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+MARKDOWN_LANGUAGE_RE = re.compile(
+    r"(?:[A-Za-z0-9][A-Za-z0-9._+#-]*"
+    r"|\{\.?[A-Za-z0-9][A-Za-z0-9._+#-]*\}"
+    r"|[A-Za-z0-9][A-Za-z0-9._+-]*/[A-Za-z0-9][A-Za-z0-9._+-]*)\Z"
+)
 
 MEDIA_TYPES = {
     ".txt": "text/plain",
@@ -262,6 +271,10 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
                     current_line_end = line_number + len(probe_raws)
                     heading_level = 1 if setext_match.group(1).startswith(b"=") else 2
                     heading_title = decoded.strip()
+                    if len(heading_title) > MAX_MARKDOWN_SECTION_TITLE_CHARS:
+                        raise DocumentExtractionError(
+                            "MARKDOWN_SECTION_TOO_LARGE", "Markdown section title exceeds its limit",
+                        )
                     heading_path = [
                         (level, title) for level, title in heading_path
                         if level < heading_level
@@ -297,6 +310,10 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
                 elif heading_re.match(line_value):
                     hashes = len(line_value.lstrip(" ").split(None, 1)[0])
                     title = line_value.lstrip(" ")[hashes:].strip().rstrip("#").strip()
+                    if len(title) > MAX_MARKDOWN_SECTION_TITLE_CHARS:
+                        raise DocumentExtractionError(
+                            "MARKDOWN_SECTION_TOO_LARGE", "Markdown section title exceeds its limit",
+                        )
                     heading_path = [(level, text) for level, text in heading_path if level < hashes]
                     heading_path.append((hashes, title))
                     kind = "markdown_heading"
@@ -346,6 +363,15 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
                 block_id = table_id
             else:
                 block_id = paragraph_id
+            code_language = None
+            if kind == "markdown_code":
+                fence_match = fence_re.match(line_value)
+                info = fence_match.group(2).strip() if fence_match else ""
+                language = info.split(maxsplit=1)[0] if info else None
+                if (language is not None
+                        and len(language) <= MAX_MARKDOWN_LANGUAGE_CHARS
+                        and MARKDOWN_LANGUAGE_RE.fullmatch(language)):
+                    code_language = language
             current_line = {
                 "kind": kind,
                 "block": block_id,
@@ -355,11 +381,7 @@ def _markdown_blocks(stream: BinaryIO) -> Iterator[_Block]:
                 "byte_start": decoded_byte_start,
                 "table_row": table_row,
                 "code_fence": line_code_fence,
-                "code_language": (
-                    fence_re.match(line_value).group(2).strip().split(maxsplit=1)[0]
-                    if kind == "markdown_code" and fence_re.match(line_value)
-                    and fence_re.match(line_value).group(2).strip() else None
-                ),
+                "code_language": code_language,
             }
             line_start = False
         if final and not decoded:

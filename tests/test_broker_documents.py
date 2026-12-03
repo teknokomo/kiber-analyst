@@ -2,11 +2,17 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 
 from kiber_analyst import broker
+from kiber_analyst.document_extract import (
+    MAX_MARKDOWN_SECTION_DEPTH,
+    MAX_MARKDOWN_SECTION_TITLE_CHARS,
+    _markdown_blocks,
+)
 
 MARKDOWN_LOCATOR = {
     "kind": "markdown_paragraph", "block": 3,
@@ -330,6 +336,91 @@ def test_document_search_rejects_unsafe_markdown_locator_fields(document_broker,
 def test_markdown_locator_accepts_supported_byte_offset_boundary():
     locator = {**MARKDOWN_LOCATOR, "byte_end": 4_000_000_000}
     assert broker._safe_document_locator(locator) == locator
+
+
+@pytest.mark.parametrize("section_path", [
+    ["A" * (MAX_MARKDOWN_SECTION_TITLE_CHARS + 1)],
+    ["heading"] * (MAX_MARKDOWN_SECTION_DEPTH + 1),
+])
+def test_markdown_locator_rejects_section_path_beyond_parser_contract(section_path):
+    locator = {**MARKDOWN_LOCATOR, "section_path": section_path}
+    with pytest.raises(broker.Refused, match="SEARCH_RESULT_INVALID"):
+        broker._safe_document_locator(locator)
+
+
+def _search_source_with_locator(document_broker, locator, text):
+    app, _upload, _jobs, _submitted = document_broker
+    app.handle("client", "source-add", "document:guide", "project-a")
+    document_id = "00000000-0000-0000-0000-000000000902"
+    result_item = {
+        "source_id": "document:guide",
+        "document_id": document_id,
+        "document_version_id": "00000000-0000-0000-0000-000000000903",
+        "document_extraction_id": "00000000-0000-0000-0000-000000000904",
+        "document_version": 1,
+        "document_extraction_version": 1,
+        "document_status": "undetermined",
+        "locator": locator,
+        "text": text,
+        "score": 0.5,
+    }
+
+    def api(action: str, **_kwargs):
+        if action == "document-source-overview":
+            return {"document_id": document_id, "versions": [{"version": 1}]}
+        if action == "status":
+            return {"state": "done"}
+        if action == "result":
+            return {"mode": "fts", "degraded": True, "results": [result_item]}
+        raise AssertionError(action)
+
+    app.worker_api = api
+    return app.handle("client", "search-source", "document:guide", "project-a", "fragment")
+
+
+@pytest.mark.parametrize("language", ["{python}", "{.python}", "text/x-python"])
+def test_markdown_parser_code_locators_pass_through_broker_search(document_broker, language):
+    markdown = (
+        "# Проверка Омисы\n\nРусский текст в Markdown.\n\n"
+        f"```{language}\nprint('синтетическая проверка')\n```\n"
+    )
+    blocks = list(_markdown_blocks(BytesIO(markdown.encode("utf-8"))))
+    code_block = next(block for block in blocks if block.locator["kind"] == "markdown_code"
+                      and "language" in block.locator)
+    assert code_block.locator["language"] == language
+    assert code_block.locator["section_path"] == ["Проверка Омисы"]
+
+    response = _search_source_with_locator(document_broker, code_block.locator, code_block.text)
+
+    assert response["results"][0]["locator"] == code_block.locator
+
+
+def test_markdown_parser_omits_unsupported_code_label_from_locator(document_broker):
+    markdown = "# Тест\n\n```../../etc/passwd\nсинтетический текст\n```\n"
+    blocks = list(_markdown_blocks(BytesIO(markdown.encode("utf-8"))))
+    opening_fence = next(
+        block for block in blocks
+        if block.locator["kind"] == "markdown_code" and block.text.startswith("```")
+    )
+    assert "language" not in opening_fence.locator
+
+    response = _search_source_with_locator(document_broker, opening_fence.locator, opening_fence.text)
+
+    assert response["results"][0]["locator"] == opening_fence.locator
+
+
+def test_long_multiline_setext_locator_passes_through_broker_search(document_broker):
+    first = "A" * 35_000
+    second = "B" * 35_000
+    markdown = f"{first}\n{second}\n=====\n\nТекст после длинного раздела.\n"
+    blocks = list(_markdown_blocks(BytesIO(markdown.encode("utf-8"))))
+    passage = next(block for block in blocks if block.text.strip() == "Текст после длинного раздела.")
+    assert len(passage.locator["section_path"][0]) > 65_536
+    assert len(passage.locator["section_path"][0]) <= MAX_MARKDOWN_SECTION_TITLE_CHARS
+
+    response = _search_source_with_locator(document_broker, passage.locator, passage.text)
+
+    assert response["results"][0]["locator"] == passage.locator
 
 
 def test_document_search_retry_preserves_filters_and_rechecks_registration(document_broker):

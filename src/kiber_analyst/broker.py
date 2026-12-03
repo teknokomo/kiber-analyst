@@ -25,7 +25,13 @@ from typing import BinaryIO, Iterator
 from kiber_analyst import __version__ as KIBER_ANALYST_VERSION
 from kiber_analyst.config_paths import config_path, data_path, runtime_path
 from kiber_analyst.connectors.source_ids import parse_source_id
-from kiber_analyst.document_extract import MAX_DOCUMENT_BYTES
+from kiber_analyst.document_extract import (
+    MARKDOWN_LANGUAGE_RE,
+    MAX_DOCUMENT_BYTES,
+    MAX_MARKDOWN_LANGUAGE_CHARS,
+    MAX_MARKDOWN_SECTION_DEPTH,
+    MAX_MARKDOWN_SECTION_TITLE_CHARS,
+)
 from kiber_analyst.embedding_contract import (
     LEGACY_ASR_EMBED_MODEL_KEY,
     MODEL_KEY,
@@ -528,8 +534,9 @@ def _safe_document_locator(value):
                 raise Refused('SEARCH_RESULT_INVALID')
             safe[key] = item
         elif key == 'section_path':
-            if (not isinstance(item, list) or len(item) > 6
-                    or any(not isinstance(part, str) or len(part) > 65_536
+            if (not isinstance(item, list) or len(item) > MAX_MARKDOWN_SECTION_DEPTH
+                    or any(not isinstance(part, str)
+                           or len(part) > MAX_MARKDOWN_SECTION_TITLE_CHARS
                            or '\x00' in part for part in item)):
                 raise Refused('SEARCH_RESULT_INVALID')
             safe[key] = list(item)
@@ -538,8 +545,8 @@ def _safe_document_locator(value):
                 raise Refused('SEARCH_RESULT_INVALID')
             safe[key] = item
         elif key == 'language':
-            if (not isinstance(item, str) or len(item) > 64
-                    or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+#-]*', item) is None):
+            if (not isinstance(item, str) or len(item) > MAX_MARKDOWN_LANGUAGE_CHARS
+                    or MARKDOWN_LANGUAGE_RE.fullmatch(item) is None):
                 raise Refused('SEARCH_RESULT_INVALID')
             safe[key] = item
         else:
