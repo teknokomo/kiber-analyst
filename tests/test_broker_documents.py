@@ -423,6 +423,17 @@ def test_long_multiline_setext_locator_passes_through_broker_search(document_bro
     assert response["results"][0]["locator"] == passage.locator
 
 
+def test_markdown_final_line_without_newline_keeps_section_path(document_broker):
+    markdown = "# Раздел Омисы\nТекст без завершающего перевода строки"
+    blocks = list(_markdown_blocks(BytesIO(markdown.encode("utf-8"))))
+    passage = next(block for block in blocks if block.text.startswith("Текст без"))
+    assert passage.locator["section_path"] == ["Раздел Омисы"]
+
+    response = _search_source_with_locator(document_broker, passage.locator, passage.text)
+
+    assert response["results"][0]["locator"] == passage.locator
+
+
 def test_document_search_retry_preserves_filters_and_rechecks_registration(document_broker):
     app, _upload, _jobs, submitted = document_broker
     app.handle("client", "source-add", "document:guide", "project-a")
