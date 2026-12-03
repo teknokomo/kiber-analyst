@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import threading
 import uuid
@@ -1050,6 +1051,7 @@ class JobStore:
 
     def result(self, job_id: str) -> dict[str, Any]:
         record = self.get(job_id)
+        job_id = record.id
         if record.state not in {"done","failed","timed_out","cancelled"} or not record.result_path:
             if record.state in {"timed_out", "cancelled"} and not record.result_path:
                 return {
@@ -1059,10 +1061,49 @@ class JobStore:
                 }
             raise JobsError("Job result is not available")
         path = Path(record.result_path)
-        if path.parent != (self.jobs_dir / job_id) or path.name != "result.json":
+        expected = self.jobs_dir / job_id / "result.json"
+        if (
+            not path.is_absolute()
+            or ".." in path.parts
+            or path.name != "result.json"
+            or path.parent.name != job_id
+            or path.parent.parent.name != self.jobs_dir.name
+        ):
             raise JobsError("Stored result path is invalid")
+        if path != expected:
+            try:
+                same_result = os.path.samefile(path, expected)
+            except OSError:
+                same_result = False
+            if not same_result:
+                raise JobsError("Stored result path is invalid")
+
+        # Resolve results only under the configured jobs directory. Legacy
+        # rows may name the same bind-mounted file through a different root,
+        # so the persisted absolute path is checked for identity but never
+        # used as the path we open.
         try:
-            payload = path.read_bytes()
+            directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            jobs_fd = os.open(self.jobs_dir, directory_flags)
+            try:
+                job_dir_fd = os.open(job_id, directory_flags, dir_fd=jobs_fd)
+                try:
+                    result_fd = os.open(
+                        "result.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=job_dir_fd,
+                    )
+                    try:
+                        if not stat.S_ISREG(os.fstat(result_fd).st_mode):
+                            raise JobsError("Stored result is unavailable")
+                        with os.fdopen(result_fd, "rb") as stream:
+                            result_fd = -1
+                            payload = stream.read()
+                    finally:
+                        if result_fd >= 0:
+                            os.close(result_fd)
+                finally:
+                    os.close(job_dir_fd)
+            finally:
+                os.close(jobs_fd)
         except OSError:
             raise JobsError("Stored result is unavailable") from None
         if hashlib.sha256(payload).hexdigest() != record.result_sha256:
