@@ -165,6 +165,7 @@ jobs:
         run: |
           sudo groupadd --system kiber-broker-client
           sudo groupadd --system kiber-broker-transfer
+          sudo groupadd --system kiber-broker-telegram-transfer
           sudo groupadd --system kiber-export
           sudo useradd --system --gid kiber-broker-client --no-create-home \
             --home-dir /nonexistent --shell /usr/sbin/nologin kiber-broker-client
@@ -179,6 +180,7 @@ jobs:
             KIBER_BROKER_TEST_TRANSFER_USER=kiber-broker-transfer \
             KIBER_BROKER_TEST_CLIENT_GROUP=kiber-broker-client \
             KIBER_BROKER_TEST_TRANSFER_GROUP=kiber-broker-transfer \
+            KIBER_BROKER_TEST_TELEGRAM_GROUP=kiber-broker-telegram-transfer \
             "$python_path" -m pytest -v \
               tests/test_broker_peer_identity.py \
               tests/test_document_transfer_deploy.py
