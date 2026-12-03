@@ -1070,6 +1070,8 @@ class JobStore:
         ):
             raise JobsError("Stored result path is invalid")
         if path != expected:
+            if not path.is_absolute():
+                raise JobsError("Stored result path is invalid")
             try:
                 same_result = os.path.samefile(path, expected)
             except OSError:

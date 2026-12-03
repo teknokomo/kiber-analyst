@@ -213,6 +213,48 @@ def test_result_accepts_relative_queue_root(tmp_path: Path, monkeypatch) -> None
     assert store.result(job.id) == expected
 
 
+def test_result_rejects_relative_alias_even_when_it_resolves_to_the_same_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    store = JobStore(Path("queue"), require_mount=False)
+    store.initialize()
+    job, _ = create_job(store)
+    store.complete(job.id, {"status": "done"})
+
+    alias_root = Path("legacy-queue")
+    alias_root.symlink_to(Path("queue"), target_is_directory=True)
+    alias_result = alias_root / "jobs" / job.id / "result.json"
+    canonical_result = Path("queue/jobs") / job.id / "result.json"
+    assert alias_result.samefile(canonical_result)
+    with store.transaction() as db:
+        db.execute(
+            "UPDATE jobs SET result_path=? WHERE id=?",
+            (str(alias_result), job.id),
+        )
+
+    with pytest.raises(JobsError, match="Stored result path is invalid"):
+        store.result(job.id)
+
+
+@pytest.mark.parametrize("missing", ["job-directory", "result-file"])
+def test_result_reports_missing_artifact_without_descriptor_error(
+    tmp_path: Path, missing: str
+) -> None:
+    store = make_store(tmp_path)
+    job, _ = create_job(store)
+    store.complete(job.id, {"status": "done"})
+    result_path = Path(store.get(job.id).result_path or "")
+    if missing == "job-directory":
+        result_path.unlink()
+        result_path.parent.rmdir()
+    else:
+        result_path.unlink()
+
+    with pytest.raises(JobsError, match="Stored result is unavailable"):
+        store.result(job.id)
+
+
 def test_result_alias_does_not_allow_an_unrelated_file_or_path_traversal(
     tmp_path: Path,
 ) -> None:
