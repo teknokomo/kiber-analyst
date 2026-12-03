@@ -29,6 +29,7 @@ from kiber_analyst.embedding_contract import DIMENSIONS, MODEL, MODEL_KEY
 from kiber_analyst.jobapi import (
     MAX_REQUEST_BYTES,
     MAX_RESPONSE_BYTES,
+    document_upload_fingerprint,
     parse_job_command,
 )
 from kiber_analyst.jobqueue import (
@@ -1202,7 +1203,9 @@ class JobWorker:
             if upload.get(name) != params.get(name):
                 raise DocumentImportError("SOURCE_CHANGED", "Staged document metadata changed")
 
-        item = self.store.ensure_item(job.id, "document-upload", params["sha256"])
+        item = self.store.ensure_item(
+            job.id, "document-upload", document_upload_fingerprint(params)
+        )
         self.store.update_item(item["id"], "running", checkpoint={
             "upload_id": upload_id,
             "source_id": params["source_id"],

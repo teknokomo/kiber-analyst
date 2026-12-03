@@ -57,6 +57,11 @@ def _safe_input_path(value: str, *, directory: bool = True) -> Path:
     return path
 
 
+def document_upload_fingerprint(params: dict[str, Any]) -> str:
+    """Fingerprint the canonical parameters persisted for a staged upload job."""
+    return hashlib.sha256(canonical_json(params).encode()).hexdigest()
+
+
 def parse_job_command(argv: Sequence[str]) -> tuple[str, dict[str, Any], list[dict[str, Any]]]:
     """Validate supported worker operations; never evaluate a command string."""
     tokens = list(argv)
@@ -100,7 +105,7 @@ def parse_job_command(argv: Sequence[str]) -> tuple[str, dict[str, Any], list[di
             "sha256": upload["sha256"],
             "dry_run": bool(args.dry_run),
         }
-        fingerprint = hashlib.sha256(canonical_json(params).encode()).hexdigest()
+        fingerprint = document_upload_fingerprint(params)
         return "document_import", params, [
             {"key": "document-upload", "fingerprint": fingerprint},
         ]
