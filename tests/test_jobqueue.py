@@ -198,6 +198,21 @@ def test_result_accepts_a_same_file_from_a_legacy_data_root_alias(tmp_path: Path
     assert store.result(job.id) == expected
 
 
+def test_result_accepts_relative_queue_root(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    store = JobStore(Path("queue"), require_mount=False)
+    store.initialize()
+    job, _ = create_job(store)
+    expected = {"status": "done", "counts": {"items": 1}}
+
+    store.complete(job.id, expected)
+
+    persisted_path = Path(store.get(job.id).result_path or "")
+    assert not persisted_path.is_absolute()
+    assert persisted_path == Path("queue/jobs") / job.id / "result.json"
+    assert store.result(job.id) == expected
+
+
 def test_result_alias_does_not_allow_an_unrelated_file_or_path_traversal(
     tmp_path: Path,
 ) -> None:

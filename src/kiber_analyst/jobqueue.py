@@ -1063,8 +1063,7 @@ class JobStore:
         path = Path(record.result_path)
         expected = self.jobs_dir / job_id / "result.json"
         if (
-            not path.is_absolute()
-            or ".." in path.parts
+            ".." in path.parts
             or path.name != "result.json"
             or path.parent.name != job_id
             or path.parent.parent.name != self.jobs_dir.name
