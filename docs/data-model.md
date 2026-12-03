@@ -6,7 +6,7 @@ The `0002` migration adds Telegram ingestion objects. The `0003` migration adds 
 
 Embeddings are associated with their owner table and source record. Repeated loads and embedding requests use stable keys so already stored rows are not duplicated.
 
-## Versioned documents (0.4.0 development)
+## Versioned documents (0.4.0)
 
 Migration `0010_document_revisions` adds `document_versions` for immutable
 original bytes, `document_extractions` for parser-specific results,
