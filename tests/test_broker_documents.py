@@ -8,6 +8,18 @@ import pytest
 
 from kiber_analyst import broker
 
+MARKDOWN_LOCATOR = {
+    "kind": "markdown_paragraph", "block": 3,
+    "byte_start": 31, "byte_end": 198,
+    "start": 0, "end": 101,
+    "line_start": 3, "line_end": 3,
+    "section_path": ["Проверка Омисы"],
+}
+MARKDOWN_TABLE_LOCATOR = {**MARKDOWN_LOCATOR, "kind": "markdown_table", "row": 1}
+MARKDOWN_CODE_LOCATOR = {
+    **MARKDOWN_LOCATOR, "kind": "markdown_code", "fence": "`", "language": "python",
+}
+
 
 @pytest.fixture
 def document_broker(tmp_path: Path):
@@ -223,8 +235,7 @@ def test_document_source_search_passes_filters_and_safe_provenance(document_brok
         "document_extraction_id": "00000000-0000-0000-0000-000000000904",
         "document_version": 2, "document_extraction_version": 3,
         "document_status": "proposal",
-        "locator": {"kind": "text", "start": 4, "end": 19,
-                    "line_start": 2, "line_end": 2},
+        "locator": dict(MARKDOWN_LOCATOR),
         "posted_at": None, "score": 0.5, "text": "Synthetic passage",
         "file_path": "/private/document.txt",
     }
@@ -279,6 +290,46 @@ def test_document_source_search_rejects_other_document_id_before_dispatch(docume
             "--document-id", "00000000-0000-0000-0000-000000000999",
         )
     assert submitted == []
+
+
+@pytest.mark.parametrize("changes", [
+    {"file_path": "/private/document.md"},
+    {"section_path": "Проверка Омисы"},
+    {"byte_end": 4_000_000_001},
+    {"fence": []},
+    {"end": -1},
+])
+def test_document_search_rejects_unsafe_markdown_locator_fields(document_broker, changes):
+    app, _upload, _jobs, _submitted = document_broker
+    app.handle("client", "source-add", "document:guide", "project-a")
+    document_id = "00000000-0000-0000-0000-000000000902"
+    locator = dict(MARKDOWN_LOCATOR)
+    locator.update(changes)
+
+    def api(action: str, **_kwargs):
+        if action == "document-source-overview":
+            return {"document_id": document_id, "versions": [{"version": 1}]}
+        if action == "status":
+            return {"state": "done"}
+        if action == "result":
+            return {"mode": "fts", "degraded": True, "results": [{
+                "source_id": "document:guide", "document_id": document_id,
+                "document_version_id": "00000000-0000-0000-0000-000000000903",
+                "document_extraction_id": "00000000-0000-0000-0000-000000000904",
+                "document_version": 1, "document_extraction_version": 1,
+                "document_status": "undetermined", "locator": locator,
+                "text": "Synthetic passage", "score": 0.5,
+            }]}
+        raise AssertionError(action)
+
+    app.worker_api = api
+    with pytest.raises(broker.Refused, match="SEARCH_RESULT_INVALID"):
+        app.handle("client", "search-source", "document:guide", "project-a", "query")
+
+
+def test_markdown_locator_accepts_supported_byte_offset_boundary():
+    locator = {**MARKDOWN_LOCATOR, "byte_end": 4_000_000_000}
+    assert broker._safe_document_locator(locator) == locator
 
 
 def test_document_search_retry_preserves_filters_and_rechecks_registration(document_broker):
@@ -350,8 +401,7 @@ def test_project_search_passes_document_filters_and_returns_locator(document_bro
         "document_extraction_id": "00000000-0000-0000-0000-000000000904",
         "document_version": 2, "document_extraction_version": 1,
         "document_status": "approved",
-        "locator": {"kind": "pdf_page", "page": 4, "start": 0, "end": 17,
-                    "extraction": "text_layer"},
+        "locator": dict(MARKDOWN_TABLE_LOCATOR),
         "text": "A project passage", "score": 0.6,
     }
     app.worker_api = lambda action, **_kwargs: (
@@ -388,8 +438,7 @@ def test_delayed_document_search_result_rechecks_project_and_source_access(
         "document_extraction_id": "00000000-0000-0000-0000-000000000904",
         "document_version": 1, "document_extraction_version": 1,
         "document_status": "undetermined",
-        "locator": {"kind": "text", "start": 0, "end": 10,
-                    "line_start": 1, "line_end": 1},
+        "locator": dict(MARKDOWN_CODE_LOCATOR),
         "text": "Current passage", "score": 0.5,
     }
     states = {}

@@ -25,6 +25,7 @@ from typing import BinaryIO, Iterator
 from kiber_analyst import __version__ as KIBER_ANALYST_VERSION
 from kiber_analyst.config_paths import config_path, data_path, runtime_path
 from kiber_analyst.connectors.source_ids import parse_source_id
+from kiber_analyst.document_extract import MAX_DOCUMENT_BYTES
 from kiber_analyst.embedding_contract import (
     LEGACY_ASR_EMBED_MODEL_KEY,
     MODEL_KEY,
@@ -502,9 +503,14 @@ def _document_search_argv(filters):
 
 
 def _safe_document_locator(value):
+    integer_fields = {
+        'start', 'end', 'line_start', 'line_end', 'page', 'table', 'row',
+        'column', 'paragraph', 'block', 'byte_start', 'byte_end',
+    }
     allowed = {
         'kind', 'start', 'end', 'line_start', 'line_end', 'page', 'extraction',
-        'table', 'row', 'column', 'paragraph',
+        'table', 'row', 'column', 'paragraph', 'block', 'byte_start', 'byte_end',
+        'section_path', 'fence', 'language',
     }
     if not isinstance(value, dict) or not value or set(value) - allowed:
         raise Refused('SEARCH_RESULT_INVALID')
@@ -516,10 +522,53 @@ def _safe_document_locator(value):
                     or re.fullmatch(r'[a-z][a-z0-9_]*', item) is None):
                 raise Refused('SEARCH_RESULT_INVALID')
             safe[key] = item
-        elif type(item) is int and 0 <= item <= 2_147_483_647:
+        elif key in integer_fields:
+            maximum = MAX_DOCUMENT_BYTES if key in {'byte_start', 'byte_end'} else 2_147_483_647
+            if type(item) is not int or not 0 <= item <= maximum:
+                raise Refused('SEARCH_RESULT_INVALID')
+            safe[key] = item
+        elif key == 'section_path':
+            if (not isinstance(item, list) or len(item) > 6
+                    or any(not isinstance(part, str) or len(part) > 65_536
+                           or '\x00' in part for part in item)):
+                raise Refused('SEARCH_RESULT_INVALID')
+            safe[key] = list(item)
+        elif key == 'fence':
+            if not isinstance(item, str) or item not in {'`', '~'}:
+                raise Refused('SEARCH_RESULT_INVALID')
+            safe[key] = item
+        elif key == 'language':
+            if (not isinstance(item, str) or len(item) > 64
+                    or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._+#-]*', item) is None):
+                raise Refused('SEARCH_RESULT_INVALID')
             safe[key] = item
         else:
             raise Refused('SEARCH_RESULT_INVALID')
+
+    if (('start' in safe and 'end' in safe and safe['end'] < safe['start'])
+            or ('line_start' in safe and 'line_end' in safe
+                and safe['line_end'] < safe['line_start'])
+            or ('byte_start' in safe and 'byte_end' in safe
+                and safe['byte_end'] < safe['byte_start'])):
+        raise Refused('SEARCH_RESULT_INVALID')
+
+    kind = safe.get('kind')
+    if isinstance(kind, str) and kind.startswith('markdown_'):
+        required = {
+            'kind', 'block', 'byte_start', 'byte_end', 'start', 'end',
+            'line_start', 'line_end', 'section_path',
+        }
+        markdown_kinds = {
+            'markdown_heading', 'markdown_blank', 'markdown_code',
+            'markdown_list', 'markdown_table', 'markdown_paragraph',
+        }
+        if (kind not in markdown_kinds or not required.issubset(safe)
+                or ('row' in safe) != (kind == 'markdown_table')
+                or ('fence' in safe) != (kind == 'markdown_code')
+                or ('language' in safe and kind != 'markdown_code')):
+            raise Refused('SEARCH_RESULT_INVALID')
+    elif {'block', 'byte_start', 'byte_end', 'section_path', 'fence', 'language'} & safe.keys():
+        raise Refused('SEARCH_RESULT_INVALID')
     return safe
 
 
