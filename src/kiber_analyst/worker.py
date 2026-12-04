@@ -1375,6 +1375,10 @@ class JobWorker:
                     "code": document_error_code,
                     "type": type(exc).__name__,
                 }
+                from kiber_analyst.document_import import DocumentImportError
+
+                if isinstance(exc, DocumentImportError) and exc.diagnostic is not None:
+                    error_detail["diagnostic"] = exc.diagnostic
             connector_code = getattr(exc, "code", None)
             if job.operation == "external_ingest" and isinstance(
                 connector_code, str

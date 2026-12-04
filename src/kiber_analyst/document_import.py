@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
 import stat
+import sys
 import uuid
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -42,14 +44,40 @@ PARAMETERS = {"max_segment_chars": 4_000, "pdf_mode": "plain", "format_contract"
 PARAMETERS_SHA256 = hashlib.sha256(
     json.dumps(PARAMETERS, sort_keys=True, separators=(",", ":")).encode("utf-8")
 ).hexdigest()
+STORAGE_WRITE_STAGES = frozenset({
+    "target_directory", "temporary_directory", "source_open", "source_stat",
+    "temporary_open", "source_read",
+    "temporary_write", "temporary_fsync", "source_verify", "target_close",
+    "source_close", "publish_link", "temporary_unlink", "directory_open",
+    "directory_fsync", "cleanup_unlink",
+})
+
+
+def _storage_write_error(stage: str, exc: OSError) -> DocumentImportError:
+    error_code = errno.errorcode.get(exc.errno, "UNKNOWN") if type(exc.errno) is int else "UNKNOWN"
+    return DocumentImportError(
+        "STORAGE_WRITE_FAILED",
+        "Immutable document could not be stored",
+        diagnostic={"stage": stage, "errno": error_code},
+    )
 
 
 class DocumentImportError(ValueError):
     """Safe, stable document import error."""
 
-    def __init__(self, code: str, message: str):
+    def __init__(self, code: str, message: str, *, diagnostic: dict[str, str] | None = None):
         super().__init__(message)
         self.code = code
+        self.diagnostic = None
+        if isinstance(diagnostic, dict):
+            stage = diagnostic.get("stage")
+            error_code = diagnostic.get("errno")
+            if (
+                stage in STORAGE_WRITE_STAGES
+                and isinstance(error_code, str)
+                and re.fullmatch(r"[A-Z][A-Z0-9_]{0,31}", error_code)
+            ):
+                self.diagnostic = {"stage": stage, "errno": error_code}
 
 
 class _DryRunRollback(Exception):
@@ -66,7 +94,9 @@ def _source_external_id(source_id: str) -> str:
     return value
 
 
-def _ensure_private_directory(path: Path, *, root: Path) -> None:
+def _ensure_private_directory(
+    path: Path, *, root: Path, diagnostic_stage: str,
+) -> None:
     """Create a private directory chain without following symlinks."""
     try:
         anchor = root.resolve(strict=True)
@@ -91,7 +121,7 @@ def _ensure_private_directory(path: Path, *, root: Path) -> None:
                     "UNSAFE_STORAGE_DIRECTORY", "Document storage permissions are unsafe"
                 )
     except OSError as exc:
-        raise DocumentImportError("STORAGE_UNAVAILABLE", "Document storage is unavailable") from exc
+        raise _storage_write_error(diagnostic_stage, exc) from None
     except ValueError as exc:
         raise DocumentImportError("UNSAFE_STORAGE_DIRECTORY", "Document storage path is unsafe") from exc
 
@@ -193,23 +223,28 @@ def _copy_immutable(
     temporary_path: Path | None = None,
 ) -> bool:
     """Create a create-only object from one verified file snapshot."""
-    _ensure_private_directory(target.parent, root=root)
     source_fd = -1
     target_fd = -1
     temporary = temporary_path or target.with_name(f".{target.name}.{uuid.uuid4().hex}.partial")
     created = False
     digest = hashlib.sha256()
     size = 0
+    stage = "target_directory"
     try:
-        _ensure_private_directory(temporary.parent, root=root)
+        _ensure_private_directory(target.parent, root=root, diagnostic_stage=stage)
+        stage = "temporary_directory"
+        _ensure_private_directory(temporary.parent, root=root, diagnostic_stage=stage)
+        stage = "source_open"
         source_fd = os.open(
             source,
             os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             | getattr(os, "O_NONBLOCK", 0),
         )
+        stage = "source_stat"
         source_before = os.fstat(source_fd)
         if not stat.S_ISREG(source_before.st_mode) or source_before.st_nlink != 1:
             raise DocumentImportError("UNSAFE_UPLOAD_PATH", "Upload must be a regular file")
+        stage = "temporary_open"
         target_fd = os.open(
             temporary,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -217,6 +252,7 @@ def _copy_immutable(
             0o600,
         )
         while True:
+            stage = "source_read"
             chunk = os.read(source_fd, 1024 * 1024)
             if not chunk:
                 break
@@ -224,9 +260,12 @@ def _copy_immutable(
             digest.update(chunk)
             view = memoryview(chunk)
             while view:
+                stage = "temporary_write"
                 written = os.write(target_fd, view)
                 view = view[written:]
+        stage = "temporary_fsync"
         os.fsync(target_fd)
+        stage = "source_verify"
         source_after = os.fstat(source_fd)
         if (
             (source_before.st_dev, source_before.st_ino, source_before.st_size)
@@ -238,6 +277,7 @@ def _copy_immutable(
         ):
             raise DocumentImportError("SOURCE_CHANGED", "Uploaded document changed before storage")
         descriptor, target_fd = target_fd, -1
+        stage = "target_close"
         os.close(descriptor)
         existing = False
         try:
@@ -246,18 +286,22 @@ def _copy_immutable(
             # cross-process lock used by those scans.
             with publication_guard(root):
                 try:
+                    stage = "publish_link"
                     os.link(temporary, target, follow_symlinks=False)
                     created = True
                 except FileExistsError:
                     existing = True
+                stage = "temporary_unlink"
                 temporary.unlink()
                 for directory in {temporary.parent, target.parent}:
+                    stage = "directory_open"
                     parent_fd = os.open(
                         directory,
                         os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
                         | getattr(os, "O_NOFOLLOW", 0),
                     )
                     try:
+                        stage = "directory_fsync"
                         os.fsync(parent_fd)
                     finally:
                         os.close(parent_fd)
@@ -273,16 +317,32 @@ def _copy_immutable(
     except DocumentImportError:
         raise
     except OSError as exc:
-        raise DocumentImportError("STORAGE_WRITE_FAILED", "Immutable document could not be stored") from exc
+        raise _storage_write_error(stage, exc) from None
     finally:
+        cleanup_failure: tuple[str, OSError] | None = None
         if target_fd >= 0:
-            os.close(target_fd)
+            descriptor, target_fd = target_fd, -1
+            try:
+                os.close(descriptor)
+            except OSError as exc:
+                cleanup_failure = ("target_close", exc)
         if source_fd >= 0:
-            os.close(source_fd)
+            descriptor, source_fd = source_fd, -1
+            try:
+                os.close(descriptor)
+            except OSError as exc:
+                if cleanup_failure is None:
+                    cleanup_failure = ("source_close", exc)
         try:
             temporary.unlink()
         except FileNotFoundError:
             pass
+        except OSError as exc:
+            if cleanup_failure is None:
+                cleanup_failure = ("cleanup_unlink", exc)
+        if cleanup_failure is not None and sys.exception() is None:
+            cleanup_stage, cleanup_error = cleanup_failure
+            raise _storage_write_error(cleanup_stage, cleanup_error) from None
 
 
 def _object_path(root: Path, storage_key: str) -> Path:
@@ -495,7 +555,9 @@ def ingest_document(
             raise DocumentImportError(
                 exc.code, "Document storage quota is unavailable or exhausted"
             ) from exc
-        _ensure_private_directory(work_dir, root=root)
+        _ensure_private_directory(
+            work_dir, root=root, diagnostic_stage="temporary_directory",
+        )
         extraction = extract_document(
             safe_upload,
             extraction_path,
