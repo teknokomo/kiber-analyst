@@ -230,6 +230,40 @@ def test_document_import_partial_result_is_visible_through_restricted_status(doc
     assert "/" not in repr(report)
 
 
+def test_document_storage_diagnostic_is_allowlisted_in_restricted_status(document_broker):
+    app, upload, jobs, _submitted = document_broker
+    request = app.handle("client", "document-import-dry-run", upload["upload_id"])
+    jobs[request["job_id"]] = {
+        "state": "failed",
+        "progress": {},
+        "status": "failed",
+        "error": {
+            "category": "document_import_error",
+            "code": "STORAGE_WRITE_FAILED",
+            "diagnostic": {
+                "stage": "temporary_fsync",
+                "errno": "ENOSPC",
+                "path": "/private/document.md",
+                "message": "private title and bytes",
+            },
+        },
+    }
+
+    report = app.safe_job_status("client", request["request_id"])
+
+    assert report["error_code"] == "STORAGE_WRITE_FAILED"
+    assert report["error_diagnostic"] == {
+        "stage": "temporary_fsync",
+        "errno": "ENOSPC",
+    }
+    assert "/private" not in repr(report)
+    assert "private title" not in repr(report)
+
+    jobs[request["job_id"]]["error"]["diagnostic"]["stage"] = "unsafe/path"
+    unsafe = app.safe_job_status("client", request["request_id"])
+    assert "error_diagnostic" not in unsafe
+
+
 def test_document_source_search_passes_filters_and_safe_provenance(document_broker):
     app, _upload, _jobs, submitted = document_broker
     app.handle("client", "source-add", "document:guide", "project-a")

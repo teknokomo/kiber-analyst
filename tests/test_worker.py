@@ -1050,3 +1050,40 @@ def test_document_partial_extraction_is_not_completed_as_done(tmp_path: Path, mo
     assert result["status"] == "partial"
     assert result["error"]["code"] == "DOCUMENT_EXTRACTION_PARTIAL"
     assert result["incomplete"] == [{"reason": "no_text_layer", "page": 2}]
+
+
+def test_document_storage_failure_keeps_only_allowlisted_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kiber_analyst.document_import import DocumentImportError
+
+    store = JobStore(tmp_path / "queue", require_mount=False)
+    store.initialize()
+    job, _created = store.create_job(
+        operation="document_import",
+        command={"params": {"project": "project-a", "source_id": "document:scan"}},
+        fingerprint="b" * 64,
+        idempotency_key="document-storage-diagnostic",
+    )
+    worker = JobWorker(store=store, pools={})
+
+    def fail(_job):
+        raise DocumentImportError(
+            "STORAGE_WRITE_FAILED",
+            "Immutable document could not be stored",
+            diagnostic={"stage": "temporary_fsync", "errno": "ENOSPC"},
+        )
+
+    monkeypatch.setattr(worker, "_run_document_import", fail)
+    claimed = store.claim()
+    assert claimed is not None and claimed.id == job.id
+    worker.process(claimed)
+
+    result = store.result(job.id)
+    assert result["error"] == {
+        "category": "document_import_error",
+        "code": "STORAGE_WRITE_FAILED",
+        "type": "DocumentImportError",
+        "diagnostic": {"stage": "temporary_fsync", "errno": "ENOSPC"},
+    }
+    assert "/" not in repr(result["error"])

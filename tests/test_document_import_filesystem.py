@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import errno
 import hashlib
+import os
 
 import pytest
 
@@ -85,3 +87,70 @@ def test_immutable_copy_is_create_only_and_hash_checked(tmp_path):
             source, conflict, root=data_root, expected_sha256=digest, expected_size=len(payload)
         )
     assert error.value.code == "STORAGE_CONFLICT"
+
+
+@pytest.mark.parametrize(
+    ("failure_stage", "error_number", "expected_stage"),
+    [
+        ("target_directory", errno.EACCES, "target_directory"),
+        ("temporary_directory", errno.EACCES, "temporary_directory"),
+        ("fsync", errno.ENOSPC, "temporary_fsync"),
+        ("link", errno.EACCES, "publish_link"),
+    ],
+)
+def test_immutable_copy_reports_only_safe_storage_diagnostic(
+    tmp_path, monkeypatch, failure_stage, error_number, expected_stage,
+):
+    data_root = tmp_path / "data"
+    data_root.mkdir(mode=0o700)
+    source = data_root / "source.txt"
+    payload = b"private document bytes"
+    source.write_bytes(payload)
+    source.chmod(0o600)
+    target = data_root / "document-store" / "project" / "source" / "v1.blob"
+
+    def fail(*_args, **_kwargs):
+        raise OSError(error_number, "private path and payload must not escape", "/private/doc.md")
+
+    if failure_stage in {"target_directory", "temporary_directory"}:
+        original = document_import._ensure_private_directory
+        calls = 0
+
+        def fail_directory(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == (1 if failure_stage == "target_directory" else 2):
+                fail()
+            return original(*_args, **_kwargs)
+
+        monkeypatch.setattr(document_import, "_ensure_private_directory", fail_directory)
+    else:
+        original = getattr(os, failure_stage)
+        monkeypatch.setattr(os, failure_stage, fail)
+    with pytest.raises(DocumentImportError) as raised:
+        document_import._copy_immutable(
+            source,
+            target,
+            root=data_root,
+            expected_sha256=hashlib.sha256(payload).hexdigest(),
+            expected_size=len(payload),
+        )
+
+    error = raised.value
+    assert error.code == "STORAGE_WRITE_FAILED"
+    assert error.diagnostic == {
+        "stage": expected_stage,
+        "errno": errno.errorcode[error_number],
+    }
+    assert "/private/doc.md" not in str(error)
+    assert "private document bytes" not in str(error)
+    assert error.__cause__ is None
+    assert document_import.DocumentImportError(
+        "STORAGE_WRITE_FAILED",
+        "safe",
+        diagnostic={"stage": "../../private", "errno": "EACCES"},
+    ).diagnostic is None
+    if failure_stage in {"target_directory", "temporary_directory"}:
+        monkeypatch.setattr(document_import, "_ensure_private_directory", original)
+    else:
+        monkeypatch.setattr(os, failure_stage, original)
