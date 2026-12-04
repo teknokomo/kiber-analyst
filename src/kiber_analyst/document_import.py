@@ -94,7 +94,9 @@ def _source_external_id(source_id: str) -> str:
     return value
 
 
-def _ensure_private_directory(path: Path, *, root: Path) -> None:
+def _ensure_private_directory(
+    path: Path, *, root: Path, diagnostic_stage: str,
+) -> None:
     """Create a private directory chain without following symlinks."""
     try:
         anchor = root.resolve(strict=True)
@@ -119,7 +121,7 @@ def _ensure_private_directory(path: Path, *, root: Path) -> None:
                     "UNSAFE_STORAGE_DIRECTORY", "Document storage permissions are unsafe"
                 )
     except OSError as exc:
-        raise DocumentImportError("STORAGE_UNAVAILABLE", "Document storage is unavailable") from exc
+        raise _storage_write_error(diagnostic_stage, exc) from None
     except ValueError as exc:
         raise DocumentImportError("UNSAFE_STORAGE_DIRECTORY", "Document storage path is unsafe") from exc
 
@@ -229,9 +231,9 @@ def _copy_immutable(
     size = 0
     stage = "target_directory"
     try:
-        _ensure_private_directory(target.parent, root=root)
+        _ensure_private_directory(target.parent, root=root, diagnostic_stage=stage)
         stage = "temporary_directory"
-        _ensure_private_directory(temporary.parent, root=root)
+        _ensure_private_directory(temporary.parent, root=root, diagnostic_stage=stage)
         stage = "source_open"
         source_fd = os.open(
             source,
@@ -553,7 +555,9 @@ def ingest_document(
             raise DocumentImportError(
                 exc.code, "Document storage quota is unavailable or exhausted"
             ) from exc
-        _ensure_private_directory(work_dir, root=root)
+        _ensure_private_directory(
+            work_dir, root=root, diagnostic_stage="temporary_directory",
+        )
         extraction = extract_document(
             safe_upload,
             extraction_path,

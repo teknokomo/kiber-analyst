@@ -136,6 +136,7 @@ DOCUMENT_IMPORT_PUBLIC_CODES = {
     'DOCUMENT_UPLOAD_FILE_MISSING', 'DOCUMENT_UPLOAD_MANIFEST_INVALID',
     'DOCUMENT_UPLOAD_TOO_LARGE', 'DOCUMENT_STORAGE_UNSAFE',
 }
+DOCUMENT_IMPORT_RETRYABLE_CODES = {'STORAGE_UNAVAILABLE', 'STORAGE_WRITE_FAILED'}
 DOCUMENT_STORAGE_ERROR_STAGES = {
     'target_directory', 'temporary_directory',
     'source_open', 'source_stat', 'temporary_open', 'source_read',
@@ -2501,6 +2502,13 @@ class Broker:
             document_code = (payload.get('error') or {}).get('code')
             if category not in RETRYABLE_ERRORS and document_code in DOCUMENT_IMPORT_PUBLIC_CODES:
                 code = document_code
+        retryable_codes = RETRYABLE_ERRORS
+        if row['operation'] == 'document_import':
+            retryable_codes = RETRYABLE_ERRORS | DOCUMENT_IMPORT_RETRYABLE_CODES
+        retryable = (
+            state == 'failed' and code in retryable_codes
+            and row['attempt'] < MAX_ATTEMPTS
+        )
         now = timestamp()
         encoded = json.dumps(counts, sort_keys=True)
         changed = (state, json.loads(row['counts']), row['error_code']) != (row['state'], counts, code)
@@ -2606,7 +2614,7 @@ class Broker:
         retry_after = provider_error.get('retry_after_seconds') if reason else None
         return {'status': state, 'counts': counts, 'error_code': code,
                 'attempt': row['attempt'], 'last_error_code': last_error_code,
-                'retryable': state == 'failed' and code in RETRYABLE_ERRORS and row['attempt'] < MAX_ATTEMPTS,
+                'retryable': retryable,
                 'attempts_remaining': MAX_ATTEMPTS - row['attempt'],
                 'completed_batches': completed_batches,
                 'next_retry_at': status.get('next_run_at') if state in {'waiting_retry', 'waiting_quota'} else None,
@@ -3224,6 +3232,7 @@ class Broker:
             result = self.dispatch(existing)
         elif status.get('retryable'):
             result = self.handle(owner, 'retry', existing['id'])
+            status = self.status(self.row(owner, existing['id']))
         else:
             result = {
                 'request_id': existing['id'],

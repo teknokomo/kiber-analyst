@@ -135,6 +135,43 @@ def test_document_import_dry_run_and_real_import_are_bound_and_idempotent(docume
     jobs[real["job_id"]] = {"state": "done", "progress": {}}
 
 
+@pytest.mark.parametrize("failure_code", ["STORAGE_WRITE_FAILED", "STORAGE_UNAVAILABLE"])
+def test_failed_document_dry_run_can_start_a_new_storage_attempt(document_broker, failure_code):
+    app, upload, jobs, submitted = document_broker
+    first = app.handle("client", "document-import-dry-run", upload["upload_id"])
+    old_job_id = first["job_id"]
+    jobs[old_job_id] = {
+        "state": "failed",
+        "progress": {},
+        "status": "failed",
+        "error": {
+            "category": "document_import_error",
+            "code": failure_code,
+            "diagnostic": {"stage": "target_directory", "errno": "EACCES"},
+        },
+    }
+
+    # Repeating the public dry-run command after a terminal storage failure
+    # starts a bounded retry attempt using the same staged upload and argv.
+    second = app.handle("client", "document-import-dry-run", upload["upload_id"])
+
+    assert second["request_id"] == first["request_id"]
+    assert second["job_id"] != old_job_id
+    assert second["attempt"] == 2
+    assert second["status"] == "queued"
+    assert second.get("error_code") is None
+    assert len(submitted) == 2
+    assert submitted[1][0] == submitted[0][0]
+    assert submitted[1][1] == f"broker:{first['request_id']}:2"
+
+    replay = app.handle("client", "document-import-dry-run", upload["upload_id"])
+    assert replay["request_id"] == second["request_id"]
+    assert replay["job_id"] == second["job_id"]
+    assert replay["attempt"] == second["attempt"]
+    assert replay["status"] == "queued"
+    assert len(submitted) == 2
+
+
 def test_document_import_rechecks_rights_and_manifest_on_retry(document_broker):
     app, upload, jobs, submitted = document_broker
     request = app.handle("client", "document-import", upload["upload_id"])

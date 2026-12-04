@@ -92,8 +92,6 @@ def test_immutable_copy_is_create_only_and_hash_checked(tmp_path):
 @pytest.mark.parametrize(
     ("failure_stage", "error_number", "expected_stage"),
     [
-        ("target_directory", errno.EACCES, "target_directory"),
-        ("temporary_directory", errno.EACCES, "temporary_directory"),
         ("fsync", errno.ENOSPC, "temporary_fsync"),
         ("link", errno.EACCES, "publish_link"),
     ],
@@ -112,21 +110,8 @@ def test_immutable_copy_reports_only_safe_storage_diagnostic(
     def fail(*_args, **_kwargs):
         raise OSError(error_number, "private path and payload must not escape", "/private/doc.md")
 
-    if failure_stage in {"target_directory", "temporary_directory"}:
-        original = document_import._ensure_private_directory
-        calls = 0
-
-        def fail_directory(*_args, **_kwargs):
-            nonlocal calls
-            calls += 1
-            if calls == (1 if failure_stage == "target_directory" else 2):
-                fail()
-            return original(*_args, **_kwargs)
-
-        monkeypatch.setattr(document_import, "_ensure_private_directory", fail_directory)
-    else:
-        original = getattr(os, failure_stage)
-        monkeypatch.setattr(os, failure_stage, fail)
+    original = getattr(os, failure_stage)
+    monkeypatch.setattr(os, failure_stage, fail)
     with pytest.raises(DocumentImportError) as raised:
         document_import._copy_immutable(
             source,
@@ -150,7 +135,65 @@ def test_immutable_copy_reports_only_safe_storage_diagnostic(
         "safe",
         diagnostic={"stage": "../../private", "errno": "EACCES"},
     ).diagnostic is None
-    if failure_stage in {"target_directory", "temporary_directory"}:
-        monkeypatch.setattr(document_import, "_ensure_private_directory", original)
+    monkeypatch.setattr(os, failure_stage, original)
+
+
+@pytest.mark.parametrize(
+    ("failure_stage", "blocked_child"),
+    [
+        ("target_directory", "project"),
+        ("temporary_directory", "attempt"),
+    ],
+)
+def test_directory_creation_oserror_reports_stage_through_real_helper(
+    tmp_path, monkeypatch, failure_stage, blocked_child,
+):
+    data_root = tmp_path / "data"
+    data_root.mkdir(mode=0o700)
+    source = data_root / "source.txt"
+    payload = b"private document bytes"
+    source.write_bytes(payload)
+    source.chmod(0o600)
+
+    blocked = data_root / "blocked"
+    blocked.mkdir(mode=0o700)
+    blocked.chmod(0o500)
+    if failure_stage == "target_directory":
+        target = blocked / "project" / "source" / "v1.blob"
+        temporary = target.with_name(".v1.blob.partial")
     else:
-        monkeypatch.setattr(os, failure_stage, original)
+        target = data_root / "document-store" / "project" / "source" / "v1.blob"
+        temporary = blocked / "attempt" / "object.partial"
+
+    # CI normally runs as an unprivileged user, so the mode above produces an
+    # actual EACCES from the operating system. Keep this deterministic when a
+    # developer happens to run pytest as root, while still executing the real
+    # directory helper and its OSError translation.
+    if os.geteuid() == 0 or os.access(blocked, os.W_OK):
+        denied_path = blocked / blocked_child
+        original_mkdir = type(blocked).mkdir
+
+        def fail_one_mkdir(path, mode=0o777, parents=False, exist_ok=False):
+            if path == denied_path:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return original_mkdir(path, mode=mode, parents=parents, exist_ok=exist_ok)
+
+        monkeypatch.setattr(type(blocked), "mkdir", fail_one_mkdir)
+
+    with pytest.raises(DocumentImportError) as raised:
+        document_import._copy_immutable(
+            source,
+            target,
+            root=data_root,
+            expected_sha256=hashlib.sha256(payload).hexdigest(),
+            expected_size=len(payload),
+            temporary_path=temporary,
+        )
+
+    assert raised.value.code == "STORAGE_WRITE_FAILED"
+    assert raised.value.diagnostic == {
+        "stage": failure_stage,
+        "errno": "EACCES",
+    }
+    assert str(tmp_path) not in str(raised.value)
+    assert "private document bytes" not in str(raised.value)
