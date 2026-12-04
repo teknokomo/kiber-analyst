@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 
 import pytest
 
 from kiber_analyst import broker
+from kiber_analyst.jobqueue import JobStore
 
 GITHUB_SOURCE = "github:owner/repo"
 GITLAB_SOURCE = "gitlab:gitlab.com/group/project"
@@ -145,6 +147,54 @@ def test_source_status_uses_worker_overview_for_external(setup) -> None:
     assert result["counts"]["embeddings"] == 8
     with pytest.raises(broker.Refused, match="COMMAND_NOT_ALLOWED"):
         app.handle("client", "media-status", GITHUB_SOURCE)
+
+
+def test_gitlab_source_status_reads_result_through_legacy_data_root_alias(
+    setup, tmp_path
+) -> None:
+    app, _jobs, _argv_log = setup
+    store = JobStore(tmp_path / "queue", require_mount=False)
+    store.initialize()
+
+    def submit(argv, *, idempotency_key):
+        job, _created = store.create_job(
+            operation="external_ingest",
+            command={"argv": argv},
+            fingerprint=hashlib.sha256(json.dumps(argv).encode()).hexdigest(),
+            idempotency_key=idempotency_key,
+            items=[{"key": "external-source", "fingerprint": "a" * 64}],
+        )
+        store.complete(job.id, {"status": "done", "counts": {"threads": 1}})
+
+        legacy_root = tmp_path / "legacy-data-root"
+        if not legacy_root.exists():
+            legacy_root.symlink_to(store.data_root, target_is_directory=True)
+        legacy_result = legacy_root / "jobs" / job.id / "result.json"
+        with store.transaction() as db:
+            db.execute(
+                "UPDATE jobs SET result_path=? WHERE id=?",
+                (str(legacy_result), job.id),
+            )
+        return {"job_id": job.id}
+
+    def worker_api(action, **kwargs):
+        if action == "source-overview":
+            return {"threads": 1, "items": 1, "nonempty_items": 1, "embeddings": 0}
+        if action == "status":
+            return store.status(kwargs["job_id"])
+        if action == "result":
+            return store.result(kwargs["job_id"])
+        raise AssertionError(f"Unexpected worker action: {action}")
+
+    app.submit = submit
+    app.worker_api = worker_api
+    request = app.handle("client", "ingest", GITLAB_SOURCE)
+
+    status = app.handle("client", "source-status", GITLAB_SOURCE)
+
+    assert status["counts"]["threads"] == 1
+    assert status["ingest"]["request_id"] == request["request_id"]
+    assert status["ingest"]["status"] == "done"
 
 
 def test_search_requires_ingested_external_source(setup, monkeypatch) -> None:

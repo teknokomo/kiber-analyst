@@ -175,7 +175,148 @@ def test_expired_job_has_a_retrievable_persisted_result(tmp_path: Path) -> None:
     assert store.claim() is None
     assert store.status(job.id)["state"] == "timed_out"
     assert store.result(job.id)["status"] == "timed_out"
+    assert store.result(job.id.upper())["status"] == "timed_out"
     assert Path(store.get(job.id).result_path or "").is_file()
+
+
+def test_result_accepts_a_same_file_from_a_legacy_data_root_alias(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    job, _ = create_job(store)
+    expected = {"status": "done", "counts": {"items": 2}}
+    store.complete(job.id, expected)
+
+    legacy_root = tmp_path / "legacy-data-root"
+    legacy_root.symlink_to(store.data_root, target_is_directory=True)
+    legacy_result = legacy_root / "jobs" / job.id / "result.json"
+    with store.transaction() as db:
+        db.execute(
+            "UPDATE jobs SET result_path=? WHERE id=?",
+            (str(legacy_result), job.id),
+        )
+
+    assert legacy_result.samefile(store.jobs_dir / job.id / "result.json")
+    assert store.result(job.id) == expected
+
+
+def test_result_accepts_relative_queue_root(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    store = JobStore(Path("queue"), require_mount=False)
+    store.initialize()
+    job, _ = create_job(store)
+    expected = {"status": "done", "counts": {"items": 1}}
+
+    store.complete(job.id, expected)
+
+    persisted_path = Path(store.get(job.id).result_path or "")
+    assert not persisted_path.is_absolute()
+    assert persisted_path == Path("queue/jobs") / job.id / "result.json"
+    assert store.result(job.id) == expected
+
+
+def test_result_rejects_relative_alias_even_when_it_resolves_to_the_same_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    store = JobStore(Path("queue"), require_mount=False)
+    store.initialize()
+    job, _ = create_job(store)
+    store.complete(job.id, {"status": "done"})
+
+    alias_root = Path("legacy-queue")
+    alias_root.symlink_to(Path("queue"), target_is_directory=True)
+    alias_result = alias_root / "jobs" / job.id / "result.json"
+    canonical_result = Path("queue/jobs") / job.id / "result.json"
+    assert alias_result.samefile(canonical_result)
+    with store.transaction() as db:
+        db.execute(
+            "UPDATE jobs SET result_path=? WHERE id=?",
+            (str(alias_result), job.id),
+        )
+
+    with pytest.raises(JobsError, match="Stored result path is invalid"):
+        store.result(job.id)
+
+
+@pytest.mark.parametrize("missing", ["job-directory", "result-file"])
+def test_result_reports_missing_artifact_without_descriptor_error(
+    tmp_path: Path, missing: str
+) -> None:
+    store = make_store(tmp_path)
+    job, _ = create_job(store)
+    store.complete(job.id, {"status": "done"})
+    result_path = Path(store.get(job.id).result_path or "")
+    if missing == "job-directory":
+        result_path.unlink()
+        result_path.parent.rmdir()
+    else:
+        result_path.unlink()
+
+    with pytest.raises(JobsError, match="Stored result is unavailable"):
+        store.result(job.id)
+
+
+def test_result_alias_does_not_allow_an_unrelated_file_or_path_traversal(
+    tmp_path: Path,
+) -> None:
+    store = make_store(tmp_path)
+    job, _ = create_job(store)
+    expected = {"status": "done", "counts": {"items": 2}}
+    store.complete(job.id, expected)
+
+    external_result = tmp_path / "external" / "jobs" / job.id / "result.json"
+    external_result.parent.mkdir(parents=True)
+    external_result.write_bytes((store.jobs_dir / job.id / "result.json").read_bytes())
+    with store.transaction() as db:
+        db.execute(
+            "UPDATE jobs SET result_path=? WHERE id=?",
+            (str(external_result), job.id),
+        )
+    with pytest.raises(JobsError, match="Stored result path is invalid"):
+        store.result(job.id)
+
+    traversing_path = store.jobs_dir / ".." / "jobs" / job.id / "result.json"
+    with store.transaction() as db:
+        db.execute(
+            "UPDATE jobs SET result_path=? WHERE id=?",
+            (str(traversing_path), job.id),
+        )
+    with pytest.raises(JobsError, match="Stored result path is invalid"):
+        store.result(job.id)
+
+
+def test_result_alias_still_checks_the_persisted_checksum(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    job, _ = create_job(store)
+    store.complete(job.id, {"status": "done"})
+
+    legacy_root = tmp_path / "legacy-data-root"
+    legacy_root.symlink_to(store.data_root, target_is_directory=True)
+    legacy_result = legacy_root / "jobs" / job.id / "result.json"
+    with store.transaction() as db:
+        db.execute(
+            "UPDATE jobs SET result_path=? WHERE id=?",
+            (str(legacy_result), job.id),
+        )
+    (store.jobs_dir / job.id / "result.json").write_bytes(b'{"status":"tampered"}\n')
+
+    with pytest.raises(JobsError, match="Stored result checksum mismatch"):
+        store.result(job.id)
+
+
+def test_result_refuses_a_symlink_in_the_configured_job_directory(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    job, _ = create_job(store)
+    store.complete(job.id, {"status": "done"})
+
+    result_path = store.jobs_dir / job.id / "result.json"
+    original = result_path.read_bytes()
+    outside = tmp_path / "outside-result.json"
+    outside.write_bytes(original)
+    result_path.unlink()
+    result_path.symlink_to(outside)
+
+    with pytest.raises(JobsError, match="Stored result is unavailable"):
+        store.result(job.id)
 
 
 def test_queued_cancel_persists_result_and_ack_is_success_only(tmp_path: Path) -> None:
